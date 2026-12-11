@@ -421,12 +421,21 @@ public static class VirtualScreen
                     return false;
                 }
 
+                // 第一选择：走 CCD 整表提交（真正让桌面变回去）。
+                if (DisplayTopology.DetachVirtual(vdd.DeviceName, out string topoDetail))
+                {
+                    detail = topoDetail;
+                    return true;
+                }
+
+                Log.Warn($"CCD 摘虚拟屏没成功，退回注册表方式：{topoDetail}");
+
                 int rc = ChangeDisplaySettingsEx(vdd.DeviceName, IntPtr.Zero, IntPtr.Zero,
                     CDS_UPDATEREGISTRY, IntPtr.Zero);
-                detail = $"已把虚拟屏 {vdd.DeviceName} 摘出桌面 rc={rc}";
+                detail = $"已把虚拟屏 {vdd.DeviceName} 摘出桌面 rc={rc}（仅写入注册表，需重新登录生效）";
                 if (rc == 0) Log.Ok(detail);
                 else Log.Warn(detail);
-                return rc == 0;
+                return false;
             }
             catch (Exception ex)
             {
