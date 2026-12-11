@@ -1,0 +1,47 @@
+# ── 构建产物 ──────────────────────────────
+bin/
+obj/
+dist/
+dist-test/
+tools/**/*.obj
+tools/**/*.sys
+tools/**/*.pdb
+tools/**/*.exe
+tools/**/*.dll
+
+# ── 临时推送 / 探针目录 ────────────────────
+_push/
+_scratch/
+
+# ── 运行日志 ──────────────────────────────
+*.log
+*.err
+
+# ── 根目录一次性探针（_ 前缀脚本 / 截图 / 日志） ──
+/_*
+
+# ── 敏感材料：签名证书 / 私钥（禁止入库） ──
+*.pfx
+*.p12
+*.pem
+*.key
+*.cer
+*.crt
+*.snk
+
+# ── docs 内二进制探针产物（文本文档入库） ──
+docs/**/*.bgra
+docs/**/*.mp4
+docs/**/*.mkv
+docs/**/*.hevc
+docs/**/*.jpg
+docs/**/*.png
+docs/**/*.exe
+docs/**/*.dll
+docs/**/*.pdb
+docs/**/*.cache
+
+# ── IDE ───────────────────────────────────
+.vs/
+*.user
+*.suo

@@ -1,0 +1,105 @@
+namespace LanRemote.Shared.Video;
+
+/// <summary>输出模式（语义对齐界面上的三档选择）。</summary>
+public enum OutputSizeMode
+{
+    /// <summary>跟随被控端：被控端多少分辨率就传多少。</summary>
+    Native = 0,
+
+    /// <summary>跟随当前显示屏：按主控端这块屏能显示的大小传，绝不放大。</summary>
+    ClientScreen = 1,
+
+    /// <summary>自定义缩放百分比（在 Native 基础上乘百分比）。</summary>
+    Custom = 2,
+}
+
+/// <summary>
+/// 编码尺寸与渲染尺寸的解析（纯策略，可单测）。
+///
+/// 从 `MainWindow.ResolveVideoSize` 抽出来的原因：这段是"画面为什么不够清晰"的核心——
+/// 3440 宽先被缩到 2560 再放大回窗口，等于两次重采样。把它变成有输入有输出的纯函数以后，
+/// 才能用测试固定住"不放大""等比""偶数宽高""上限"这几条不变量，再谈改策略。
+/// </summary>
+public static class RenderSizePolicy
+{
+    /// <summary>渲染上限宽度。WPF 位图通道在 4K 级别会掉到 12~20fps，这是实测出来的一条硬顶。</summary>
+    public const int DefaultMaxRenderWidth = 2560;
+
+    /// <summary>编码上限宽度（被控端显示器模式的实际上限）。</summary>
+    public const int MaxEncodeWidth = 3840;
+
+    /// <summary>
+    /// 计算编码尺寸与渲染尺寸。
+    /// </summary>
+    /// <param name="nativeW">被控端当前分辨率宽。</param>
+    /// <param name="nativeH">被控端当前分辨率高。</param>
+    /// <param name="mode">输出模式。</param>
+    /// <param name="scalePercent">缩放百分比（25~200，仅 Custom/降采样时生效）。</param>
+    /// <param name="clientScreenW">主控端主屏物理像素宽（ClientScreen 模式用）。</param>
+    /// <param name="clientScreenH">主控端主屏物理像素高。</param>
+    /// <param name="maxRenderWidth">渲染上限宽（默认 2560）。</param>
+    public static (int EncW, int EncH, int RenW, int RenH) Resolve(
+        int nativeW,
+        int nativeH,
+        OutputSizeMode mode,
+        int scalePercent,
+        int clientScreenW,
+        int clientScreenH,
+        int maxRenderWidth = DefaultMaxRenderWidth)
+    {
+        if (nativeW <= 0 || nativeH <= 0) return (0, 0, 0, 0);
+
+        int baseW;
+        int baseH;
+
+        switch (mode)
+        {
+            case OutputSizeMode.ClientScreen:
+                {
+                    // 按本机这块屏能显示的大小传，等比缩、绝不放大：
+                    // 文字刚好 1:1 落到本机像素，既清楚又不白传像素。
+                    double fit = Math.Min(
+                        clientScreenW / (double)Math.Max(1, nativeW),
+                        clientScreenH / (double)Math.Max(1, nativeH));
+                    if (fit > 1) fit = 1;
+                    if (fit <= 0) fit = 1;
+
+                    baseW = Even(Math.Max(320, (int)Math.Round(nativeW * fit)));
+                    baseH = Even(Math.Max(180, (int)Math.Round(nativeH * fit)));
+                    break;
+                }
+
+            case OutputSizeMode.Native:
+            case OutputSizeMode.Custom:
+            default:
+                baseW = Math.Max(320, nativeW);
+                baseH = Math.Max(180, nativeH);
+                break;
+        }
+
+        int pct = Math.Clamp(scalePercent, 25, 200);
+        int encW = Even(Math.Max(160, (int)Math.Round(baseW * pct / 100.0)));
+        int encH = Even(Math.Max(90, (int)Math.Round(baseH * pct / 100.0)));
+
+        if (encW > MaxEncodeWidth)
+        {
+            encH = Even((int)Math.Round(encH * (MaxEncodeWidth / (double)encW)));
+            encW = Even(MaxEncodeWidth);
+        }
+
+        int renW = encW;
+        int renH = encH;
+        int maxRender = maxRenderWidth >= 640 ? maxRenderWidth : DefaultMaxRenderWidth;
+
+        if (renW > maxRender)
+        {
+            renH = Even((int)Math.Round(renH * (maxRender / (double)renW)));
+            renW = Even(maxRender);
+        }
+
+        return (encW, encH, Math.Max(160, renW), Math.Max(90, renH));
+    }
+
+    /// <summary>宽高必须是偶数：H.264/H.265 的 4:2:0 要求，奇数会直接启动失败。</summary>
+    private static int Even(int value) => value & ~1;
+}

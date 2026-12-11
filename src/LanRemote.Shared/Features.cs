@@ -1,0 +1,569 @@
+using System.Text;
+
+namespace LanRemote.Shared;
+
+// ─────────────────────────────────────────────────────────────
+// 这一组消息覆盖 V2 新增的能力：画质协商、系统控制、手柄、文件传输。
+// 全部沿用既有编码约定：小端、字符串 2 字节长度前缀、二进制块 4 字节长度前缀。
+// ─────────────────────────────────────────────────────────────
+
+/// <summary>画质协商：控制端按链路状况动态调整被控端的帧率与码率。</summary>
+public sealed class SetQualityMessage
+{
+    public byte Fps { get; init; }
+    public int BitrateKbps { get; init; }
+
+    /// <summary>bit0：立即请求一个关键帧；bit1：真彩 4:4:4（文字锐利，代价是码率）。</summary>
+    public byte Flags { get; init; }
+
+    /// <summary>bit1 的语义包装：控制端想要 4:4:4 而不是 4:2:0。</summary>
+    public bool TrueColor
+    {
+        get => (Flags & 0b10) != 0;
+        init => Flags = value ? (byte)(Flags | 0b10) : (byte)(Flags & ~0b10);
+    }
+
+    public byte[] Serialize()
+    {
+        var w = new SpanWriter(8);
+        w.U8(Fps);
+        w.U32((uint)Math.Max(0, BitrateKbps));
+        w.U8(Flags);
+        return w.ToArray();
+    }
+
+    public static SetQualityMessage Parse(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        return new SetQualityMessage
+        {
+            Fps = r.U8(),
+            BitrateKbps = (int)r.U32(),
+            Flags = r.U8(),
+        };
+    }
+}
+
+/// <summary>输出尺寸（虚拟分辨率）：被控端按这个尺寸缩放编码，带宽与分辨率解耦。</summary>
+public sealed class SetOutputSizeMessage
+{
+    public int Width { get; init; }
+    public int Height { get; init; }
+
+    public byte[] Serialize()
+    {
+        var w = new SpanWriter(8);
+        w.U16((ushort)Math.Clamp(Width, 0, 7680));
+        w.U16((ushort)Math.Clamp(Height, 0, 4320));
+        return w.ToArray();
+    }
+
+    public static SetOutputSizeMessage Parse(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        return new SetOutputSizeMessage { Width = r.U16(), Height = r.U16() };
+    }
+}
+
+/// <summary>被控端系统控制动作。</summary>
+public enum ControlAction : byte
+{
+    /// <summary>关闭显示器（息屏远控：画面继续传输）。</summary>
+    MonitorOff = 1,
+
+    /// <summary>点亮显示器。</summary>
+    MonitorOn = 2,
+
+    MuteOn = 3,
+    MuteOff = 4,
+
+    /// <summary>锁定 Windows 会话。</summary>
+    LockSession = 5,
+
+    /// <summary>结束被控端程序（远程紧急退出）。</summary>
+    QuitAgent = 6,
+
+    /// <summary>改被控端真实分辨率（回执用；改完还会补一条 DisplayInfo）。</summary>
+    DisplayMode = 9,
+
+    /// <summary>重建视频管线（换编码器/恢复卡死时用）。</summary>
+    RestartVideo = 7,
+
+    /// <summary>
+    /// 自更新：被控端在自己收到的新版包里挑最新那个，原地替换自己并以原参数重启，
+    /// 起不来就回滚。全程不需要控制端去敲任何命令。
+    /// </summary>
+    InstallUpdate = 8,
+
+    /// <summary>
+    /// 隐私遮罩（参考 UU 远程的"黑屏遮罩"）：在被控端每一块屏幕上盖一层置顶、全黑、
+    /// 鼠标可穿透的窗口。物理屏幕看着是黑的，但这层罩子对抓屏不可见，所以控制端照常看到桌面，
+    /// 而且显示器没断电、DXGI 照常出帧——不像"真关显示器"那样会让桌面复制停摆。
+    /// </summary>
+    PrivacyMaskOn = 10,
+
+    /// <summary>撤掉隐私遮罩。</summary>
+    PrivacyMaskOff = 11,
+
+    /// <summary>只用于被控端 → 控制端的诊断回执（左键点击到底有没有被系统接受），控制端不会发。</summary>
+    ClickDiag = 12,
+
+    /// <summary>
+    /// 隐私屏保（参考 UU 远程的"隐私屏保"）：把遮罩从纯黑换成一张图。
+    /// 约定：控制端先用文件传输把 <c>privacy.raw</c> 传到被控端接收目录
+    /// （格式：4 字节宽 + 4 字节高 + BGRA 像素，自上而下），再发这条动作让遮罩重画。
+    /// 走原始像素而不是 JPG/PNG，是为了让被控端不需要任何图片解码依赖。
+    /// </summary>
+    PrivacyImage = 13,
+
+    /// <summary>丢掉伪装图片，隐私屏回到纯黑防护。</summary>
+    PrivacyImageClear = 14,
+
+    /// <summary>
+    /// 改被控端 Windows 系统缩放（「缩放与布局 / 更改文本、应用等项目的大小」那一档）。
+    /// 参数在 <see cref="ControlMessage.Value"/>：100/125/150/175/200。
+    /// 注意这跟"编码缩放"完全是两件事：它真的改被控端桌面的 DPI，界面元素真的变大，分辨率不变。
+    /// </summary>
+    DisplayScale = 15,
+}
+
+public sealed class ControlMessage
+{
+    public ControlAction Action { get; init; }
+
+    /// <summary>附带整数参数（DisplayScale 用百分比）。老版本只读 Action，多余字节会被忽略。</summary>
+    public int Value { get; init; }
+
+    public byte[] Serialize()
+    {
+        var w = new SpanWriter(8);
+        w.U8((byte)Action);
+        w.I32(Value);
+        return w.ToArray();
+    }
+
+    public static ControlMessage Parse(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        var action = (ControlAction)r.U8();
+        int value = 0;
+        if (r.Remaining >= 4) value = r.I32();
+        return new ControlMessage { Action = action, Value = value };
+    }
+}
+
+/// <summary>被控端 → 控制端：系统控制结果回执。</summary>
+public sealed class ControlAckMessage
+{
+    public ControlAction Action { get; init; }
+    public bool Ok { get; init; }
+    public string Detail { get; init; } = string.Empty;
+
+    public byte[] Serialize()
+    {
+        var w = new SpanWriter(64);
+        w.U8((byte)Action);
+        w.U8((byte)(Ok ? 1 : 0));
+        w.Str(Detail);
+        return w.ToArray();
+    }
+
+    public static ControlAckMessage Parse(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        return new ControlAckMessage
+        {
+            Action = (ControlAction)r.U8(),
+            Ok = r.U8() != 0,
+            Detail = r.Str(),
+        };
+    }
+}
+
+/// <summary>手柄按键位（与 XInput 的 wButtons 位布局一致）。</summary>
+[Flags]
+public enum GamepadButtons : ushort
+{
+    None = 0,
+    DPadUp = 0x0001,
+    DPadDown = 0x0002,
+    DPadLeft = 0x0004,
+    DPadRight = 0x0008,
+    Start = 0x0010,
+    Back = 0x0020,
+    LeftThumb = 0x0040,
+    RightThumb = 0x0080,
+    LeftShoulder = 0x0100,
+    RightShoulder = 0x0200,
+    A = 0x1000,
+    B = 0x2000,
+    X = 0x4000,
+    Y = 0x8000,
+}
+
+/// <summary>一帧手柄状态（12 字节，摇杆 -32768..32767，扳机 0..255）。</summary>
+public readonly struct GamepadState
+{
+    public GamepadButtons Buttons { get; init; }
+    public byte LeftTrigger { get; init; }
+    public byte RightTrigger { get; init; }
+    public short LeftX { get; init; }
+    public short LeftY { get; init; }
+    public short RightX { get; init; }
+    public short RightY { get; init; }
+
+    public byte[] Serialize()
+    {
+        var w = new SpanWriter(16);
+        w.U16((ushort)Buttons);
+        w.U8(LeftTrigger);
+        w.U8(RightTrigger);
+        w.I16(LeftX);
+        w.I16(LeftY);
+        w.I16(RightX);
+        w.I16(RightY);
+        return w.ToArray();
+    }
+
+    public static GamepadState Parse(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        return new GamepadState
+        {
+            Buttons = (GamepadButtons)r.U16(),
+            LeftTrigger = r.U8(),
+            RightTrigger = r.U8(),
+            LeftX = r.I16(),
+            LeftY = r.I16(),
+            RightX = r.I16(),
+            RightY = r.I16(),
+        };
+    }
+}
+
+/// <summary>文件传输操作码。</summary>
+public enum FileOp : byte
+{
+    ListRequest = 1,
+    ListResult = 2,
+    Offer = 3,
+    Accept = 4,
+    Reject = 5,
+    Chunk = 6,
+    Done = 7,
+    Cancel = 8,
+}
+
+/// <summary>目录条目。</summary>
+public sealed class FileEntry
+{
+    public string Name { get; init; } = string.Empty;
+    public long Size { get; init; }
+    public bool IsDirectory { get; init; }
+}
+
+/// <summary>传输方向。</summary>
+public enum FileDirection : byte
+{
+    /// <summary>控制端 → 被控端（上传）。</summary>
+    Upload = 0,
+
+    /// <summary>被控端 → 控制端（下载）。</summary>
+    Download = 1,
+}
+
+public sealed class FileOfferMessage
+{
+    public ushort Id { get; init; }
+    public FileDirection Direction { get; init; }
+    public string Name { get; init; } = string.Empty;
+    public long Size { get; init; }
+
+    public byte[] Serialize()
+    {
+        var w = new SpanWriter(64);
+        w.U8((byte)FileOp.Offer);
+        w.U16(Id);
+        w.U8((byte)Direction);
+        w.Str(Name);
+        w.I64(Size);
+        return w.ToArray();
+    }
+}
+
+/// <summary>文件传输各消息的统一读写入口。</summary>
+public static class FileXfer
+{
+    /// <summary>单个数据块大小：在 64MB 上限内取大块，减少消息数与锁竞争。</summary>
+    public const int ChunkSize = 256 * 1024;
+
+    public static FileOp PeekOp(ReadOnlySpan<byte> payload)
+    {
+        return payload.Length == 0 ? (FileOp)0 : (FileOp)payload[0];
+    }
+
+    public static byte[] ListRequest(string path)
+    {
+        var w = new SpanWriter(64);
+        w.U8((byte)FileOp.ListRequest);
+        w.Str(path ?? string.Empty);
+        return w.ToArray();
+    }
+
+    public static (string Path, List<FileEntry> Entries) ParseListResult(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        r.U8();
+        string path = r.Str();
+        int count = r.U16();
+        var list = new List<FileEntry>(count);
+        for (int i = 0; i < count; i++)
+        {
+            string name = r.Str();
+            long size = r.I64();
+            bool isDir = r.U8() != 0;
+            list.Add(new FileEntry { Name = name, Size = size, IsDirectory = isDir });
+        }
+        return (path, list);
+    }
+
+    public static byte[] ListResult(string path, IEnumerable<FileEntry> entries)
+    {
+        var w = new SpanWriter(256);
+        w.U8((byte)FileOp.ListResult);
+        w.Str(path ?? string.Empty);
+
+        var items = entries.ToList();
+        w.U16((ushort)Math.Min(items.Count, ushort.MaxValue));
+        foreach (var e in items.Take(ushort.MaxValue))
+        {
+            w.Str(e.Name);
+            w.I64(e.Size);
+            w.U8((byte)(e.IsDirectory ? 1 : 0));
+        }
+        return w.ToArray();
+    }
+
+    public static string ParseListRequest(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        r.U8();
+        return r.Str();
+    }
+
+    public static byte[] Offer(ushort id, FileDirection direction, string name, long size)
+    {
+        return new FileOfferMessage { Id = id, Direction = direction, Name = name, Size = size }.Serialize();
+    }
+
+    public static FileOfferMessage ParseOffer(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        r.U8();
+        return new FileOfferMessage
+        {
+            Id = r.U16(),
+            Direction = (FileDirection)r.U8(),
+            Name = r.Str(),
+            Size = r.I64(),
+        };
+    }
+
+    public static byte[] Accept(ushort id)
+    {
+        var w = new SpanWriter(4);
+        w.U8((byte)FileOp.Accept);
+        w.U16(id);
+        return w.ToArray();
+    }
+
+    public static byte[] Reject(ushort id, string reason)
+    {
+        var w = new SpanWriter(64);
+        w.U8((byte)FileOp.Reject);
+        w.U16(id);
+        w.Str(reason);
+        return w.ToArray();
+    }
+
+    public static byte[] Chunk(ushort id, ReadOnlySpan<byte> data)
+    {
+        var w = new SpanWriter(data.Length + 8);
+        w.U8((byte)FileOp.Chunk);
+        w.U16(id);
+        w.Blob(data);
+        return w.ToArray();
+    }
+
+    public static ushort ParseId(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        r.U8();
+        return r.U16();
+    }
+
+    public static ReadOnlySpan<byte> ParseChunkData(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        r.U8();
+        r.U16();
+        return r.Blob();
+    }
+
+    public static string ParseRejectReason(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        r.U8();
+        r.U16();
+        return r.Str();
+    }
+
+    public static byte[] Done(ushort id, bool ok, string message)
+    {
+        var w = new SpanWriter(64);
+        w.U8((byte)FileOp.Done);
+        w.U16(id);
+        w.U8((byte)(ok ? 1 : 0));
+        w.Str(message ?? string.Empty);
+        return w.ToArray();
+    }
+
+    public static (bool Ok, string Message) ParseDone(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        r.U8();
+        r.U16();
+        bool ok = r.U8() != 0;
+        return (ok, r.Str());
+    }
+
+    public static byte[] Cancel(ushort id)
+    {
+        var w = new SpanWriter(4);
+        w.U8((byte)FileOp.Cancel);
+        w.U16(id);
+        return w.ToArray();
+    }
+
+    /// <summary>把用户输入的文件名清洗成安全的裸文件名，阻止路径穿越。</summary>
+    public static string SafeFileName(string name)
+    {
+        string bare = Path.GetFileName(name.Replace('\\', '/'));
+        foreach (char c in Path.GetInvalidFileNameChars())
+        {
+            bare = bare.Replace(c, '_');
+        }
+        if (bare is "" or "." or "..") bare = "unnamed";
+        return bare;
+    }
+
+    public static string FormatSize(long bytes)
+    {
+        string[] units = { "B", "KB", "MB", "GB", "TB" };
+        double value = bytes;
+        int unit = 0;
+        while (value >= 1024 && unit < units.Length - 1)
+        {
+            value /= 1024;
+            unit++;
+        }
+        return unit == 0 ? $"{bytes} {units[0]}" : $"{value:0.##} {units[unit]}";
+    }
+
+    /// <summary>UTF-8 字节数，用于限流判断。</summary>
+    public static int Utf8Length(string text) => Encoding.UTF8.GetByteCount(text);
+}
+
+/// <summary>
+/// 被控端 → 控制端：当前显示器与分辨率。
+/// 只回答"点开下拉那一刻"的真实状态，控制端拿它覆盖握手时那份可能已经过期的信息。
+/// </summary>
+public sealed class DisplayInfoMessage
+{
+    public int ActiveMonitor { get; init; }
+    public List<MonitorInfo> Monitors { get; init; } = new();
+
+    public byte[] Serialize()
+    {
+        var w = new SpanWriter(64);
+        w.U8((byte)Math.Clamp(ActiveMonitor, 0, 255));
+        w.U8((byte)Math.Min(Monitors.Count, 16));
+        foreach (var m in Monitors.Take(16)) m.Write(w);
+        return w.ToArray();
+    }
+
+    public static DisplayInfoMessage Parse(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        int active = r.U8();
+        int count = r.U8();
+        var list = new List<MonitorInfo>(count);
+        for (int i = 0; i < count; i++) list.Add(MonitorInfo.Read(ref r));
+        return new DisplayInfoMessage { ActiveMonitor = active, Monitors = list };
+    }
+}
+
+/// <summary>
+/// 改被控端真实分辨率。0×0 表示"还原成连接前的模式"。
+/// 走 ChangeDisplaySettingsEx，应用会真的重新布局（不是缩放编码）。
+/// </summary>
+public sealed class DisplayModeMessage
+{
+    public int Width { get; init; }
+    public int Height { get; init; }
+
+    public byte[] Serialize()
+    {
+        var w = new SpanWriter(8);
+        w.U16((ushort)Math.Clamp(Width, 0, 16384));
+        w.U16((ushort)Math.Clamp(Height, 0, 16384));
+        return w.ToArray();
+    }
+
+    public static DisplayModeMessage Parse(ReadOnlySpan<byte> payload)
+    {
+        var r = new SpanReader(payload);
+        return new DisplayModeMessage { Width = r.U16(), Height = r.U16() };
+    }
+}
+
+/// <summary>被控端能力位，握手时告知控制端哪些按钮该亮。</summary>
+[Flags]
+public enum AgentCapabilities : ushort
+{
+    None = 0,
+    FileTransfer = 1 << 0,
+    RemoteQuit = 1 << 1,
+    MonitorPower = 1 << 2,
+    AudioMute = 1 << 3,
+    Gamepad = 1 << 4,
+    OutputScaling = 1 << 5,
+
+    /// <summary>被控端不再把系统光标编进视频，改由控制端按输入事件自绘（光标不再受帧率限制）。</summary>
+    SelfDrawnCursor = 1 << 6,
+
+    /// <summary>支持自更新：收到 InstallUpdate 就自己换自己，控制端不用再模拟键盘。</summary>
+    SelfUpdate = 1 << 7,
+
+    /// <summary>支持真彩 4:4:4（高色度采样，文字与彩色细边不发虚）。</summary>
+    TrueColor444 = 1 << 8,
+
+    /// <summary>支持 H.265 / HEVC 编码（同画质更省带宽）。</summary>
+    Hevc = 1 << 9,
+
+    /// <summary>支持隐私遮罩（黑屏罩住物理屏幕，抓屏不受影响）。</summary>
+    PrivacyMask = 1 << 10,
+
+    /// <summary>
+    /// 支持"归一化鼠标坐标"：控制端发的是 0..65535 的画面比例，不是像素。
+    /// 有了它，远端分辨率、编码尺寸、控制端窗口大小怎么变都不会影响落点——
+    /// 比例落在画面的同一个位置上，不用任何一端去猜对方是多少像素。
+    /// </summary>
+    NormalizedMouse = 1 << 11,
+
+    /// <summary>
+    /// 被控端手边有一份"控制端包"（两端是同一个 exe，只是角色不同），
+    /// 控制端版本更旧时可以反向从它这里把自己那份新包拉下来。
+    /// </summary>
+    ClientUpdate = 1 << 12,
+}

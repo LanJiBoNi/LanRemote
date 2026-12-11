@@ -1,0 +1,401 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.IO;
+using LanRemote.Shared;
+
+namespace LanRemote.Client.Decoding;
+
+/// <summary>
+/// 用 ffmpeg 解码 H.264 Annex-B 码流为 BGRA 帧。
+/// 关闭所有缓冲、开启 low_delay，保证解码不额外引入帧延迟。
+/// </summary>
+public sealed class H264Decoder : IDisposable
+{
+    private readonly int _width;
+    private readonly int _height;
+    private readonly int _outWidth;
+    private readonly int _outHeight;
+    private readonly Action<byte[], int> _onFrame;
+    private Process? _proc;
+    private Stream? _stdin;
+    private Thread? _thread;
+    private volatile bool _running;
+    /// <summary>启动期就被 ffmpeg 判死的配置错误（滤镜/像素格式配不上），进程还活着但永远不出帧。</summary>
+    private volatile bool _configFailed;
+    /// <summary>待写入解码器的码流队列（收包线程只入队，写管道交给独立线程）。</summary>
+    private readonly Queue<(byte[] Buffer, int Length)> _sendQueue = new();
+    private readonly object _sendLock = new();
+    private int _sendQueueBytes;
+    private Thread? _writeThread;
+
+    /// <summary>输入码流是 H.265 而不是 H.264（ffmpeg 需要不同的 demuxer 名）。</summary>
+    public bool Hevc { get; init; }
+
+    /// <summary>码流是真彩 4:4:4。GPU 缩放后 hwdownload 的格式必须与它一致，否则滤镜配置失败、一帧都不出。</summary>
+    public bool FullChroma { get; init; }
+
+    public H264Decoder(int width, int height, Action<byte[], int> onFrame)
+        : this(width, height, width, height, onFrame)
+    {
+    }
+
+    /// <summary>
+    /// 解码并直接缩放到 outWidth×outHeight。高刷时这一步很关键：
+    /// 全分辨率 BGRA 每帧 20MB，240fps 就是 4.7GB/s，CPU 根本搬不动。
+    /// </summary>
+    public H264Decoder(int width, int height, int outWidth, int outHeight, Action<byte[], int> onFrame)
+    {
+        _width = width;
+        _height = height;
+        _outWidth = outWidth > 0 ? outWidth : width;
+        _outHeight = outHeight > 0 ? outHeight : height;
+        _onFrame = onFrame;
+    }
+
+    public bool Start(string ffmpegPath)
+    {
+        // 先用 CUDA 硬解：4:4:4 的 HEVC 只有 NVDEC 吃得动（实测 2560×1600 硬解 127fps，软解 60fps）。
+        // -hwaccel auto 会挑到 d3d11va，遇上 4:4:4 直接退回软解，帧率刚好卡在 60 下面就一路堆延迟。
+        // 没有 N 卡 / 驱动老会启动即退，这时再退回 auto，别让一台机器没显卡就整条管线崩掉。
+        bool needScale = _outWidth != _width || _outHeight != _height;
+        string mode = Environment.GetEnvironmentVariable("LR_SCALER") ?? string.Empty;
+
+        if (needScale && mode.Length == 0)
+        {
+            // 缩放在 GPU 上做（scale_cuda）：码流在 GPU 里缩到渲染尺寸，再一次性 hwdownload 回内存。
+            // 实测 3440×1440→2560×1072：GPU lanczos ≈160fps、CPU fast_bilinear ≈141fps、CPU lanczos ≈90fps。
+            // 省下来的这半个核就是"帧率顶到 60"和"机器发烫"之间的差额，lanczos 也比双线性锐得多。
+            // NVDEC 出来的硬件帧像素格式随码流走（4:2:0 是 nv12、4:4:4 是 yuv444p），
+            // hwdownload 必须点名这个格式，配不上就整个滤镜链起不来，所以按可能性依次试。
+            string[] chromas = FullChroma
+                ? new[] { "yuv444p", "nv12", "yuv420p" }
+                : new[] { "nv12", "yuv420p", "yuv444p" };
+            foreach (var chroma in chromas)
+            {
+                if (StartCore(ffmpegPath, "cuda", gpuScale: true, chroma)) return true;
+            }
+        }
+
+        if (StartCore(ffmpegPath, "cuda", gpuScale: false, null)) return true;
+        Log.Warn("CUDA 硬解不可用，改用自动选择的解码器");
+        return StartCore(ffmpegPath, "auto", gpuScale: false, null);
+    }
+
+    private bool StartCore(string ffmpegPath, string hwaccel, bool gpuScale, string? hwChroma)
+    {
+        bool needScale = _outWidth != _width || _outHeight != _height;
+        bool useGpuScale = gpuScale && needScale;
+        // 4:4:4 的 HEVC/H.264 解出来仍是 bgra，只是解码器内部保留全色度，所以输出格式不用变
+
+        // CPU 缩放滤波：GPU 路线不可用时的退路。可用环境变量 A/B：
+        // LR_SCALER=bicubic / fast_bilinear / lanczos 强制走 CPU 路线。
+        string cpuFlags = (Environment.GetEnvironmentVariable("LR_SCALER") is { Length: > 0 } s && s != "gpu") ? s : "bicubic";
+
+        var sb = new System.Text.StringBuilder(512);
+        sb.Append($"-hide_banner -loglevel error -nostdin -hwaccel {hwaccel} ");
+        if (useGpuScale) sb.Append("-hwaccel_output_format cuda ");
+        sb.Append("-probesize 65536 -analyzeduration 0 -flags low_delay ");
+        // 帧级多线程会先把 N 帧扣在解码器里再开始出图（N=线程数），
+        // 1080P 上就是一百多毫秒的"画面半天不来"。改成切片级并行：不攒帧、照样多核。
+        // 前提是被控端编码时切了多片（-slices），两边配合才叫真低延迟。
+        sb.Append("-threads 4 -thread_type slice ");
+        sb.Append($"-f {(Hevc ? "hevc" : "h264")} -i pipe:0 ");
+        if (useGpuScale) sb.Append($"-vf scale_cuda={_outWidth}:{_outHeight}:interp_algo=lanczos,hwdownload,format={hwChroma} ");
+        else if (needScale) sb.Append($"-vf scale={_outWidth}:{_outHeight}:flags={cpuFlags} ");
+        // 裸 H.264 管道没有时间戳，ffmpeg 会按 25fps 猜并丢帧（高刷下丢 90%），必须原样输出
+        sb.Append("-fps_mode passthrough -f rawvideo -pix_fmt bgra pipe:1");
+
+        string args = sb.ToString();
+
+        try
+        {
+            var psi = new ProcessStartInfo(ffmpegPath, args)
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+
+            _proc = Process.Start(psi);
+            if (_proc == null) return false;
+
+            _stdin = _proc.StandardInput.BaseStream;
+            _proc.StandardInput.AutoFlush = true;
+            _running = true;
+            _configFailed = false;
+
+            // 必须排空 stderr，否则管道写满会让 ffmpeg 阻塞。
+            // 顺手把"滤镜/格式配不上"这类启动期致命错误捞出来：这种进程会活着空转、
+            // 一帧都不吐，只靠 WaitForExit 判不出来（实测 GPU 缩放拿错像素格式就是这样，
+            // 画面直接全黑，而且再也不会自动退到下一档）。
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    while (_proc.StandardError.ReadLine() is { } line)
+                    {
+                        if (line.Contains("Error reinitializing filters") ||
+                            line.Contains("Invalid output format") ||
+                            line.Contains("Could not open encoder before EOF") ||
+                            line.Contains("Error opening output files"))
+                        {
+                            _configFailed = true;
+                        }
+
+                        Log.Debug($"decoder: {line}");
+                    }
+                }
+                catch
+                {
+                    // 忽略
+                }
+            });
+
+            // 硬解/滤镜不可用时 ffmpeg 会很快退出或报配置失败：等一下再判，坏了就清干净交给下一档
+            for (int waited = 0; waited < 1500; waited += 100)
+            {
+                if (_proc.HasExited || _configFailed) break;
+                Thread.Sleep(100);
+            }
+
+            if (_proc.HasExited || _configFailed)
+            {
+                _running = false;
+                CleanupAfterFailedStart();
+                return false;
+            }
+
+            _thread = new Thread(ReadLoop)
+            {
+                IsBackground = true,
+                Name = "h264-decode",
+            };
+            _thread.Start();
+
+            _writeThread = new Thread(WriteLoop)
+            {
+                IsBackground = true,
+                Name = "h264-feed",
+            };
+            _writeThread.Start();
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"启动解码器失败：{ex.Message}");
+            return false;
+        }
+    }
+
+    private void CleanupAfterFailedStart()
+    {
+        try { _proc?.Kill(true); } catch { /* 已经退了 */ }
+        try { _proc?.Dispose(); } catch { /* 忽略 */ }
+        _proc = null;
+        _stdin = null;
+    }
+
+    private void ReadLoop()
+    {
+        int frameSize = _outWidth * _outHeight * 4;
+        var stream = _proc!.StandardOutput.BaseStream;
+
+        while (_running)
+        {
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(frameSize);
+            int offset = 0;
+            bool complete = false;
+
+            try
+            {
+                while (offset < frameSize)
+                {
+                    int read = stream.Read(buffer, offset, frameSize - offset);
+                    if (read <= 0) break;
+                    offset += read;
+                }
+                complete = offset == frameSize;
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                complete = false;
+            }
+
+            if (!complete)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+                break;
+            }
+
+            try
+            {
+                _onFrame(buffer, frameSize);
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"渲染回调异常：{ex.Message}");
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            Interlocked.Increment(ref _decodedFrames);
+        }
+
+        _running = false;
+    }
+
+    /// <summary>输入码流队列被整队清空时触发（pts 映射表要跟着清，否则延迟读数会永久偏差）。</summary>
+    public event Action? QueueFlushed;
+
+    /// <summary>
+    /// 丢掉还没送进 ffmpeg 的码流，并把"压着多少帧"的计数归零。
+    /// 用来做"跳到下一个关键帧重新起头"：管道里垫着的旧帧不清，
+    /// 画面就会永远慢几百毫秒，帧率数字却照样好看。
+    /// </summary>
+    public void FlushInput()
+    {
+        lock (_sendLock)
+        {
+            foreach (var (buf, _) in _sendQueue) ArrayPool<byte>.Shared.Return(buf);
+            _sendQueue.Clear();
+            _sendQueueBytes = 0;
+            Monitor.PulseAll(_sendLock);
+        }
+
+        Interlocked.Exchange(ref _pushedFrames, 0);
+        Interlocked.Exchange(ref _decodedFrames, 0);
+
+        try { QueueFlushed?.Invoke(); } catch { /* 忽略 */ }
+    }
+
+    /// <summary>送入一个访问单元（一帧 H.264 数据）。</summary>
+    /// <param name="ptsMs">被控端采集这一帧的时刻；0 表示没对齐时钟。</param>
+    /// <param name="keyframe">关键帧不能丢（丢了后面全是花屏）。</param>
+    public void Push(ReadOnlySpan<byte> data, uint ptsMs = 0, bool keyframe = false)
+    {
+        var queue = _sendQueue;
+        if (queue == null || !_running) return;
+
+        // 不能在这里同步写管道：收包线程一旦被 ffmpeg 的 stdin 顶住，
+        // TCP 窗口就被压回去，编码端要么丢帧、要么把帧堆在它自己的缓冲里，
+        // 表现出来就是"帧率一路爬坡 / 隔一阵整片卡住再慢慢恢复"。
+        // 改成投进有界队列、由独立线程写：收包线程永远不被解码器拖住。
+        byte[] copy = ArrayPool<byte>.Shared.Rent(data.Length);
+        data.CopyTo(copy);
+
+        lock (_sendLock)
+        {
+            if (_sendQueueBytes + data.Length > SendQueueLimitBytes)
+            {
+                // 队满说明解码器真跟不上，丢这一帧并把队列清空：
+                // 让码流尽快跳到下一个关键帧重新同步，比拖着几百毫秒的陈旧画面强。
+                ArrayPool<byte>.Shared.Return(copy);
+                foreach (var (buf, _) in queue) ArrayPool<byte>.Shared.Return(buf);
+                queue.Clear();
+                _sendQueueBytes = 0;
+                Interlocked.Increment(ref _droppedPackets);
+                Monitor.PulseAll(_sendLock);
+                // 队列一清，外面那张"第几帧对应哪个采集时刻"的表全废了，得让它一起清，
+                // 否则每丢一次，画面延迟显示就永久偏差一大截（实测偏差 700ms，看着像管线坏了）。
+                try { QueueFlushed?.Invoke(); } catch { /* 忽略 */ }
+                return;
+            }
+
+            queue.Enqueue((copy, data.Length));
+            _sendQueueBytes += data.Length;
+            Interlocked.Increment(ref _pushedFrames);
+            Monitor.PulseAll(_sendLock);
+        }
+    }
+
+    // 1MB ≈ 0.4 秒的压缩码流（60fps 2.4MB/s）。原来给 8MB / 3MB，等于允许"解码落后 1~3 秒才反压"，
+    // 反压来之前用户已经在看远古画面了。真溢出时整队清掉、等下一个 IDR 重新同步，
+    // 延迟立刻回到几十毫秒——这比"拖着一秒前的画面继续放"对动鼠标的人友好得多。
+    private const int SendQueueLimitBytes = 1 * 1024 * 1024;
+
+    /// <summary>码流允许迟到多久还值得解。跟 ClientSession 的 150ms 对齐。</summary>
+    private const int MaxFrameAgeMs = 150;
+
+    /// <summary>被丢掉的迟到帧数（统计行用）。</summary>
+    public long DroppedLate;
+    private long _droppedPackets;
+
+    /// <summary>已送进 ffmpeg 的帧数 / 已吐出来的帧数。</summary>
+    private long _pushedFrames;
+    private long _decodedFrames;
+
+    /// <summary>
+    /// 管道里还压着多少帧（送进去但没吐出来）。
+    /// 这个数字是"画面延迟"唯一诚实的来源：它不为 0，画面就是慢的。
+    /// </summary>
+    public long InFlight => Interlocked.Read(ref _pushedFrames) - Interlocked.Read(ref _decodedFrames);
+
+    private void WriteLoop()
+    {
+        var stdin = _stdin;
+        var queue = _sendQueue;
+        if (stdin == null || queue == null) return;
+
+        while (_running)
+        {
+            byte[] buffer;
+            int length;
+
+            lock (_sendLock)
+            {
+                while (_running && queue.Count == 0) Monitor.Wait(_sendLock, 200);
+                if (!_running) return;
+                if (queue.Count == 0) continue;
+
+                (buffer, length) = queue.Dequeue();
+                _sendQueueBytes -= length;
+            }
+
+            try
+            {
+                stdin.Write(buffer, 0, length);
+                stdin.Flush();
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                _running = false;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        _running = false;
+
+        // 叫醒等待数据的写线程，并把队列里还没送出去的码流还给池子
+        lock (_sendLock)
+        {
+            foreach (var (buf, _) in _sendQueue) ArrayPool<byte>.Shared.Return(buf);
+            _sendQueue.Clear();
+            _sendQueueBytes = 0;
+            Monitor.PulseAll(_sendLock);
+        }
+
+        try { _stdin?.Close(); } catch { /* 忽略 */ }
+
+        try
+        {
+            if (_proc is { HasExited: false }) _proc.Kill(true);
+        }
+        catch
+        {
+            // 忽略
+        }
+
+        try { _proc?.Dispose(); } catch { /* 忽略 */ }
+        _proc = null;
+        _stdin = null;
+    }
+}
+

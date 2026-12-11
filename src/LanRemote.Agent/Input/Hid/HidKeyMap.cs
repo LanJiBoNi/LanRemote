@@ -1,0 +1,117 @@
+namespace LanRemote.Agent.Input.Hid;
+
+/// <summary>
+/// Windows 扫描码（Set 1 + 扩展标志）→ HID Keyboard 用法号（HID Usage ID）。
+///
+/// 为什么必须换一套编号：控制端发的是扫描码（0x1E = A），而 HID 键盘报文里是
+/// 用法号（0x04 = A）。这两套完全是两个体系，硬凑会让游戏里按键全错位。
+/// 修饰键（Ctrl/Shift/Alt/Win）在 HID 里不是"键",而是修饰键位图的第 0~7 位，
+/// 单独用 0xE0~0xE7 表示，注入时转成位。
+/// </summary>
+public static class HidKeyMap
+{
+    public const byte UsageLeftControl = 0xE0;
+    public const byte UsageLeftShift = 0xE1;
+    public const byte UsageLeftAlt = 0xE2;
+    public const byte UsageLeftGui = 0xE3;
+    public const byte UsageRightControl = 0xE4;
+    public const byte UsageRightShift = 0xE5;
+    public const byte UsageRightAlt = 0xE6;
+    public const byte UsageRightGui = 0xE7;
+
+    private static readonly Dictionary<ushort, byte> Table = Build();
+
+    /// <summary>
+    /// 扫描码 → HID 用法号。返回 false 表示这张表里没有（多媒体键、厂商自定义键等），
+    /// 调用方应当丢掉这个键而不是瞎猜一个用法号。
+    /// </summary>
+    public static bool TryMap(int scanCode, bool extended, out byte usage)
+    {
+        int key = (extended ? 0x100 : 0) | (scanCode & 0xFF);
+        return Table.TryGetValue((ushort)key, out usage);
+    }
+
+    public static bool IsModifier(byte usage) => usage >= UsageLeftControl && usage <= UsageRightGui;
+
+    /// <summary>修饰键用法号 → 修饰键字节里对应的位。</summary>
+    public static byte ModifierBit(byte usage) => (byte)(1 << (usage - UsageLeftControl));
+
+    private static Dictionary<ushort, byte> Build()
+    {
+        // (扫描码 | 扩展位 0x100, HID 用法号)
+        var pairs = new (ushort Scan, byte Usage)[]
+        {
+            (0x01, 0x29), // Esc
+            (0x02, 0x1E), (0x03, 0x1F), (0x04, 0x20), (0x05, 0x21), (0x06, 0x22),
+            (0x07, 0x23), (0x08, 0x24), (0x09, 0x25), (0x0A, 0x26), (0x0B, 0x27),
+            (0x0C, 0x2D), // -
+            (0x0D, 0x2E), // =
+            (0x0E, 0x2A), // Backspace
+            (0x0F, 0x2B), // Tab
+            (0x10, 0x14), (0x11, 0x1A), (0x12, 0x08), (0x13, 0x15), (0x14, 0x17),
+            (0x15, 0x1C), (0x16, 0x18), (0x17, 0x0C), (0x18, 0x12), (0x19, 0x13),
+            (0x1A, 0x2F), // [
+            (0x1B, 0x30), // ]
+            (0x1C, 0x28), // Enter
+            (0x1D, UsageLeftControl),
+            (0x1E, 0x04), (0x1F, 0x16), (0x20, 0x07), (0x21, 0x09), (0x22, 0x0A),
+            (0x23, 0x0B), (0x24, 0x0D), (0x25, 0x0E), (0x26, 0x0F),
+            (0x27, 0x33), // ;
+            (0x28, 0x34), // '
+            (0x29, 0x35), // `
+            (0x2A, UsageLeftShift),
+            (0x2B, 0x31), // backslash
+            (0x2C, 0x1D), (0x2D, 0x1B), (0x2E, 0x06), (0x2F, 0x19), (0x30, 0x05),
+            (0x31, 0x11), (0x32, 0x10),
+            (0x33, 0x36), // ,
+            (0x34, 0x37), // .
+            (0x35, 0x38), // /
+            (0x36, UsageRightShift),
+            (0x37, 0x55), // 小键盘 *
+            (0x38, UsageLeftAlt),
+            (0x39, 0x2C), // Space
+            (0x3A, 0x39), // CapsLock
+            (0x3B, 0x3A), (0x3C, 0x3B), (0x3D, 0x3C), (0x3E, 0x3D), (0x3F, 0x3E),
+            (0x40, 0x3F), (0x41, 0x40), (0x42, 0x41), (0x43, 0x42), (0x44, 0x43), // F1..F10
+            (0x45, 0x53), // NumLock
+            (0x46, 0x47), // ScrollLock
+            (0x47, 0x5F), (0x48, 0x60), (0x49, 0x61), // 小键盘 7 8 9
+            (0x4A, 0x56), // 小键盘 -
+            (0x4B, 0x5C), (0x4C, 0x5D), (0x4D, 0x5E), // 小键盘 4 5 6
+            (0x4E, 0x57), // 小键盘 +
+            (0x4F, 0x59), (0x50, 0x5A), (0x51, 0x5B), // 小键盘 1 2 3
+            (0x52, 0x62), // 小键盘 0
+            (0x53, 0x63), // 小键盘 .
+            (0x56, 0x64), // 102 键上的 < >
+            (0x57, 0x44), (0x58, 0x45), // F11 F12
+
+            // 扩展键（E0 前缀）
+            (0x100 | 0x1C, 0x58), // 小键盘 Enter
+            (0x100 | 0x1D, UsageRightControl),
+            (0x100 | 0x35, 0x54), // 小键盘 /
+            (0x100 | 0x37, 0x46), // PrintScreen
+            (0x100 | 0x38, UsageRightAlt),
+            (0x100 | 0x47, 0x4A), // Home
+            (0x100 | 0x48, 0x52), // Up
+            (0x100 | 0x49, 0x4B), // PageUp
+            (0x100 | 0x4B, 0x50), // Left
+            (0x100 | 0x4D, 0x4F), // Right
+            (0x100 | 0x4F, 0x4D), // End
+            (0x100 | 0x50, 0x51), // Down
+            (0x100 | 0x51, 0x4E), // PageDown
+            (0x100 | 0x52, 0x49), // Insert
+            (0x100 | 0x53, 0x4C), // Delete
+            (0x100 | 0x5B, UsageLeftGui),
+            (0x100 | 0x5C, UsageRightGui),
+            (0x100 | 0x5D, 0x65), // 菜单键
+        };
+
+        var table = new Dictionary<ushort, byte>(pairs.Length);
+        foreach (var (scan, usage) in pairs)
+        {
+            table[scan] = usage;
+        }
+
+        return table;
+    }
+}

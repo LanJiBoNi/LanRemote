@@ -1,0 +1,4 @@
+=== mergeM1  TrueColor=True  30s ===
+client CPU 36% 核 | agent CPU 2% 核
+--- 被控端出帧（每 3 秒） ---
+--- 控制端画面统计（每 5 秒） ---

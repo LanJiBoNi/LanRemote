@@ -1,0 +1,886 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.Text;
+using LanRemote.Shared;
+
+namespace LanRemote.Agent.Encoding;
+
+/// <summary>
+/// 通过 ffmpeg 子进程做硬件编码（H.264 或 H.265），输出 Annex-B 码流后再按访问单元（一帧）切分。
+/// 编码器候选顺序：NVENC → QSV → AMF → libx*（软件兜底）。
+/// 真彩 4:4:4 打开时改用 yuv444p/high444，文字与彩色细边不再被色度抽样糊掉。
+/// </summary>
+public sealed unsafe class H264Encoder : IVideoEncoder
+{
+    private static readonly string[] H264Candidates = { "h264_nvenc", "h264_qsv", "h264_amf", "libx264" };
+    private static readonly string[] HevcCandidates = { "hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265" };
+
+    private readonly string _ffmpegPath;
+    private readonly object _gate = new();
+    private readonly AnnexBSplitter _splitter = new();
+    private Action<EncodedPacket>? _onPacket;
+    private Process? _proc;
+    private Stream? _stdin;
+    private Thread? _stdoutThread;
+    private Thread? _stderrThread;
+    private volatile bool _running;
+    private string _encoderName = "h264";
+    private int _width;
+    private int _height;
+    private int _fps;
+    private int _bitrateKbps;
+
+    /// <summary>≥0 表示由 ffmpeg 用 DXGI 输出该序号自行抓屏；-1 表示从管道收 BGRA。</summary>
+    private int _grabOutputIndex = -1;
+
+    /// <summary>true = 用 gdigrab 按矩形抓屏（虚拟屏专用，规避 ddagrab 的行跨距错位）。</summary>
+    private bool _gdi;
+    private int _gdiX;
+    private int _gdiY;
+    private int _outWidth;
+    private int _outHeight;
+    private long _lastStartTicks;
+    private const int KeyframeRestartCooldownMs = 1200;
+    private readonly StringBuilder _stderrTail = new();
+
+    public H264Encoder(string ffmpegPath)
+    {
+        _ffmpegPath = ffmpegPath;
+    }
+
+    public VideoCodec Codec => Hevc ? VideoCodec.H265 : VideoCodec.H264;
+
+    /// <summary>用 H.265 编码（需要 ffmpeg 带 hevc_nvenc / libx265）。</summary>
+    public bool Hevc { get; init; }
+
+    /// <summary>真彩 4:4:4：色度不抽样，文字边缘不发虚（码率约翻倍）。</summary>
+    public bool TrueColor { get; init; }
+
+    /// <summary>实际生效的 4:4:4（显卡不支持时会回退成 false）。</summary>
+    public bool EffectiveTrueColor => _effectiveTrueColor;
+
+    private bool _effectiveTrueColor;
+
+    public string Name => _encoderName;
+
+    /// <summary>当前真正生效的编码器是不是软件编码（libx264/libx265）。</summary>
+    public bool IsSoftwareEncoder => _encoderName.StartsWith("lib", StringComparison.Ordinal);
+
+    private static readonly Dictionary<string, bool> TrueColorProbe = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object ProbeGate = new();
+
+    /// <summary>
+    /// 这台机器的硬件编码器到底能不能出 4:4:4。只探测一次并缓存：
+    /// 用 320×240 的黑帧走一遍真实编码器，能 exit 0 才算支持。
+    /// GeForce 的 NVENC 不支持 HEVC 4:4:4 是常态，这种机器上如果硬上 4:4:4，
+    /// 就会掉到 libx265 软编、帧率腰斩到 30fps 并且延迟越滚越大——所以宁可提前说不支持。
+    /// </summary>
+    public static bool HardwareSupportsTrueColor(string? ffmpegPath, bool hevc)
+    {
+        if (string.IsNullOrEmpty(ffmpegPath)) return false;
+
+        string key = hevc ? "hevc" : "h264";
+        lock (ProbeGate)
+        {
+            if (TrueColorProbe.TryGetValue(key, out bool cached)) return cached;
+        }
+
+        string[] hardware = hevc
+            ? new[] { "hevc_nvenc", "hevc_qsv", "hevc_amf" }
+            : new[] { "h264_nvenc", "h264_qsv", "h264_amf" };
+
+        bool ok = false;
+        foreach (string encoder in hardware)
+        {
+            if (ProbeEncoder(ffmpegPath, encoder)) { ok = true; break; }
+        }
+
+        lock (ProbeGate) { TrueColorProbe[key] = ok; }
+        Log.Info($"真彩 4:4:4 {(ok ? "可用" : "不可用")}：{(hevc ? "HEVC" : "H.264")} 硬件编码器{(ok ? "支持" : "不支持")} yuv444p");
+        return ok;
+    }
+
+    private static bool ProbeEncoder(string ffmpegPath, string encoder)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo(ffmpegPath)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true,
+            };
+            foreach (string a in new[]
+                     {
+                         "-hide_banner", "-loglevel", "error", "-nostdin",
+                         "-f", "lavfi", "-i", "color=c=black:s=320x240:r=30:d=0.1",
+                         "-c:v", encoder, "-pix_fmt", "yuv444p", "-f", "null", "-",
+                     })
+            {
+                psi.ArgumentList.Add(a);
+            }
+
+            using var p = Process.Start(psi);
+            if (p == null) return false;
+            p.StandardError.ReadToEnd();
+            p.StandardOutput.ReadToEnd();
+            if (!p.WaitForExit(8000))
+            {
+                try { p.Kill(true); } catch { /* 忽略 */ }
+                return false;
+            }
+
+            return p.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>控制端时钟 − 本机时钟（毫秒），用于给每帧打采集时刻；0 表示未对齐。</summary>
+    public long ClockOffsetMs { get; init; }
+
+    /// <summary>控制端是否带了时钟（同机偏移 0 也算对齐）。</summary>
+    public bool ClockAligned { get; init; }
+
+    /// <summary>实时时钟偏移来源：心跳会不断校准它，写帧时每帧现取，避免用到握手时的旧值。</summary>
+    public Func<(long OffsetMs, bool Aligned)>? ClockSource { get; init; }
+
+    /// <summary>是否由 ffmpeg 自己抓屏（DXGI Desktop Duplication），此时 PushFrame 无效。</summary>
+    public bool IsGrabMode => _grabOutputIndex >= 0;
+
+    public bool IsAlive => _running && _proc is { HasExited: false };
+
+    /// <summary>
+    /// ffmpeg 子进程会继承"调用线程"所在的窗口站桌面。
+    /// 安全桌面（UAC / 登录）期间先把这个线程切到 Winlogon，再 Start，
+    /// ddagrab 复制的就是安全桌面本身，而不是已经不可见的 Default。
+    /// </summary>
+    public static Action? PrepareDesktop;
+
+    public void Start(int width, int height, int fps, int bitrateKbps, Action<EncodedPacket> onPacket)
+    {
+        lock (_gate)
+        {
+            _grabOutputIndex = -1;
+            _gdi = false;
+            _width = width;
+            _height = height;
+            _fps = Math.Clamp(fps, 5, 240);
+            _bitrateKbps = Math.Clamp(bitrateKbps, 500, 200_000);
+            _onPacket = onPacket;
+            StartProcessLocked();
+        }
+    }
+
+    /// <summary>
+    /// 由 ffmpeg 用 DXGI Desktop Duplication 直接抓屏并编码。
+    /// 跳过了 CPU 抓屏与 20MB/帧的管道拷贝，是跑满高刷的唯一现实路径。
+    /// outWidth/outHeight 交给 ffmpeg 缩放输出（虚拟分辨率），带宽与显示分辨率解耦。
+    /// </summary>
+    public void StartGrab(int outputIndex, int width, int height, int fps, int bitrateKbps,
+        Action<EncodedPacket> onPacket, int outWidth = 0, int outHeight = 0)
+    {
+        lock (_gate)
+        {
+            _gdi = false;
+            _grabOutputIndex = Math.Max(0, outputIndex);
+            _width = width;
+            _height = height;
+            _fps = Math.Clamp(fps, 5, 240);
+            _bitrateKbps = Math.Clamp(bitrateKbps, 500, 200_000);
+            _onPacket = onPacket;
+            _outWidth = outWidth > 0 && outWidth != width ? outWidth & ~1 : 0;
+            _outHeight = _outWidth > 0 && outHeight > 0 ? outHeight & ~1 : 0;
+            StartProcessLocked();
+        }
+    }
+
+    /// <summary>
+    /// 用 ffmpeg 自带的 gdigrab 抓屏并编码，专给虚拟屏（IddCx）用。
+    ///
+    /// 2026-12-11 实测：桌面搬到 VDD 虚拟屏后继续用 ddagrab 抓 \\.\DISPLAY86，
+    /// 抓出来是横向斜切条纹 + 扫描线错乱（用户截图那种"画面坏了"）——
+    /// ddagrab 按驱动上报的宽度算行跨距，实际 pitch 却是驱动合成面的 pitch，两者不一致，
+    /// 每一行都错开一段，越往下越偏，看起来就是斜纹。换 gdigrab 走 GDI BitBlt，
+    /// 拿的是 DWM 已经合成好的桌面位图，行跨距由系统负责，不会再错位。
+    /// 代价是帧要过一次内存（1080p 级别完全扛得住），换来的是虚拟屏上画面正确。
+    /// </summary>
+    public void StartGdi(int x, int y, int width, int height, int fps, int bitrateKbps,
+        Action<EncodedPacket> onPacket, int outWidth = 0, int outHeight = 0)
+    {
+        lock (_gate)
+        {
+            _gdi = true;
+            _gdiX = x;
+            _gdiY = y;
+            _grabOutputIndex = 0; // 让 IsGrabMode/PushFrame 走"ffmpeg 自己抓"的分支
+            _width = width;
+            _height = height;
+            _fps = Math.Clamp(fps, 5, 240);
+            _bitrateKbps = Math.Clamp(bitrateKbps, 500, 200_000);
+            _onPacket = onPacket;
+            _outWidth = outWidth > 0 && outWidth != width ? outWidth & ~1 : 0;
+            _outHeight = _outWidth > 0 && outHeight > 0 ? outHeight & ~1 : 0;
+            StartProcessLocked();
+        }
+    }
+
+    /// <summary>动态改帧率/码率：只在参数真的变化时重启，避免无谓断流。</summary>
+    public bool TryUpdateQuality(int fps, int bitrateKbps)
+    {
+        lock (_gate)
+        {
+            if (!_running) return false;
+
+            int newFps = Math.Clamp(fps, 5, 240);
+            int newBitrate = Math.Clamp(bitrateKbps, 500, 200_000);
+            if (newFps == _fps && Math.Abs(newBitrate - _bitrateKbps) < 200) return false;
+
+            _fps = newFps;
+            _bitrateKbps = newBitrate;
+            StopProcessLocked();
+            StartProcessLocked();
+            Log.Info($"画质已调整：{_fps}fps / {_bitrateKbps}kbps");
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// 控制端要求一个新关键帧。
+    ///
+    /// 这里**不再**重启 ffmpeg：重启一次要 0.8 秒、画面冻结，而且 NVENC 的码率控制是从零
+    /// 重新爬坡的——控制端那边正好在等 IDR，两边一叠加就是"掉到个位数帧率、再花一分钟爬回来"。
+    /// GOP 已经压到 1 秒（见 BuildArgs 里的 gop），自然 IDR 最坏 1 秒就到，等它就够了。
+    /// 只有在"连续被催"（说明自然 IDR 根本没出来，编码器假活）时才真重启。
+    /// </summary>
+    public void RequestKeyframe()
+    {
+        lock (_gate)
+        {
+            if (!_running) return;
+
+            long now = Environment.TickCount64;
+            if (now - _lastKeyframeRequestTicks > 6000) _keyframeRequestBurst = 0;
+            _lastKeyframeRequestTicks = now;
+            _keyframeRequestBurst++;
+
+            // 6 秒内被催到第 3 次，才认为是编码器真的不出 IDR，走重启
+            if (_keyframeRequestBurst < 3) return;
+            if (now - _lastStartTicks < KeyframeRestartCooldownMs) return;
+
+            _keyframeRequestBurst = 0;
+            Log.Warn("控制端连续请求关键帧仍无 IDR，重启编码管道");
+            StopProcessLocked();
+            StartProcessLocked();
+        }
+    }
+
+    private long _lastKeyframeRequestTicks;
+    private int _keyframeRequestBurst;
+
+    private void StartProcessLocked()
+    {
+        if (TryStartCandidates(TrueColor))
+        {
+            _effectiveTrueColor = TrueColor;
+            return;
+        }
+
+        // 4:4:4 在部分显卡上不被 NVENC/QSV 支持（只支持 4:2:0），libx26x 的 4:4:4 又会把 4K 打成幻灯片。
+        // 这种情况退 4:2:0 保住帧率：画面照常，只是色度回到抽样，绝不因为一个画质开关把远控拖死。
+        if (TrueColor && TryStartCandidates(false))
+        {
+            _effectiveTrueColor = false;
+            Log.Warn("这台机器的硬件编码器不支持真彩 4:4:4，已回退 4:2:0");
+            return;
+        }
+
+        throw new InvalidOperationException($"所有 {(Hevc ? "H.265" : "H.264")} 编码器均启动失败，请检查 ffmpeg 安装");
+    }
+
+    private bool TryStartCandidates(bool trueColor)
+    {
+        var available = Ffmpeg.GetEncoders(_ffmpegPath);
+        var candidates = Hevc ? HevcCandidates : H264Candidates;
+        var order = candidates.Where(c => available.Count == 0 || available.Contains(c)).ToList();
+        if (order.Count == 0) order.Add(Hevc ? "libx265" : "libx264");
+
+        foreach (var encoder in order)
+        {
+            // 软编的 4:4:4 在 1440p 以上跑不动 60fps：2560×1600 实测只有 ~30fps，
+            // 而且管道积压会让"画面"延迟一路涨到 2 秒。这种情况不叫"能真彩"，直接判不支持。
+            if (trueColor && encoder.StartsWith("lib", StringComparison.Ordinal))
+            {
+                Log.Warn($"真彩 4:4:4 跳过软件编码器 {encoder}（跑不动 60fps，会把画面拖成幻灯片）");
+                continue;
+            }
+
+            if (TryStartProcess(encoder, trueColor, out string error))
+            {
+                _encoderName = encoder;
+                _lastStartTicks = Environment.TickCount64;
+                string family = Hevc ? "H.265" : "H.264";
+                string color = trueColor ? " 4:4:4" : string.Empty;
+                if (_grabOutputIndex >= 0)
+                {
+                    Log.Ok($"{family}{color} 编码器已启动：{encoder} · DXGI 输出 #{_grabOutputIndex} @ {_fps}fps {_bitrateKbps}kbps");
+                }
+                else
+                {
+                    Log.Ok($"{family}{color} 编码器已启动：{encoder} @ {_width}x{_height} {_fps}fps {_bitrateKbps}kbps");
+                }
+                return true;
+            }
+
+            Log.Warn($"编码器 {encoder} 启动失败：{error}");
+        }
+
+        return false;
+    }
+
+    private bool TryStartProcess(string encoder, bool trueColor, out string error)
+    {
+        error = string.Empty;
+        var args = BuildArguments(encoder, Hevc, trueColor, _width, _height, _fps, _bitrateKbps, _grabOutputIndex, _outWidth, _outHeight,
+            _gdi, _gdiX, _gdiY);
+
+        var psi = new ProcessStartInfo(_ffmpegPath, args)
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+        };
+
+        Process? proc = null;
+        try
+        {
+            // 让 ffmpeg 落到"当前输入桌面"上（安全桌面期间即 Winlogon）
+            try { PrepareDesktop?.Invoke(); } catch (Exception ex) { Log.Warn($"切换 ffmpeg 启动桌面失败：{ex.Message}"); }
+
+            proc = Process.Start(psi);
+            if (proc == null)
+            {
+                error = "无法创建进程";
+                return false;
+            }
+
+            _proc = proc;
+            _stdin = proc.StandardInput.BaseStream;
+            proc.StandardInput.AutoFlush = true;
+            _stderrTail.Clear();
+            _splitter.Reset();
+            _splitter.ClockOffsetMs = ClockOffsetMs;
+            _splitter.ClockAligned = ClockAligned;
+            _splitter.Clock = ClockSource;
+            _splitter.Hevc = Hevc;
+            _running = true;
+
+            _stderrThread = new Thread(() => DrainStderr(proc))
+            {
+                IsBackground = true,
+                Name = "h264-stderr",
+            };
+            _stderrThread.Start();
+
+            _stdoutThread = new Thread(() => ReadLoop(proc))
+            {
+                IsBackground = true,
+                Name = "h264-stdout",
+            };
+            _stdoutThread.Start();
+
+            // 给编码器一点时间暴露初始化错误（例如显卡不支持该配置）
+            if (proc.WaitForExit(700))
+            {
+                _running = false;
+                error = _stderrTail.Length > 0 ? _stderrTail.ToString() : $"进程退出码 {proc.ExitCode}";
+                CleanupProcess(proc);
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            if (proc != null) CleanupProcess(proc);
+            return false;
+        }
+    }
+
+    private static string BuildArguments(string encoder, bool hevc, bool trueColor, int width, int height, int fps, int kbps,
+        int grabIndex = -1, int outWidth = 0, int outHeight = 0, bool gdi = false, int gdiX = 0, int gdiY = 0)
+    {
+        int gop = Math.Max(8, fps);
+        // VBV 缓冲给一整秒（kbps）意味着码控可以攒下一秒钟的画面再吐，
+        // 静止桌面看不出来，一动就是"画面半天不来"。压到 1/4 秒，队列短、延迟就跟着塌下来。
+        int bufsize = Math.Max(96, kbps / 4);
+        bool scaled = outWidth > 0 && outHeight > 0;
+        // 4:4:4 时色度全采样；硬件编码器的 GPU 直通路径只吃 4:2:0，所以真彩一律走下载+滤镜
+        string pixFmt = trueColor ? (hevc ? "yuv444p" : "yuv444p") : "nv12";
+        string swPixFmt = trueColor ? "yuv444p" : "yuv420p";
+        bool gpuPassthrough = !trueColor && encoder is "h264_nvenc" or "hevc_nvenc";
+        var sb = new StringBuilder(360);
+        sb.Append("-hide_banner -loglevel error -nostdin ");
+
+        if (gdi)
+        {
+            // 虚拟屏专用：gdigrab 用 GDI BitBlt 拿 DWM 合成好的桌面位图，行跨距由系统保证，
+            // 不会再出现 ddagrab 读 IddCx 合成面时的横向斜切条纹。
+            sb.Append($"-f gdigrab -framerate {fps} -draw_mouse 0 -offset_x {gdiX} -offset_y {gdiY} -video_size {width}x{height} -i desktop ");
+        }
+        else if (grabIndex >= 0)
+        {
+            // ffmpeg 内部用 DXGI Desktop Duplication 抓屏，帧始终留在显存里
+            // draw_mouse=0：光标不再编进画面。编进画面的话它只能跟着帧率走（60 次/秒），
+            // 快速甩动时看到的是一串"瞬移"的点、没有轨迹；而且光标每动一下都要重新编码一块区域，
+            // 白白吃掉码率和帧耗时。现在由控制端按输入事件自绘（AgentCapabilities.SelfDrawnCursor），
+            // 光标是 250Hz + 零网络延迟，画面只管内容。
+            sb.Append($"-f lavfi -i ddagrab=framerate={fps}:output_idx={grabIndex}:draw_mouse=0 ");
+        }
+        else
+        {
+            sb.Append($"-f rawvideo -pix_fmt bgra -s {width}x{height} -r {fps} -i pipe:0 ");
+        }
+
+        sb.Append("-an ");
+
+        // ddagrab 出来的是 d3d11 硬件帧：NVENC 可以直接吃；需要缩放时先下载到内存，
+        // 用 fast_bilinear 换速度（这一层是"虚拟分辨率"的实现点）。
+        if (grabIndex >= 0 && !gdi)
+        {
+            if (scaled)
+            {
+                // fast_bilinear 缩出来的画面发虚、细字边发灰（两段缩放里这是最糊的一段），
+                // 改成 bicubic：同尺寸下 CPU 只多几个点，清晰度明显高一档。
+                sb.Append($"-vf hwdownload,format=bgra,scale={outWidth}:{outHeight}:flags=bicubic,format={pixFmt} ");
+            }
+            else if (!gpuPassthrough)
+            {
+                sb.Append($"-vf hwdownload,format=bgra,format={pixFmt} ");
+            }
+        }
+        else
+        {
+            sb.Append(scaled
+                ? $"-vf scale={outWidth}:{outHeight}:flags=bicubic,format={swPixFmt} "
+                : $"-vf format={swPixFmt} ");
+        }
+
+        switch (encoder)
+        {
+            case "h264_nvenc":
+                // VBR + CQ：静止画面几乎不占带宽，动起来又能吃满上限。
+                // 恒定 CBR 会让静态桌面白白烧掉 40Mbps，这是"低能耗"最大的浪费点。
+                // p1 保时延（p4 同类画面会多 10+ ms）；清晰度靠 cq 与空间自适应量化顶住细笔画
+                sb.Append("-c:v h264_nvenc -preset p1 -tune ll -rc vbr -cq 19 -spatial_aq 1 -aq-strength 8 ");
+                sb.Append($"-b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-g {gop} -bf 0 -delay 0 -forced-idr 1 -profile:v {(trueColor ? "high444p" : "high")} ");
+                // rc-lookahead=0：NVENC 默认会往前看几帧再决定码率，等于先把画面扣在显存里
+                sb.Append("-rc-lookahead 0 -zerolatency 1 ");
+                // 一帧切成 4 片：控制端才能用切片级并行解码（-thread_type slice），
+                // 既不多等技术多核，也不像帧级并行那样先攒几帧再出图
+                sb.Append("-slices 4 ");
+                break;
+
+            case "hevc_nvenc":
+                // 同画质比 H.264 省 30~40% 带宽；调优项与 H.264 一致，profile 交给 ffmpeg 按 pix_fmt 选
+                sb.Append("-c:v hevc_nvenc -preset p1 -tune ll -rc vbr -cq 20 -spatial_aq 1 -aq-strength 8 ");
+                sb.Append($"-b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-g {gop} -bf 0 -delay 0 -forced-idr 1 ");
+                sb.Append("-rc-lookahead 0 -zerolatency 1 -slices 4 ");
+                break;
+
+            case "hevc_qsv":
+                sb.Append($"-c:v hevc_qsv -preset veryfast -b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-g {gop} -bf 0 -low_power 0 ");
+                break;
+
+            case "hevc_amf":
+                sb.Append($"-c:v hevc_amf -quality speed -rc vbr_peak -b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-g {gop} -bf 0 ");
+                break;
+
+            case "h264_qsv":
+                sb.Append($"-c:v h264_qsv -preset veryfast -b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-g {gop} -bf 0 -look_ahead 0 -async_depth 1 ");
+                break;
+
+            case "h264_amf":
+                sb.Append($"-c:v h264_amf -quality speed -rc vbr_peak -b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-g {gop} -bf 0 ");
+                break;
+
+            case "libx265":
+                sb.Append("-c:v libx265 -preset ultrafast -tune zerolatency -pix_fmt " + swPixFmt + " ");
+                sb.Append($"-b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-x265-params log-level=error:bframes=0:rc-lookahead=0:sync-lookahead=0:scenecut=0:slices=4:keyint={gop} ");
+                break;
+
+            default:
+                sb.Append("-c:v libx264 -preset superfast -tune zerolatency ");
+                sb.Append($"-profile:v {(trueColor ? "high444" : "high")} ");
+                sb.Append($"-bf 0 -g {gop} -b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append("-x264-params sync-lookahead=0:rc-lookahead=0:scenecut=0:slices=4 ");
+                break;
+        }
+
+        sb.Append(hevc ? "-f hevc -flush_packets 1 pipe:1" : "-f h264 -flush_packets 1 pipe:1");
+        return sb.ToString();
+    }
+
+    private void ReadLoop(Process proc)
+    {
+        var stream = proc.StandardOutput.BaseStream;
+        var buffer = ArrayPool<byte>.Shared.Rent(256 * 1024);
+
+        try
+        {
+            while (_running)
+            {
+                int read = stream.Read(buffer, 0, buffer.Length);
+                if (read <= 0) break;
+                _splitter.Feed(buffer.AsSpan(0, read), EmitPacket);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            // 进程被关闭，正常退出
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"H.264 读取线程异常：{ex.Message}");
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private void EmitPacket(byte[] buffer, int length, bool keyframe)
+    {
+        var callback = _onPacket;
+        if (callback == null)
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            return;
+        }
+
+        var packet = new EncodedPacket(buffer, length, keyframe, VideoCodec.H264);
+        try
+        {
+            callback(packet);
+        }
+        finally
+        {
+            packet.Dispose();
+        }
+    }
+
+    private void DrainStderr(Process proc)
+    {
+        try
+        {
+            var reader = proc.StandardError;
+            while (true)
+            {
+                string? line = reader.ReadLine();
+                if (line == null) break;
+                if (line.Length == 0) continue;
+
+                lock (_stderrTail)
+                {
+                    if (_stderrTail.Length > 4096) _stderrTail.Remove(0, _stderrTail.Length - 2048);
+                    _stderrTail.AppendLine(line);
+                }
+            }
+        }
+        catch
+        {
+            // 忽略
+        }
+    }
+
+    public void PushFrame(IntPtr bits, int stride, int width, int height)
+    {
+        if (_grabOutputIndex >= 0) return; // ffmpeg 自己抓屏，不需要外部喂帧
+
+        var stdin = _stdin;
+        if (stdin == null || !_running) return;
+
+        int length = stride * height;
+        var span = new ReadOnlySpan<byte>((void*)bits, length);
+
+        try
+        {
+            stdin.Write(span);
+            stdin.Flush();
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            // 编码进程已崩溃：标记不存活，由会话层决定是否重启
+            _running = false;
+            Log.Warn("H.264 编码进程写入失败，可能已退出");
+        }
+    }
+
+    private void DrainStderrIfAny()
+    {
+        lock (_stderrTail)
+        {
+            if (_stderrTail.Length > 0)
+            {
+                Log.Error($"ffmpeg: {_stderrTail.ToString().Trim()}");
+                _stderrTail.Clear();
+            }
+        }
+    }
+
+    private void CleanupProcess(Process proc)
+    {
+        try
+        {
+            if (!proc.HasExited) proc.Kill(true);
+            // 一定要等进程真的死透：Kill 只是发信号，DXGI 桌面复制的句柄要等进程对象回收才释放。
+            // 不等就立刻起下一个抓屏者，新进程会拿不到干净的句柄、出帧极慢（实测 11fps / 延迟 2 秒）。
+            if (!proc.WaitForExit(3000))
+            {
+                Log.Warn("ffmpeg 进程 3 秒内没退出，强制继续");
+            }
+        }
+        catch
+        {
+            // 忽略
+        }
+
+        try { proc.Dispose(); } catch { /* 忽略 */ }
+
+        if (ReferenceEquals(_proc, proc)) _proc = null;
+        _stdin = null;
+    }
+
+    private void StopProcessLocked()
+    {
+        _running = false;
+        var proc = _proc;
+        var stdin = _stdin;
+        _stdin = null;
+
+        try { stdin?.Close(); } catch { /* 忽略 */ }
+        if (proc != null) CleanupProcess(proc);
+
+        _stdoutThread?.Join(300);
+        _stderrThread?.Join(300);
+        _stdoutThread = null;
+        _stderrThread = null;
+
+        DrainStderrIfAny();
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            StopProcessLocked();
+        }
+    }
+}
+
+/// <summary>
+/// Annex-B 码流解析：把 NAL 序列组装成“访问单元”（= 一帧）。
+/// 判断新帧开始：AUD、SPS（在已有 slice 之后）、或 first_mb_in_slice == 0 的 slice。
+/// </summary>
+internal sealed class AnnexBSplitter
+{
+    private byte[] _pending = new byte[128 * 1024];
+    private int _pendingLength;
+    private byte[] _accessUnit = new byte[512 * 1024];
+    private int _accessUnitLength;
+    private bool _hasSlice;
+    private bool _keyframe;
+
+    /// <summary>当前是否按 HEVC 解析 NAL（H.265 的 NAL 头与关键帧判定都不同）。</summary>
+    public bool Hevc { get; set; }
+
+    /// <summary>控制端时钟 − 本机时钟（毫秒）；由编码器在启动时写入，用于给每帧打采集时刻。</summary>
+    public long ClockOffsetMs { get; set; }
+
+    /// <summary>时钟是否已对齐（同机时偏移为 0，仍然算对齐）。</summary>
+    public bool ClockAligned { get; set; }
+
+    /// <summary>实时时钟来源（见 H264Encoder.ClockSource），为 null 时用上面的静态值。</summary>
+    public Func<(long OffsetMs, bool Aligned)>? Clock { get; set; }
+
+    public void Reset()
+    {
+        _pendingLength = 0;
+        _accessUnitLength = 0;
+        _hasSlice = false;
+        _keyframe = false;
+    }
+
+    public void Feed(ReadOnlySpan<byte> data, Action<byte[], int, bool> emit)
+    {
+        EnsurePending(_pendingLength + data.Length);
+        data.CopyTo(_pending.AsSpan(_pendingLength));
+        _pendingLength += data.Length;
+
+        int position = FindStartCode(_pending, 0, _pendingLength);
+        while (position >= 0)
+        {
+            // 从 "00 00 01" 的末尾起算，前缀多出的 0 会被当作上一 NAL 的尾部零字节裁掉
+            const int scLength = 3;
+            int next = FindStartCode(_pending, position + scLength, _pendingLength);
+            if (next < 0) break;
+
+            HandleNal(_pending.AsSpan(position + scLength, next - position - scLength), emit);
+            position = next;
+        }
+
+        if (position > 0)
+        {
+            int remaining = _pendingLength - position;
+            Buffer.BlockCopy(_pending, position, _pending, 0, remaining);
+            _pendingLength = remaining;
+        }
+        else if (position < 0)
+        {
+            // 完全没有起始码：保留末尾 3 字节（可能是被截断的起始码），其余丢弃
+            int keep = Math.Min(_pendingLength, 3);
+            Buffer.BlockCopy(_pending, _pendingLength - keep, _pending, 0, keep);
+            _pendingLength = keep;
+        }
+    }
+
+    private void HandleNal(ReadOnlySpan<byte> nal, Action<byte[], int, bool> emit)
+    {
+        int length = nal.Length;
+        while (length > 0 && nal[length - 1] == 0) length--;
+        if (length <= 0) return;
+
+        // HEVC 的 NAL 头是 2 字节（type 在第一个字节的 1~6 位），H.264 是 1 字节（低 5 位）
+        int type = Hevc ? (nal[0] >> 1) & 0x3F : nal[0] & 0x1F;
+        bool isSlice = Hevc ? type <= 31 : type is 1 or 2 or 5;
+
+        bool startsNewAccessUnit = false;
+        if (Hevc)
+        {
+            // AUD(35) 开新帧；VPS(32)/SPS(33)/PPS(34) 出现在已有 slice 之后也说明新帧开始
+            if (type == 35 || ((type is 32 or 33 or 34) && _hasSlice))
+            {
+                startsNewAccessUnit = true;
+            }
+            else if (isSlice && length > 2 && (nal[2] & 0x80) != 0 && _hasSlice)
+            {
+                // first_slice_segment_in_pic_flag
+                startsNewAccessUnit = true;
+            }
+        }
+        else if (type == 9)
+        {
+            startsNewAccessUnit = true;
+        }
+        else if (type == 7 && _hasSlice)
+        {
+            startsNewAccessUnit = true;
+        }
+        else if (isSlice && length > 1 && (nal[1] & 0x80) != 0 && _hasSlice)
+        {
+            startsNewAccessUnit = true;
+        }
+
+        if (startsNewAccessUnit && _accessUnitLength > 0)
+        {
+            Emit(emit);
+        }
+
+        EnsureAccessUnit(_accessUnitLength + length + 4);
+        _accessUnit[_accessUnitLength++] = 0;
+        _accessUnit[_accessUnitLength++] = 0;
+        _accessUnit[_accessUnitLength++] = 0;
+        _accessUnit[_accessUnitLength++] = 1;
+        nal[..length].CopyTo(_accessUnit.AsSpan(_accessUnitLength));
+        _accessUnitLength += length;
+
+        // IRAP（16~23）是 HEVC 的关键帧；H.264 是 IDR(5)
+        if (Hevc ? type is >= 16 and <= 23 : type == 5) _keyframe = true;
+        if (isSlice) _hasSlice = true;
+    }
+
+    private void Emit(Action<byte[], int, bool> emit)
+    {
+        if (_accessUnitLength == 0) return;
+
+        // 只有 SPS/PPS 而没有图像数据的访问单元直接丢弃，避免解码器报 "missing picture"
+        if (!_hasSlice)
+        {
+            _accessUnitLength = 0;
+            _keyframe = false;
+            return;
+        }
+
+        int total = VideoPayload.H264HeaderSize + _accessUnitLength;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(total);
+        try
+        {
+            // pts 写成"控制端时间轴上的采集时刻"，控制端收到后一减就是真实端到端延迟。
+            // 没对齐时钟（旧控制端）时写 0，控制端就只显示 RTT。
+            // 注意：同机测试时偏差正好是 0，不能拿"偏移非 0"当对齐标志。
+            long offset = ClockOffsetMs;
+            bool aligned = ClockAligned;
+            if (Clock != null)
+            {
+                var live = Clock();
+                offset = live.OffsetMs;
+                aligned = live.Aligned;
+            }
+
+            uint pts = aligned
+                ? unchecked((uint)(Environment.TickCount64 + offset))
+                : 0u;
+            VideoPayload.WriteH264Header(buffer, _keyframe, pts);
+            _accessUnit.AsSpan(0, _accessUnitLength).CopyTo(buffer.AsSpan(VideoPayload.H264HeaderSize));
+            emit(buffer, total, _keyframe);
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            throw;
+        }
+
+        _accessUnitLength = 0;
+        _hasSlice = false;
+        _keyframe = false;
+    }
+
+    private void EnsurePending(int size)
+    {
+        if (_pending.Length >= size) return;
+        int next = _pending.Length;
+        while (next < size) next *= 2;
+        Array.Resize(ref _pending, next);
+    }
+
+    private void EnsureAccessUnit(int size)
+    {
+        if (_accessUnit.Length >= size) return;
+        int next = _accessUnit.Length;
+        while (next < size) next *= 2;
+        Array.Resize(ref _accessUnit, next);
+    }
+
+    private static int FindStartCode(byte[] buffer, int from, int end)
+    {
+        for (int i = from; i + 2 < end; i++)
+        {
+            if (buffer[i] == 0 && buffer[i + 1] == 0 && buffer[i + 2] == 1) return i;
+        }
+        return -1;
+    }
+}

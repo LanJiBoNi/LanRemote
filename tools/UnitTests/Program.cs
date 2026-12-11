@@ -1,0 +1,205 @@
+using LanRemote.Shared;
+using LanRemote.Shared.Roles;
+using LanRemote.Shared.Video;
+using LanRemote.UnitTests;
+
+// 纯策略单元测试：不引第三方框架（构建机可能没外网），退出码 = 失败数。
+// 只测"给定输入必须给确定输出"的东西：档位规则、角色解析、身份档案。
+
+int failed = 0;
+
+void Check(string name, bool ok, string? detail = null)
+{
+    if (ok)
+    {
+        Console.WriteLine($"  PASS  {name}");
+        return;
+    }
+
+    failed++;
+    Console.WriteLine($"  FAIL  {name}{(detail == null ? "" : $"  → {detail}")}");
+}
+
+var t = new Tests();
+
+// ───────────────── 帧率档位（QualityLadder） ─────────────────
+
+Console.WriteLine("QualityLadder");
+
+// 契约 1：降档只降一档，绝不跨档。原实现 60→30 的腰斩就是靠这条挡住。
+foreach (var (from, to) in new[] { (60, 50), (50, 45), (45, 40), (40, 30), (240, 165) })
+{
+    Check($"{from} 降一档得到 {to}", QualityLadder.NextLower(from) == to, $"实际 {QualityLadder.NextLower(from)}");
+}
+
+// 契约 2：升档同理，且不能被降档再升档"吃掉"档位（往返不漂移）。
+foreach (var (low, high) in new[] { (50, 60), (30, 40), (120, 144), (165, 240) })
+{
+    Check($"{low} 升一档得到 {high}", QualityLadder.NextHigher(low) == high, $"实际 {QualityLadder.NextHigher(low)}");
+    Check($"{low} 升档后降档回到原档", QualityLadder.NextLower(QualityLadder.NextHigher(low)) == low);
+}
+
+// 契约 3：边界不越界、不返回非法值。
+Check("最低档再降仍是 30", QualityLadder.NextLower(30) == 30, $"实际 {QualityLadder.NextLower(30)}");
+Check("最高档再升仍是 240", QualityLadder.NextHigher(240) == 240, $"实际 {QualityLadder.NextHigher(240)}");
+
+// 契约 4：表外帧率（例如用户手填 75）也要落到合法档位。
+Check("75 降档落到 60", QualityLadder.NextLower(75) == 60, $"实际 {QualityLadder.NextLower(75)}");
+Check("75 升档落到 90", QualityLadder.NextHigher(75) == 90, $"实际 {QualityLadder.NextHigher(75)}");
+Check("75 夹取得到 60", QualityLadder.Clamp(75) == 60, $"实际 {QualityLadder.Clamp(75)}");
+Check("10 夹取得到 30", QualityLadder.Clamp(10) == 30, $"实际 {QualityLadder.Clamp(10)}");
+Check("999 夹取得到 240", QualityLadder.Clamp(999) == 240, $"实际 {QualityLadder.Clamp(999)}");
+
+// 契约 5：表必须严格递增且无重复（否则 NextHigher/NextLower 会死循环或跳档）。
+Check("档位表严格递增", t.IsStrictlyIncreasing(QualityLadder.Fps));
+Check("默认帧率在表内", QualityLadder.IsValid(QualityLadder.DefaultFps));
+
+// ───────────────── 角色解析（PeerRoles） ─────────────────
+
+Console.WriteLine("PeerRoles");
+
+Check("controller → 主控", PeerRoles.TryParse("controller", out var r1) && r1 == PeerRole.Controller);
+Check("Controller 大小写不敏感", PeerRoles.TryParse("Controller", out var r2) && r2 == PeerRole.Controller);
+Check("主控端 → 主控", PeerRoles.TryParse("主控端", out var r3) && r3 == PeerRole.Controller);
+Check("controlled → 被控", PeerRoles.TryParse("controlled", out var r4) && r4 == PeerRole.Controlled);
+Check("被控端 → 被控", PeerRoles.TryParse("被控端", out var r5) && r5 == PeerRole.Controlled);
+Check("空值返回 false", !PeerRoles.TryParse("", out _));
+Check("垃圾值返回 false 而不是默认主控", !PeerRoles.TryParse("controll", out _));
+Check("往返：主控 → 文本 → 主控",
+    PeerRoles.TryParse(PeerRoles.ToArgument(PeerRole.Controller), out var r6) && r6 == PeerRole.Controller);
+
+// 命令行两写法都要认，否则脚本里写哪种全看运气。
+Check("--role=controller", PeerRoles.ReadFromArguments(new[] { "--role=controller" }) == "controller");
+Check("--role controlled", PeerRoles.ReadFromArguments(new[] { "--role", "controlled" }) == "controlled");
+Check("没有 --role 时返回 null", PeerRoles.ReadFromArguments(new[] { "--port", "8765" }) == null);
+
+// ───────────────── 尺寸策略（RenderSizePolicy） ─────────────────
+
+Console.WriteLine("RenderSizePolicy");
+
+// 契约 1：原生模式下编码尺寸 = 被控端分辨率，且渲染不超过上限。
+var native = RenderSizePolicy.Resolve(3440, 1440, OutputSizeMode.Native, 100, 0, 0);
+Check("原生：编码宽 = 3440", native.EncW == 3440, native.EncW.ToString());
+Check("原生：渲染宽被压到 2560", native.RenW == 2560, native.RenW.ToString());
+Check("原生：渲染等比不失真", Math.Abs(native.RenH - 1072) <= 2, native.RenH.ToString());
+
+// 契约 2：绝不放大。被控端比本机屏小的时候，ClientScreen 模式不能放大去凑像素。
+var noUpscale = RenderSizePolicy.Resolve(1280, 720, OutputSizeMode.ClientScreen, 100, 3840, 2160);
+Check("小分辨率不被放大", noUpscale.EncW == 1280, noUpscale.EncW.ToString());
+
+// 契约 3：本机屏比被控端小时按屏走（3440 宽 → 2560 视觉上限内的等比结果）。
+var fitScreen = RenderSizePolicy.Resolve(3840, 2160, OutputSizeMode.ClientScreen, 100, 2560, 1440);
+Check("ClientScreen：3840 → 2560 等比", fitScreen.EncW == 2560 && Math.Abs(fitScreen.EncH - 1440) <= 2,
+    $"{fitScreen.EncW}x{fitScreen.EncH}");
+
+// 契约 4：宽高必须偶数（4:2:0 编码器的硬要求，奇数会直接起不来）。
+var odd = RenderSizePolicy.Resolve(3441, 1441, OutputSizeMode.Native, 100, 0, 0);
+Check("奇数输入被抹成偶数", odd.EncW % 2 == 0 && odd.EncH % 2 == 0 && odd.RenW % 2 == 0 && odd.RenH % 2 == 0,
+    $"{odd.EncW}x{odd.EncH} / {odd.RenW}x{odd.RenH}");
+
+// 契约 5：编码上限 3840 不被突破；百分比缩放生效。
+var wide = RenderSizePolicy.Resolve(5120, 2880, OutputSizeMode.Native, 100, 0, 0);
+Check("超宽屏编码宽封顶 3840", wide.EncW == 3840, wide.EncW.ToString());
+var half = RenderSizePolicy.Resolve(1920, 1080, OutputSizeMode.Native, 50, 0, 0);
+Check("50% 缩放得到 960x540", half.EncW == 960 && half.EncH == 540, $"{half.EncW}x{half.EncH}");
+
+// 契约 6：非法输入必须返回 0（调用方据此跳过启动，而不是拿 0 尺寸去开编码器）。
+var invalid = RenderSizePolicy.Resolve(0, 0, OutputSizeMode.Native, 100, 0, 0);
+Check("非法分辨率返回 0", invalid.EncW == 0 && invalid.RenW == 0);
+
+// ───────────────── 身份档案（RoleProfile） ─────────────────
+
+Console.WriteLine("RoleProfile");
+
+string temp = Path.Combine(Path.GetTempPath(), $"lr-role-{Guid.NewGuid():N}.json");
+
+var saved = new RoleProfile { Role = PeerRole.Controlled, Name = "MENGYAN", Port = 8765, LastHost = "192.168.31.8" };
+Check("保存成功", saved.Save(temp));
+
+var loaded = RoleProfile.Load(temp, out string? loadError);
+Check("读取无错误", loadError == null, loadError);
+Check("角色往返一致", loaded.Role == PeerRole.Controlled, loaded.Role.ToString());
+Check("名称往返一致", loaded.Name == "MENGYAN");
+Check("端口往返一致", loaded.Port == 8765);
+
+// 命令行优先于档案：这是"临时切角色不污染配置"的前提。
+var fromArgs = RoleProfile.Resolve(new[] { "--role=controller" }, out _);
+Check("--role 覆盖档案", fromArgs.Role == PeerRole.Controller, fromArgs.Role.ToString());
+
+// 档案损坏不能拦住启动：退回默认值 + 给出原因。
+File.WriteAllText(temp, "{ this is not json");
+var broken = RoleProfile.Load(temp, out string? brokenError);
+Check("坏档案退回默认角色", broken.Role == PeerRole.Controller);
+Check("坏档案给出错误说明", !string.IsNullOrEmpty(brokenError));
+
+File.Delete(temp);
+
+// ───────────────── 版本闸门（VersionStamp） ─────────────────
+
+Console.WriteLine("VersionStamp");
+
+Check("同版本判为一致", VersionStamp.Same("1.1.0", "1.1.0"));
+Check("v 前缀不影响判定", VersionStamp.Same("v1.1.0", "1.1.0"));
+Check("空版本绝不算一致（老程序不能被当成同版本）", !VersionStamp.Same("", "1.1.0"));
+Check("1.1.0 比 1.0.9 新", VersionStamp.Compare("1.1.0", "1.0.9") > 0);
+Check("1.0.9 比 1.1.0 旧", VersionStamp.Compare("1.0.9", "1.1.0") < 0);
+Check("1.10.0 比 1.9.0 新（不能退化成字符串比较）", VersionStamp.Compare("1.10.0", "1.9.0") > 0);
+Check("未知版本有可读文案", VersionStamp.DisplayOf("") == "未知版本");
+Check("垃圾版本号不抛异常", VersionStamp.Compare("abc", "1.0.0") != 0);
+
+// ───────────────── 握手里的版本字段 ─────────────────
+
+Console.WriteLine("VersionHandshake");
+
+var hello = new HelloMessage { AppVersion = VersionStamp.Version, ClientTicksMs = 12345 };
+var helloBack = HelloMessage.Parse(hello.Serialize());
+Check("Hello 版本号往返", helloBack.AppVersion == VersionStamp.Version, helloBack.AppVersion);
+Check("Hello 时钟字段不被版本号挤掉", helloBack.ClientTicksMs == 12345, helloBack.ClientTicksMs.ToString());
+
+var ack = new HelloAckMessage
+{
+    Status = HelloStatus.Ok,
+    HostName = "MENGYAN",
+    DeviceId = "abc",
+    BuildTicksUtc = 123,
+    AppVersion = VersionStamp.Version,
+    ClientPackagePath = @"E:\Agent\LanRemote.Client.exe",
+    ClientPackageSize = 33_000_000,
+};
+var ackBack = HelloAckMessage.Parse(ack.Serialize());
+Check("HelloAck 版本号往返", ackBack.AppVersion == VersionStamp.Version, ackBack.AppVersion);
+Check("HelloAck 控制端包路径往返", ackBack.ClientPackagePath.EndsWith("LanRemote.Client.exe"), ackBack.ClientPackagePath);
+Check("HelloAck 控制端包大小往返", ackBack.ClientPackageSize == 33_000_000, ackBack.ClientPackageSize.ToString());
+Check("HelloAck 老字段没被挤坏", ackBack.HostName == "MENGYAN" && ackBack.DeviceId == "abc" && ackBack.BuildTicksUtc == 123);
+
+// 老程序的包（没有版本号那几段）必须还能解析：否则一升级就连不上旧机器。
+var legacyAck = new SpanWriter(64);
+legacyAck.U8((byte)HelloStatus.Ok);
+legacyAck.U8(1);
+legacyAck.Str("OLD");
+legacyAck.U8(0);
+legacyAck.U8(0);
+legacyAck.U8(60);
+legacyAck.U8(0);
+legacyAck.Str("");
+legacyAck.U16(0);
+legacyAck.Str("");
+legacyAck.I64(0);
+var legacyParsed = HelloAckMessage.Parse(legacyAck.ToArray());
+Check("老格式 HelloAck 解析不崩", legacyParsed.Status == HelloStatus.Ok);
+Check("老格式 HelloAck 版本号为空", legacyParsed.AppVersion.Length == 0, legacyParsed.AppVersion);
+Check("老格式 HelloAck 没有控制端包", legacyParsed.ClientPackagePath.Length == 0);
+
+var legacyHello = new SpanWriter(48);
+legacyHello.U16(ProtocolInfo.Version);
+legacyHello.U8(0);
+legacyHello.U8(1);
+legacyHello.U8(60);
+legacyHello.U8(1);
+legacyHello.Bytes(new byte[ProtocolInfo.ResponseSize]);
+var legacyHelloParsed = HelloMessage.Parse(legacyHello.ToArray());
+Check("老格式 Hello（无版本号）解析为空", legacyHelloParsed.AppVersion.Length == 0, legacyHelloParsed.AppVersion);
+
+Console.WriteLine();
+Console.WriteLine(failed == 0 ? "全部通过" : $"失败 {failed} 项");
+return failed;
