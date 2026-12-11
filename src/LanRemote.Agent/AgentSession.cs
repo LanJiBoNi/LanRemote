@@ -428,6 +428,7 @@ public sealed class AgentSession
             AppVersion = VersionStamp.Version,
             ClientPackagePath = package ?? string.Empty,
             ClientPackageSize = ClientPackage.SizeOf(package),
+            ScalePercent = DpiScale.CurrentPercent(),
         };
 
         conn.TryWrite(MessageType.HelloAck, ack.Serialize());
@@ -455,6 +456,7 @@ public sealed class AgentSession
             AppVersion = VersionStamp.Version,
             ClientPackagePath = package ?? string.Empty,
             ClientPackageSize = ClientPackage.SizeOf(package),
+            ScalePercent = DpiScale.CurrentPercent(),
         };
 
         conn.TryWrite(MessageType.HelloAck, ack.Serialize());

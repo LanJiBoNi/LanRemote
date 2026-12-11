@@ -2048,6 +2048,19 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _syncingCustomRes = true;
         RebuildCustomResItems();
         _syncingCustomRes = false;
+
+        // 缩放下拉框显示被控端真实的系统缩放（以前固定选 100%，用户以为"缩放没生效"）
+        if (ack.ScalePercent >= 100)
+        {
+            foreach (ComboBoxItem si in _scaleBox.Items)
+            {
+                if (si.Tag?.ToString() == ack.ScalePercent.ToString())
+                {
+                    _scaleBox.SelectedItem = si;
+                    break;
+                }
+            }
+        }
         _videoCodec = ack.Codec;
         _encodeWidth = 0;
         _encodeHeight = 0;
