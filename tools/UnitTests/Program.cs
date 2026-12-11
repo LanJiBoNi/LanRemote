@@ -233,6 +233,32 @@ var usNegativeBack = StatsMessage.Parse(usNegative.Serialize());
 Check("采集/编码负值线上夹到 0", usNegativeBack.CaptureUs == 0 && usNegativeBack.EncodeUs == 0,
     $"{usNegativeBack.CaptureUs}/{usNegativeBack.EncodeUs}");
 
+// ───────────────── 分辨率门控（ResolutionGate） ─────────────────
+
+Console.WriteLine("ResolutionGate");
+
+var nativeSnap = new NativeSnapshot(2560, 1600, 60, "\\.\\DISPLAY1", "registry", 0);
+
+// 契约 1：目标严格等于原生像素尺寸 → DirectPhysical。
+Check("等于原生 → DirectPhysical",
+    ResolutionGate.Classify(2560, 1600, nativeSnap, false, out _) == ResolutionGateResult.DirectPhysical);
+
+// 契约 2：等比但不等于原生（1920×1200 @ 2560×1600，比例 1.60000）必须 VirtualRequired，不能软化成直采。
+Check("等比非原生 → VirtualRequired",
+    ResolutionGate.Classify(1920, 1200, nativeSnap, false, out _) == ResolutionGateResult.VirtualRequired);
+Check("其它非原生尺寸 → VirtualRequired",
+    ResolutionGate.Classify(1280, 800, nativeSnap, false, out _) == ResolutionGateResult.VirtualRequired);
+
+// 契约 3：无快照 → NativeUnknown，走保守虚拟屏路径。
+Check("无快照 → NativeUnknown",
+    ResolutionGate.Classify(1920, 1080, null, false, out _) == ResolutionGateResult.NativeUnknown);
+
+// 契约 4：宽高任一不等都不算直采（禁止比例容差）。
+Check("宽等高不等 → VirtualRequired",
+    ResolutionGate.Classify(2560, 1080, nativeSnap, false, out _) == ResolutionGateResult.VirtualRequired);
+Check("高等宽不等 → VirtualRequired",
+    ResolutionGate.Classify(1920, 1600, nativeSnap, false, out _) == ResolutionGateResult.VirtualRequired);
+
 Console.WriteLine();
 Console.WriteLine(failed == 0 ? "全部通过" : $"失败 {failed} 项");
 return failed;

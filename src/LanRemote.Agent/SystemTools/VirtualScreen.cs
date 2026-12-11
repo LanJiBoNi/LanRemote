@@ -4,7 +4,7 @@ using LanRemote.Shared;
 namespace LanRemote.Agent.SystemTools;
 
 /// <summary>
-/// 增强隐私屏（对标 UU 远程第三档）：把桌面搬到一块虚拟显示器（IddCx，例如 VDD by MTT），
+/// 增强虚拟屏（对标 UU 远程第三档）：把桌面搬到一块虚拟显示器（IddCx，例如 VDD by MTT），
 /// 再把物理输出摘出拓扑。物理屏这一刻真的没有信号（无信号待机），
 /// 而抓到的是虚拟屏的合成结果，帧率完全不受熄屏影响。
 ///
@@ -90,9 +90,14 @@ public static class VirtualScreen
     private static readonly List<string> Detached = new();
     private static Timer? _safetyTimer;
     private static bool _active;
+    /// <summary>虚拟屏已被出帧确认（Confirm 已调用）：P1-5 之后看门狗不再二次回拉物理屏。</summary>
+    private static bool _confirmed;
 
     /// <summary>是否已经切到虚拟屏模式（物理屏已摘出拓扑）。</summary>
     public static bool Active => _active;
+
+    /// <summary>虚拟屏管线是否已确认稳定出帧（确认后关屏兜底看门狗不再二次重建）。</summary>
+    public static bool Confirmed => _confirmed;
 
     /// <summary>兜底定时器到点（虚拟屏一直没出画面）时触发，交给会话把物理屏点亮并重建管线。</summary>
     public static event Action? SafetyExpired;
@@ -167,6 +172,7 @@ public static class VirtualScreen
                 detail = "已经在虚拟屏模式";
                 return true;
             }
+            _confirmed = false;
 
             var all = Enumerate();
             var vdd = FindVirtual(all);
@@ -190,15 +196,15 @@ public static class VirtualScreen
             {
                 Log.Warn("虚拟屏不在桌面拓扑里，先扩展一次把输出都挂回来");
                 DisplayTopology.ExtendAll();
-                Thread.Sleep(1500);
-                all = Enumerate();
-                vdd = FindVirtual(all);
-                if (vdd == null)
+                // O1：条件等待虚拟屏挂回桌面，上限 1500ms，就绪即继续。
+                if (!WaitForOnDesktop(vdd.DeviceName, 1500))
                 {
                     detail = "虚拟显示器没有挂到桌面（扩展失败），先手动在显示设置里启用它";
                     Log.Warn(detail);
                     return false;
                 }
+                all = Enumerate();
+                vdd = FindVirtual(all) ?? vdd;
             }
 
             // 先套分辨率、再切拓扑：此刻虚拟屏还是扩展位，改模式不会闪断整个桌面；
@@ -233,7 +239,8 @@ public static class VirtualScreen
             {
                 Log.Warn($"切虚拟屏失败（{ccdDetail}），扩展开重挂后重试一次");
                 DisplayTopology.ExtendAll();
-                Thread.Sleep(1500);
+                // O1：条件等待重挂，上限 1500ms，就绪即继续。
+                WaitForOnDesktop(vdd.DeviceName, 1500);
                 all = Enumerate();
                 vdd = FindVirtual(all) ?? vdd;
                 ok = DisplayTopology.SwitchToSingle(vdd.DeviceName, width, height, fps, out ccdDetail);
@@ -322,6 +329,66 @@ public static class VirtualScreen
         catch
         {
             return (0, 0);
+        }
+    }
+
+    /// <summary>
+    /// 门控直采路径辅助：物理屏当前不是原生像素尺寸时，把物理主输出拉回原生档位。
+    /// 只改物理屏模式、不动拓扑；找不到匹配档位或提交失败时返回 false，由上层 Warn，不静默拉扁。
+    /// </summary>
+    public static bool RestorePhysicalToNative(int nativeW, int nativeH, out string detail)
+    {
+        detail = string.Empty;
+        try
+        {
+            var all = Enumerate();
+            var vdd = FindVirtual(all);
+            Display? phys = null;
+            foreach (var d in all)
+            {
+                if (!d.Attached) continue;
+                if (vdd != null && string.Equals(d.DeviceName, vdd.DeviceName, StringComparison.OrdinalIgnoreCase)) continue;
+                phys = d;
+                break;
+            }
+            if (phys is null) { detail = "没有找到物理输出"; return false; }
+
+            var cur = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
+            if (!EnumDisplaySettings(phys.DeviceName, ENUM_CURRENT_SETTINGS, ref cur))
+            {
+                detail = "读取物理屏当前模式失败";
+                return false;
+            }
+
+            if (cur.dmPelsWidth == (uint)nativeW && cur.dmPelsHeight == (uint)nativeH)
+            {
+                detail = $"物理屏已是原生 {nativeW}×{nativeH}";
+                return true;
+            }
+
+            DEVMODE? target = null;
+            for (int i = 0; ; i++)
+            {
+                var dm = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
+                if (!EnumDisplaySettings(phys.DeviceName, i, ref dm)) break;
+                if (dm.dmPelsWidth == (uint)nativeW && dm.dmPelsHeight == (uint)nativeH) { target = dm; break; }
+            }
+            if (target is null) { detail = $"物理屏模式表无原生档位 {nativeW}×{nativeH}"; return false; }
+
+            var t = target.Value;
+            t.dmPositionX = 0;
+            t.dmPositionY = 0;
+            t.dmFields |= DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+            int rc = ChangeDisplaySettingsEx(phys.DeviceName, ref t, IntPtr.Zero, CDS_UPDATEREGISTRY | CDS_SET_PRIMARY, IntPtr.Zero);
+            if (rc != 0) { detail = $"拉回原生档位提交失败 rc={rc}"; return false; }
+
+            detail = $"物理屏已拉回原生 {nativeW}×{nativeH}";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            detail = "拉回原生档位异常：" + ex.Message;
+            return false;
         }
     }
 
@@ -458,6 +525,7 @@ public static class VirtualScreen
         {
             _safetyTimer?.Dispose();
             _safetyTimer = null;
+            _confirmed = true;
         }
     }
 
@@ -525,6 +593,7 @@ public static class VirtualScreen
             _safetyTimer?.Dispose();
             _safetyTimer = null;
             _active = false;
+            _confirmed = false;
 
             // 优先走 CCD 整份恢复：一次提交"物理屏 active + 虚拟屏 inactive"，
             // 物理屏立刻重新点亮，也不会像逐块恢复那样被系统半路挂回。
@@ -646,10 +715,15 @@ public static class VirtualScreen
         long wantArea = (long)wantW * wantH;
         long bestDelta = long.MaxValue;
 
+        // P1-1：把这块输出的全模式表（W×H@Hz）留档一条 Info，作为真机判断 VDD 支不支持目标档位的证据。
+        var modeTable = new List<string>();
+
         for (int i = 0; i < 400; i++)
         {
             var dm = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
             if (!EnumDisplaySettings(deviceName, i, ref dm)) break;
+
+            modeTable.Add($"{dm.dmPelsWidth}×{dm.dmPelsHeight}@{dm.dmDisplayFrequency}");
 
             if (dm.dmPelsWidth == wantW && dm.dmPelsHeight == wantH)
             {
@@ -671,6 +745,8 @@ public static class VirtualScreen
             }
         }
 
+        Log.Info($"[模式表] {deviceName} 共 {modeTable.Count} 档：{string.Join(", ", modeTable)}");
+
         var target = exact ?? sameSize ?? nearest ?? current;
         target.dmPositionX = 0;
         target.dmPositionY = 0;
@@ -683,11 +759,19 @@ public static class VirtualScreen
             rc = ChangeDisplaySettingsEx(deviceName, ref target, IntPtr.Zero, CDS_UPDATEREGISTRY, IntPtr.Zero);
         }
 
+        bool ratioChanged = target.dmPelsWidth != wantW || target.dmPelsHeight != wantH;
+        string ratioNote = string.Empty;
+        if (ratioChanged)
+        {
+            // P1-1：回退最近档时必须标出实际比例，禁止静默拉扁。
+            double wantRatio = wantH > 0 ? (double)wantW / wantH : 0;
+            double actualRatio = target.dmPelsHeight > 0 ? (double)target.dmPelsWidth / target.dmPelsHeight : 0;
+            ratioNote = $"（请求 {wantW}×{wantH}@{wantFps} 比例 {wantRatio:F3}，驱动无此模式，取最接近档 "
+                        + $"{target.dmPelsWidth}×{target.dmPelsHeight} 比例 {actualRatio:F3}，宽高比已变）";
+        }
+
         Log.Info($"虚拟屏模式：{deviceName} → {target.dmPelsWidth}×{target.dmPelsHeight}@{target.dmDisplayFrequency}"
-                 + (target.dmPelsWidth != wantW || target.dmPelsHeight != wantH
-                     ? $"（请求 {wantW}×{wantH}@{wantFps}，驱动无此模式，取最接近档）"
-                     : string.Empty)
-                 + $" rc={rc}");
+                 + ratioNote + $" rc={rc}");
         return rc == 0;
     }
 
@@ -696,6 +780,22 @@ public static class VirtualScreen
         foreach (var d in all)
         {
             if (d.Attached && string.Equals(d.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// O1 条件等待：轮询目标输出是否挂回桌面，上限 timeoutMs（就绪即继续，不再固定睡满）。
+    /// </summary>
+    private static bool WaitForOnDesktop(string deviceName, int timeoutMs)
+    {
+        var sw = Environment.TickCount64;
+        while (Environment.TickCount64 - sw < timeoutMs)
+        {
+            var all = Enumerate();
+            if (IsOnDesktop(all, deviceName)) return true;
+            Thread.Sleep(50);
         }
 
         return false;

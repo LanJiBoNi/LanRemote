@@ -96,27 +96,25 @@ public enum ControlAction : byte
     InstallUpdate = 8,
 
     /// <summary>
-    /// 隐私遮罩（参考 UU 远程的"黑屏遮罩"）：在被控端每一块屏幕上盖一层置顶、全黑、
-    /// 鼠标可穿透的窗口。物理屏幕看着是黑的，但这层罩子对抓屏不可见，所以控制端照常看到桌面，
-    /// 而且显示器没断电、DXGI 照常出帧——不像"真关显示器"那样会让桌面复制停摆。
+    /// Reserved: 隐私屏（隐私遮罩）已下线，编号 10 保留占位、禁止复用、禁止重排。
+    /// 老包线上字节含义不变；新被控端 switch 已移除对应 case，落到 default。
     /// </summary>
+    [System.Obsolete("隐私屏已下线，保留编号占位，禁止复用", false)]
     PrivacyMaskOn = 10,
 
-    /// <summary>撤掉隐私遮罩。</summary>
+    /// <summary>Reserved: 隐私屏已下线，编号 11 保留占位、禁止复用、禁止重排。</summary>
+    [System.Obsolete("隐私屏已下线，保留编号占位，禁止复用", false)]
     PrivacyMaskOff = 11,
 
     /// <summary>只用于被控端 → 控制端的诊断回执（左键点击到底有没有被系统接受），控制端不会发。</summary>
     ClickDiag = 12,
 
-    /// <summary>
-    /// 隐私屏保（参考 UU 远程的"隐私屏保"）：把遮罩从纯黑换成一张图。
-    /// 约定：控制端先用文件传输把 <c>privacy.raw</c> 传到被控端接收目录
-    /// （格式：4 字节宽 + 4 字节高 + BGRA 像素，自上而下），再发这条动作让遮罩重画。
-    /// 走原始像素而不是 JPG/PNG，是为了让被控端不需要任何图片解码依赖。
-    /// </summary>
+    /// <summary>Reserved: 隐私屏保已下线，编号 13 保留占位、禁止复用、禁止重排。</summary>
+    [System.Obsolete("隐私屏保已下线，保留编号占位，禁止复用", false)]
     PrivacyImage = 13,
 
-    /// <summary>丢掉伪装图片，隐私屏回到纯黑防护。</summary>
+    /// <summary>Reserved: 隐私屏保已下线，编号 14 保留占位、禁止复用、禁止重排。</summary>
+    [System.Obsolete("隐私屏保已下线，保留编号占位，禁止复用", false)]
     PrivacyImageClear = 14,
 
     /// <summary>
@@ -551,7 +549,8 @@ public enum AgentCapabilities : ushort
     /// <summary>支持 H.265 / HEVC 编码（同画质更省带宽）。</summary>
     Hevc = 1 << 9,
 
-    /// <summary>支持隐私遮罩（黑屏罩住物理屏幕，抓屏不受影响）。</summary>
+    /// <summary>Reserved: 隐私遮罩能力位已下线，1 &lt;&lt; 10 保留占位、禁止复用、禁止重排。</summary>
+    [System.Obsolete("隐私屏已下线，保留能力位占位，禁止复用", false)]
     PrivacyMask = 1 << 10,
 
     /// <summary>

@@ -97,23 +97,46 @@ public sealed class VideoPipeline : IDisposable
 
     private void StartCore(int width, int height, VideoCodec codec, int renderWidth, int renderHeight, bool fullChroma)
     {
-        Stop();
-        _width = width;
-        _height = height;
-        _codec = codec;
-        _fullChroma = fullChroma;
-        _resync = false;
-
         int outWidth = renderWidth > 0 ? renderWidth : width;
         int outHeight = renderHeight > 0 ? renderHeight : height;
-        _outWidth = outWidth;
-        _outHeight = outHeight;
 
-        if (codec is VideoCodec.H264 or VideoCodec.H265 && _ffmpegPath != null)
+        // O3 复用判定：编码尺寸 / codec / 真彩 / 输出渲染尺寸全都未变时，保留现有解码器子进程，
+        // 只清输入队列并等下一关键帧刷新 SPS/PPS；任一项变化才 Stop + 重建解码器。
+        bool canReuse = _decoder != null
+            && _codec == codec
+            && _width == width && _height == height
+            && _fullChroma == fullChroma
+            && _outWidth == outWidth && _outHeight == outHeight
+            && codec is VideoCodec.H264 or VideoCodec.H265
+            && _ffmpegPath != null;
+
+        if (!canReuse)
         {
-            CreateDecoder(outWidth, outHeight);
-            if (_decoder == null)
+            Stop();
+            _width = width;
+            _height = height;
+            _codec = codec;
+            _fullChroma = fullChroma;
+            _resync = false;
+            _outWidth = outWidth;
+            _outHeight = outHeight;
+
+            if (codec is VideoCodec.H264 or VideoCodec.H265 && _ffmpegPath != null)
             {
+                CreateDecoder(outWidth, outHeight);
+                if (_decoder == null)
+                {
+                    _codec = VideoCodec.RawBgra;
+                    outWidth = width;
+                    outHeight = height;
+                    _outWidth = outWidth;
+                    _outHeight = outHeight;
+                }
+            }
+            else if (codec is VideoCodec.H264 or VideoCodec.H265)
+            {
+                // 客户端没有 ffmpeg：解不了压缩流，提示用户
+                Log.Error("未找到 ffmpeg，无法解码视频画面。请安装 ffmpeg 或让被控端使用 --codec raw。");
                 _codec = VideoCodec.RawBgra;
                 outWidth = width;
                 outHeight = height;
@@ -121,15 +144,19 @@ public sealed class VideoPipeline : IDisposable
                 _outHeight = outHeight;
             }
         }
-        else if (codec is VideoCodec.H264 or VideoCodec.H265)
+        else
         {
-            // 客户端没有 ffmpeg：解不了压缩流，提示用户
-            Log.Error("未找到 ffmpeg，无法解码视频画面。请安装 ffmpeg 或让被控端使用 --codec raw。");
-            _codec = VideoCodec.RawBgra;
-            outWidth = width;
-            outHeight = height;
+            // 复用路径：参数未变，刷新 SPS/PPS 靠下一关键帧；先丢掉管道里的旧积压。
+            // 回退条件：复用期间若出现尺寸错配（新 Start 带不同编码尺寸），会走上面的非复用分支重建；
+            // 花屏 / 解码假活由 RestartDecoder 与积压 resync 兜底（见 FeedCore 的在途帧数判定）。
+            _width = width;
+            _height = height;
+            _codec = codec;
+            _fullChroma = fullChroma;
             _outWidth = outWidth;
             _outHeight = outHeight;
+            _resync = false;
+            _decoder!.FlushInput();
         }
 
         _surface.OnVideoSize(outWidth, outHeight);

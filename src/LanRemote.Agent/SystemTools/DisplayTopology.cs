@@ -241,6 +241,14 @@ public static class DisplayTopology
                 return false;
             }
 
+            // O2 无变化短路：目标已是唯一活动输出、没有别的活动 path 时，跳过整表 CCD 提交。
+            if (otherActive < 0)
+            {
+                detail = $"已是单目标拓扑（{gdiName}），跳过 CCD 提交";
+                Log.Ok($"显示拓扑：{detail}");
+                return true;
+            }
+
             var target = paths[targetIndex];
 
             // 铁律 3：只留一块屏时它的 source 模式必须落在 (0,0)。

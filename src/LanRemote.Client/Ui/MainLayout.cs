@@ -891,21 +891,6 @@ internal static class MainLayout
                           Margin="0,0,7,0" VerticalAlignment="Center" Opacity="0.85"/>
                   <TextBlock Text="画质" Foreground="#95A2B6" FontSize="11" FontWeight="SemiBold"/>
                 </StackPanel>
-                <!-- 隐私屏：盖一层抓屏不可见的黑罩，物理屏幕全黑，但显示器没断电。
-                     不开显示器电源、不切抓屏后端，所以画面和帧率完全不受影响。
-                     原来那个"息屏远控"（真关显示器）会逼抓屏落到 GDI，实测 12 秒无帧直接重连，已删除。 -->
-                <Grid x:Name="PrivacyRow" Background="Transparent" Cursor="Hand" Margin="0,2,0,6">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Grid.Column="0" Margin="0,0,12,0">
-                    <TextBlock Text="隐私屏" Foreground="{StaticResource TextBrush}" FontSize="13"/>
-                    <TextBlock Text="关闭被控端显示：屏幕全黑，远控画面和帧率不受影响" Foreground="{StaticResource CaptionBrush}"
-                               FontSize="10.5" TextWrapping="Wrap"/>
-                  </StackPanel>
-                  <ToggleButton Grid.Column="1" x:Name="PrivacySwitch" Style="{StaticResource Switch}" VerticalAlignment="Center"/>
-                </Grid>
                 <!-- 关闭屏幕（对标 UU 的"关闭显示屏"，这里改叫"关闭屏幕"更贴实际）：
                      走的是超级屏——桌面整体搬到虚拟显示器，物理输出从拓扑里摘掉，
                      物理屏真的无信号，而抓到的是虚拟屏的合成结果，帧率不受影响。 -->
@@ -958,7 +943,7 @@ internal static class MainLayout
                   </StackPanel>
                   <ToggleButton Grid.Column="1" x:Name="TrueColorSwitch" Style="{StaticResource Switch}" VerticalAlignment="Center"/>
                 </Grid>
-                <!-- 自适应画质：原来单独一张卡片，和真彩/隐私屏本来就是同一件事，合成一块 -->
+                <!-- 自适应画质：原来单独一张卡片，和真彩本来就是同一件事，合成一块 -->
                 <Grid x:Name="AutoQualityRow" Background="Transparent" Cursor="Hand" Margin="0,8,0,2">
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
@@ -976,7 +961,7 @@ internal static class MainLayout
                            Margin="2,2,0,0"/>
 
                 <!-- ── 帧率 ──
-                     画质那几项（隐私屏/真彩/自适应/分辨率）已经在上面一块里，这里只留帧率与网络占用。 -->
+                     画质那几项（真彩/自适应/分辨率）已经在上面一块里，这里只留帧率与网络占用。 -->
                 <Border Height="1" Background="{StaticResource HairBrush}" Margin="0,10,0,10"/>
 
                 <TextBlock Text="帧率" Foreground="{StaticResource CaptionBrush}" FontSize="10.5" Margin="2,0,0,5"/>
@@ -1063,7 +1048,7 @@ internal static class MainLayout
 
                 <Button x:Name="LockNowButton" Content="立即锁定被控端" Height="32" Style="{StaticResource Ghost}"
                         HorizontalAlignment="Stretch" Margin="0,2,0,6"/>
-                <!-- 关屏已在上面「画质 › 隐私屏」里，这里不再重复放一遍 -->
+                <!-- 关屏已在上面「画质 › 关闭屏幕」里，这里不再重复放一遍 -->
                 <Button x:Name="ConfigFolderButton" Content="打开配置目录" Height="32" Style="{StaticResource Ghost}"
                         HorizontalAlignment="Stretch" Margin="0,0,0,2"/>
                 <!-- 「更新被控端…」已删：版本闸门接管了更新（连上就核对版本、点一次确认后全自动），
