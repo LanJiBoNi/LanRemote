@@ -412,6 +412,11 @@ public static class VirtualScreen
                 if (vdd == null)
                 {
                     detail = "没有虚拟屏设备";
+                    // 顺手把当前输出打出来：真出问题时能直接看出是"没枚举到"还是"枚举到了但没认成虚拟屏"
+                    string list = all.Count == 0
+                        ? "枚举为空"
+                        : string.Join("、", all.ConvertAll(d => $"{d.DeviceName}={d.DeviceString}{(d.Attached ? "(挂桌面)" : "")}"));
+                    Log.Warn($"摘虚拟屏：没识别出虚拟屏设备，当前输出 {list}");
                     return false;
                 }
 

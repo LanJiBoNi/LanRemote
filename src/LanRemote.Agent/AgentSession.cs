@@ -171,9 +171,10 @@ public sealed class AgentSession
             // 因为强杀之后 Active 已经在内存里丢了，桌面却还留着。
             try
             {
-                if (VirtualScreen.DetachVirtualIfAttached(out string dvResidual) && !string.IsNullOrEmpty(dvResidual))
+                bool dvDone = VirtualScreen.DetachVirtualIfAttached(out string dvResidual);
+                if (!string.IsNullOrEmpty(dvResidual))
                 {
-                    Log.Info($"启动自检：{dvResidual}");
+                    Log.Info($"启动自检：{(dvDone ? "已清残留" : "未动")} {dvResidual}");
                 }
             }
             catch (Exception ex)

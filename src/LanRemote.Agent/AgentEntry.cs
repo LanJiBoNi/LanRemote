@@ -8,6 +8,7 @@ using LanRemote.Agent.Desktop;
 using LanRemote.Agent.Discovery;
 using LanRemote.Agent.Encoding;
 using LanRemote.Agent.Service;
+using LanRemote.Agent.SystemTools;
 using LanRemote.Shared;
 
 namespace LanRemote.Agent;
@@ -117,6 +118,29 @@ public static class AgentEntry
 
                 Log.Info($"以服务身份运行（SYSTEM，会话内 worker，pid {Environment.ProcessId}）");
                 StartWorkerHeartbeat();
+            }
+
+            // 进程一起来就先清残留，不等控制端连进来：
+            // 上次被强杀（Kill/TerminateProcess）不会触发任何收尾，桌面可能还挂着虚拟屏、
+            // 物理屏被摘、缩放停在远程值。用户看到的就是"没连就被拉成 2926×1646 / 界面变小"。
+            try
+            {
+                VirtualScreen.DetachVirtualIfAttached(out string dvResidual);
+                if (!string.IsNullOrEmpty(dvResidual)) Log.Info($"启动自检：{dvResidual}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("启动自检摘虚拟屏异常：" + ex.Message);
+            }
+
+            try
+            {
+                DpiScale.RestoreFromDisk(out string dpiResidual);
+                if (!string.IsNullOrEmpty(dpiResidual)) Log.Info($"启动自检：{dpiResidual}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("启动自检还原缩放异常：" + ex.Message);
             }
 
             // 跟踪当前输入桌面：UAC / 锁屏时前台会切到 Winlogon，抓屏和注入都得跟过去
