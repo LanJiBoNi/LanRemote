@@ -375,6 +375,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private double _fpsRecv;             // 解码帧率（平滑）
     private double _fpsShow;             // 实际上屏帧率（平滑）
     private double _tickRate;            // 渲染节拍（平滑）
+    /// <summary>收包速率（个/s，平滑）；与解码/显示帧率同口径，不再用窗口内原始包数。</summary>
+    private double _packetRate;
     /// <summary>已经排了一次"帧到达即渲染"，同一时刻只允许一个，避免消息队列堆积。</summary>
     private int _renderScheduled;
     private volatile int _videoLatencyMs = -1;
@@ -4589,16 +4591,19 @@ public sealed partial class MainWindow : Window, IVideoSurface
         long packets = Interlocked.Read(ref _videoPackets);
         long nowTicks = Environment.TickCount64;
         double windowSec = (nowTicks - _statsBaseTicks) / 1000.0;
-        double packetsInWindow = packets - _statsBasePackets;
+        double packetsDelta = packets - _statsBasePackets;
         if (windowSec >= 0.25)
         {
             double instRecv = (frames - _statsBaseFrames) / windowSec;
             double instShow = (presentedRaw - _statsBasePresented) / windowSec;
             double instTick = (renderTicksRaw - _statsBaseTicksCount) / windowSec;
+            // 收包速率 = 窗口内包数差 ÷ 窗口秒数，与解码/显示帧率同口径（个/s）。
+            double instPackets = packetsDelta / windowSec;
 
             _fpsRecv = _fpsRecv <= 0 ? instRecv : _fpsRecv * 0.65 + instRecv * 0.35;
             _fpsShow = _fpsShow <= 0 ? instShow : _fpsShow * 0.65 + instShow * 0.35;
             _tickRate = _tickRate <= 0 ? instTick : _tickRate * 0.65 + instTick * 0.35;
+            _packetRate = _packetRate <= 0 ? instPackets : _packetRate * 0.65 + instPackets * 0.35;
 
             _statsBaseTicks = nowTicks;
             _statsBaseFrames = frames;
@@ -4626,9 +4631,11 @@ public sealed partial class MainWindow : Window, IVideoSurface
         if (Environment.TickCount64 - _lastStatsLog > 5000)
         {
             _lastStatsLog = Environment.TickCount64;
-            Log.Info($"画面统计：收包 {packetsInWindow:F0} 个/窗口，解码 {_fpsRecv:F1} fps，显示 {_fpsShow:F1} fps，节拍 {_tickRate:F0}/s，目标 {_targetFps} fps，" +
+            // 收包与解码/显示同为速率口径（个/s）；被控采集/编码 μs 在不可测路径上为 0（见被控端心跳标注）。
+            Log.Info($"画面统计：收包 {_packetRate:F0} 个/s，解码 {_fpsRecv:F1} fps，显示 {_fpsShow:F1} fps，节拍 {_tickRate:F0}/s，目标 {_targetFps} fps，" +
                      $"写图 {_renderCostMs} ms，上屏排队 {_paintWaitMs} ms，画面 {videoLatency} ms，RTT {latency} ms，" +
-                     $"编码 {_encodeWidth}×{_encodeHeight}，丢帧 {session.TakeDroppedOldest()}+{session.TakeDroppedResync()}(挤/等) 迟到 {_pipeline?.TakeDroppedLate() ?? 0}，" +
+                     $"编码 {_encodeWidth}×{_encodeHeight}，被控采集 {_remoteCaptureUs} μs，被控编码 {_remoteEncodeUs} μs，在途 {_remoteQueued} 帧，" +
+                     $"丢帧 {session.TakeDroppedOldest()}+{session.TakeDroppedResync()}(挤/等) 迟到 {_pipeline?.TakeDroppedLate() ?? 0}，" +
                      $"GC2 {GC.CollectionCount(2)} / 暂停 {GC.GetTotalPauseDuration().TotalMilliseconds:N0}ms");
         }
         int netLatency = _netLatencyMs;

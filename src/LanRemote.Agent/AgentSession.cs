@@ -76,6 +76,24 @@ public sealed class AgentSession
     private long _hbTicks;
     private long _hbFrames;
 
+    // ── D9 统计口径：采集/编码墙钟耗时窗口均值 + 在途帧计数 ──
+    /// <summary>已 PushFrame 喂给编码器的帧数；与 OnPacket 回包计数之差即在途积压。</summary>
+    private long _pushFrameCount;
+    /// <summary>本窗口采集耗时累计（μs，仅 .NET 侧抓屏可测路径）。</summary>
+    private long _captureSumUs;
+    private int _captureSamples;
+    /// <summary>本窗口 PushFrame 墙钟耗时累计（μs）。</summary>
+    private long _encodeSumUs;
+    private int _encodeSamples;
+    /// <summary>上一窗口对外上报的口径，心跳日志据此区分"实测均值 / 无样本 / 进程内不可测"。</summary>
+    private int _lastCaptureUs;
+    private int _lastEncodeUs;
+    private int _lastQueuedFrames;
+    private bool _lastCapturePathMeasurable;
+    private bool _lastEncodePathMeasurable;
+    private int _lastCaptureSamples;
+    private int _lastEncodeSamples;
+
     /// <summary>看门狗兜底强制出来的编码（H.265 在这台机器上跑不出包时钉成 H.264）。</summary>
     private VideoCodec? _codecOverride;
 
@@ -726,6 +744,24 @@ public sealed class AgentSession
         _rebuildRequested = false;
         _gdiHealAttempts = 0;
         Interlocked.Exchange(ref _lastGdiHealTicks, 0);
+        ResetStatsCounters();
+    }
+
+    /// <summary>管线重建/停摆时清空统计窗口样本与在途计数，避免旧管线的均值和积压带到新管线。</summary>
+    private void ResetStatsCounters()
+    {
+        Interlocked.Exchange(ref _pushFrameCount, 0);
+        _captureSumUs = 0;
+        _captureSamples = 0;
+        _encodeSumUs = 0;
+        _encodeSamples = 0;
+        _lastCaptureUs = 0;
+        _lastEncodeUs = 0;
+        _lastQueuedFrames = 0;
+        _lastCapturePathMeasurable = false;
+        _lastEncodePathMeasurable = false;
+        _lastCaptureSamples = 0;
+        _lastEncodeSamples = 0;
     }
 
     private void RebuildPipeline(int monitorIndex)
@@ -742,6 +778,7 @@ public sealed class AgentSession
         // DXGI 还没腾出来的窗口期，不代表这次也没戏。
         _gdiHealAttempts = 0;
         Interlocked.Exchange(ref _lastGdiHealTicks, 0);
+        ResetStatsCounters();
 
         StartPipeline(monitorIndex);
         Interlocked.Exchange(ref _encoderStartedTicks, Environment.TickCount64);
@@ -1066,7 +1103,13 @@ public sealed class AgentSession
             else
             {
                 long startTicks = Stopwatch.GetTimestamp();
+
+                // D9：采集耗时只在 .NET 侧抓屏（GDI）可测；Stopwatch 计墙钟，按 1s 窗口取均值。
+                long capTicks = Stopwatch.GetTimestamp();
                 ReadOnlySpan<byte> frame = capture.Capture();
+                long capElapsed = Stopwatch.GetTimestamp() - capTicks;
+                _captureSumUs += (long)(capElapsed * 1_000_000.0 / Stopwatch.Frequency);
+                _captureSamples++;
 
                 ulong hash = SampleHash(frame);
                 bool changed = hash != lastHash;
@@ -1087,7 +1130,13 @@ public sealed class AgentSession
                 {
                     try
                     {
+                        // D9：编码口径 = PushFrame 墙钟耗时（喂帧到 stdin / 同步差分编码），窗口取均值。
+                        long encTicks = Stopwatch.GetTimestamp();
                         encoder.PushFrame(capture.Bits, capture.Stride, capture.Width, capture.Height);
+                        long encElapsed = Stopwatch.GetTimestamp() - encTicks;
+                        _encodeSumUs += (long)(encElapsed * 1_000_000.0 / Stopwatch.Frequency);
+                        _encodeSamples++;
+                        Interlocked.Increment(ref _pushFrameCount);
                         Interlocked.Exchange(ref _lastPushTicks, Environment.TickCount64);
                     }
                     catch (ObjectDisposedException)
@@ -1112,7 +1161,11 @@ public sealed class AgentSession
             {
                 long sent = Interlocked.Read(ref _framesSent);
                 string mode = _capture == null ? "DXGI" : (_capture is GdiCaptureSource ? "GDI" : "其它");
-                Log.Info($"[心跳] 抓屏={mode} 3秒出帧={sent - _hbFrames} 输入桌面={Desktop.SecureDesktop.CurrentName} 线程桌面={Desktop.SecureDesktop.ThreadName()}");
+                string capInfo = !_lastCapturePathMeasurable ? "进程内不可测"
+                    : _lastCaptureSamples > 0 ? $"{_lastCaptureUs} μs" : "无样本";
+                string encInfo = !_lastEncodePathMeasurable ? "进程内不可测"
+                    : _lastEncodeSamples > 0 ? $"{_lastEncodeUs} μs" : "无样本";
+                Log.Info($"[心跳] 抓屏={mode} 3秒出帧={sent - _hbFrames} 采集={capInfo} 编码={encInfo} 在途={_lastQueuedFrames} 输入桌面={Desktop.SecureDesktop.CurrentName} 线程桌面={Desktop.SecureDesktop.ThreadName()}");
                 _hbTicks = now;
                 _hbFrames = sent;
             }
@@ -1148,16 +1201,39 @@ public sealed class AgentSession
                 double seconds = Math.Max(0.001, (now - lastStatsMs) / 1000.0);
                 int fpsThisTick = (int)((frames - lastFrames) / seconds);
 
+                // D9 口径：
+                // 采集/编码只在 .NET 侧喂帧路径（GDI 抓屏 + stdin/差分编码器）可测；
+                // DXGI/gdigrab 抓屏与编码都在 ffmpeg 进程内完成，.NET 取不到真值。
+                // 线上格式是 U32、负哨兵会被序列化夹成 0，所以不可测路径线上值同样为 0，
+                // 但由心跳日志标注"进程内不可测"，绝不拿 0 冒充实测均值。
+                bool pathMeasurable = _capture != null;
+                int captureUs = _captureSamples > 0 ? (int)(_captureSumUs / _captureSamples) : 0;
+                int encodeUs = _encodeSamples > 0 ? (int)(_encodeSumUs / _encodeSamples) : 0;
+                long queued = Math.Max(0, Interlocked.Read(ref _pushFrameCount) - frames);
+
                 var stats = new StatsMessage
                 {
                     Fps = fpsThisTick,
                     BitrateKbps = (int)((bytes - lastBytes) * 8 / 1000.0 / seconds),
-                    CaptureUs = 0,
-                    EncodeUs = 0,
-                    QueuedFrames = 0,
+                    CaptureUs = captureUs,
+                    EncodeUs = encodeUs,
+                    QueuedFrames = (int)Math.Min(ushort.MaxValue, queued),
                 };
 
                 _conn?.TryWrite(MessageType.Stats, stats.Serialize());
+
+                // 记录本窗口口径供心跳标注；窗口样本清空，不沿用旧假均值。
+                _lastCaptureUs = captureUs;
+                _lastEncodeUs = encodeUs;
+                _lastQueuedFrames = (int)Math.Min(ushort.MaxValue, queued);
+                _lastCapturePathMeasurable = pathMeasurable;
+                _lastEncodePathMeasurable = pathMeasurable;
+                _lastCaptureSamples = _captureSamples;
+                _lastEncodeSamples = _encodeSamples;
+                _captureSumUs = 0;
+                _captureSamples = 0;
+                _encodeSumUs = 0;
+                _encodeSamples = 0;
 
                 lastFrames = frames;
                 lastBytes = bytes;
@@ -1184,6 +1260,7 @@ public sealed class AgentSession
                 try { _capture?.Dispose(); } catch { }
                 _encoder = null;
                 _capture = null;
+                ResetStatsCounters();
                 Thread.Sleep(3000);
             }
         }

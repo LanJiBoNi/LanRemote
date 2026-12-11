@@ -1,9 +1,13 @@
 param(
     [bool]$TrueColor = $false,
-    [int]$Seconds = 30,
+    [int]$Seconds = 40,
     [string]$Tag = "run",
     [int]$MaxRender = 0,
-    [string]$Scaler = ""
+    [string]$Scaler = "",
+    # 场景 A = 回环基准（127.0.0.1，本机自测，本脚本实际执行）；
+    # 场景 B = 真机交付（LAN ↔ MENGYAN 23108），本轮只列阈值口径，不连真机、不启动进程。
+    [ValidateSet('A', 'B')]
+    [string]$Scenario = "A"
 )
 
 $ErrorActionPreference = 'Continue'
@@ -16,6 +20,32 @@ $outDir = "$root\docs\perf"
 $stamp = Get-Date -Format "HHmmss"
 $agentOut = "$outDir\agent-$Tag-$stamp.txt"
 $resFile = "$outDir\result-$Tag-$stamp.txt"
+
+# ── 分段与阈值口径 ──────────────────────────────────────────────
+# 启动段 0–5s：管线建立、首帧/关键帧到达，只观察现象，不判达标。
+# 中段 5–30s：观察帧率/收包爬坡与收敛，不判达标。
+# 稳态段 30s 之后：达标判定只看这一段。
+$seg1End = 5.0
+$seg2End = 30.0
+
+function Get-ThresholdText {
+    @(
+        "=== 阈值口径（场景分开列；达标判定只看稳态段 30s 之后）===",
+        "场景 A 回环基准（127.0.0.1，本机自测）：",
+        "  稳态段：显示 fps ≥ 目标 fps × 0.9；收包速率(个/s) ≈ 解码帧率(偏差 ≤ 10%)；RTT ≤ 2 ms；在途帧不持续增长；客户端 CPU ≤ 2 核。",
+        "  启动段/中段只观察建链爬坡与首帧，不判达标。",
+        "场景 B 真机交付（LAN ↔ MENGYAN 23108，人工补采，本轮不连真机）：",
+        "  稳态段：显示 fps ≥ 50（目标 60）；RTT ≤ 5 ms；画面延迟 ≤ 150 ms；丢帧率 < 1%；在途帧不持续增长。",
+        "  B 场景阈值待真机数据回填校准；脚本侧不新增任何连真机的动作。"
+    )
+}
+
+# 场景 B：只输出阈值口径，不启动回环或真机进程。
+if ($Scenario -eq 'B') {
+    Get-ThresholdText | Tee-Object -FilePath $resFile
+    Write-Host "场景 B 本轮不执行真机采集；阈值口径已写入 $resFile"
+    exit 0
+}
 
 Add-Type -Namespace W -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f);'
 
@@ -64,21 +94,101 @@ $client = Start-Process -FilePath $clientExe -ArgumentList '127.0.0.1','8765','D
 Start-Sleep 5
 [W.U]::SetWindowPos($client.MainWindowHandle, [IntPtr]::Zero, 3500, 100, 1700, 1000, 0x0048) | Out-Null
 
-Start-Sleep 6
+# ── 分段采样：t0 = 控制端拉起时刻，按 5s / 30s 两个检查点取 CPU 时间 ──
+$t0 = Get-Date
 $c0 = $client.TotalProcessorTime.TotalSeconds
 $a0 = $agent.TotalProcessorTime.TotalSeconds
-Start-Sleep $Seconds
-$c1 = $client.TotalProcessorTime.TotalSeconds
-$a1 = $agent.TotalProcessorTime.TotalSeconds
+
+function Wait-Until([double]$sec) {
+    $remain = $sec - ((Get-Date) - $t0).TotalSeconds
+    if ($remain -gt 0) { Start-Sleep $remain }
+}
+
+Wait-Until $seg1End
+$c5 = $client.TotalProcessorTime.TotalSeconds
+$a5 = $agent.TotalProcessorTime.TotalSeconds
+
+Wait-Until $seg2End
+$c30 = $client.TotalProcessorTime.TotalSeconds
+$a30 = $agent.TotalProcessorTime.TotalSeconds
+
+Wait-Until $Seconds
+$cEnd = $client.TotalProcessorTime.TotalSeconds
+$aEnd = $agent.TotalProcessorTime.TotalSeconds
+
+function Core-Equivalent([double]$deltaSec, [double]$windowSec) {
+    if ($windowSec -le 0.001) { return 0 }
+    return $deltaSec / $windowSec
+}
+
+$seg1Len = $seg1End
+$seg2Len = $seg2End - $seg1End
+$seg3Len = [Math]::Max(0.001, $Seconds - $seg2End)
+
+$cpuSeg1C = Core-Equivalent ($c5 - $c0) $seg1Len
+$cpuSeg1A = Core-Equivalent ($a5 - $a0) $seg1Len
+$cpuSeg2C = Core-Equivalent ($c30 - $c5) $seg2Len
+$cpuSeg2A = Core-Equivalent ($a30 - $a5) $seg2Len
+$cpuSeg3C = Core-Equivalent ($cEnd - $c30) $seg3Len
+$cpuSeg3A = Core-Equivalent ($aEnd - $a30) $seg3Len
+
+# ── 日志按时间戳分段归桶（画面统计 / 心跳）──────────────────────
+$stampRe = [regex]'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})'
+$timeRe  = [regex]'^(\d{2}:\d{2}:\d{2}\.\d{3})'
+$inv = [Globalization.CultureInfo]::InvariantCulture
+
+function Get-SegmentName([TimeSpan]$elapsed) {
+    if ($elapsed.TotalSeconds -lt $seg1End) { '启动段(0-5s)' }
+    elseif ($elapsed.TotalSeconds -lt $seg2End) { '中段(5-30s)' }
+    else { '稳态段(30s+)' }
+}
+
+function Bucket-Lines([string]$path, [string]$pattern) {
+    $buckets = [ordered]@{ '启动段(0-5s)' = @(); '中段(5-30s)' = @(); '稳态段(30s+)' = @() }
+    if (-not (Test-Path $path)) { return $buckets }
+    foreach ($line in Get-Content $path) {
+        if ($line -notmatch $pattern) { continue }
+        [datetime]$time = [datetime]::MinValue
+        $m = $stampRe.Match($line)
+        if ($m.Success) {
+            [void][datetime]::TryParseExact($m.Groups[1].Value, 'yyyy-MM-dd HH:mm:ss.fff', $inv, [Globalization.DateTimeStyles]::None, [ref]$time)
+        } else {
+            $mt = $timeRe.Match($line)
+            if ($mt.Success) {
+                $today = $t0.Date
+                [void][datetime]::TryParseExact($today.ToString('yyyy-MM-dd') + ' ' + $mt.Groups[1].Value, 'yyyy-MM-dd HH:mm:ss.fff', $inv, [Globalization.DateTimeStyles]::None, [ref]$time)
+            }
+        }
+        if ($time -eq [datetime]::MinValue) { continue }
+        $buckets[(Get-SegmentName ($time - $t0))] += $line
+    }
+    return $buckets
+}
+
+$clientBuckets = Bucket-Lines $clientLog '画面统计'
+$agentBuckets = Bucket-Lines $agentOut '心跳'
 
 $lines = @()
-$lines += "=== $Tag  TrueColor=$TrueColor  ${Seconds}s ==="
-$lines += ("client CPU {0:P0} 核 | agent CPU {1:P0} 核" -f (($c1 - $c0) / $Seconds), (($a1 - $a0) / $Seconds))
-$lines += "--- 被控端出帧（每 3 秒） ---"
-$lines += (Get-Content $agentOut -Tail 40 | Select-String -Pattern '心跳|编码器已启动|画质已调整|回退' | Select-Object -Last 12 | ForEach-Object { $_.Line })
-$lines += "--- 控制端画面统计（每 5 秒） ---"
-$lines += (Get-Content $clientLog -Tail 30 | Select-String -Pattern '画面统计|画面 ' | Select-Object -Last 8 | ForEach-Object { $_.Line })
+$lines += "=== $Tag  场景=$Scenario  TrueColor=$TrueColor  ${Seconds}s ==="
+$lines += "场景 A = 回环基准（127.0.0.1）；场景 B = 真机交付（LAN ↔ MENGYAN 23108，本轮不连真机）"
+$lines += ""
+$lines += "--- 分段 CPU（核等效）---"
+$lines += ("启动段 0-5s : client CPU {0:P1} 核 | agent CPU {1:P1} 核" -f $cpuSeg1C, $cpuSeg1A)
+$lines += ("中段 5-30s : client CPU {0:P1} 核 | agent CPU {1:P1} 核" -f $cpuSeg2C, $cpuSeg2A)
+$lines += ("稳态段 30s+: client CPU {0:P1} 核 | agent CPU {1:P1} 核" -f $cpuSeg3C, $cpuSeg3A)
+$lines += ""
+foreach ($seg in $clientBuckets.Keys) {
+    $lines += "--- 控制端画面统计 · $seg ---"
+    if ($clientBuckets[$seg].Count -gt 0) { $lines += $clientBuckets[$seg] | Select-Object -Last 6 } else { $lines += "（无样本）" }
+}
+$lines += ""
+foreach ($seg in $agentBuckets.Keys) {
+    $lines += "--- 被控端心跳 · $seg ---"
+    if ($agentBuckets[$seg].Count -gt 0) { $lines += $agentBuckets[$seg] | Select-Object -Last 4 } else { $lines += "（无样本）" }
+}
+$lines += ""
+$lines += Get-ThresholdText
+
 $lines -join "`r`n" | Tee-Object -FilePath $resFile
 
 Get-Process LanRemote*,ffplay -ErrorAction SilentlyContinue | Stop-Process -Force
-

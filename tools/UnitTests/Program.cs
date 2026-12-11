@@ -200,6 +200,39 @@ legacyHello.Bytes(new byte[ProtocolInfo.ResponseSize]);
 var legacyHelloParsed = HelloMessage.Parse(legacyHello.ToArray());
 Check("老格式 Hello（无版本号）解析为空", legacyHelloParsed.AppVersion.Length == 0, legacyHelloParsed.AppVersion);
 
+// ───────────────── 统计计数器口径（StatsMessage） ─────────────────
+
+Console.WriteLine("StatsMessage");
+
+// 契约 1：采集/编码 μs 与在途帧数正常往返（D9 真值入口用的就是这几个字段）。
+var stats = new StatsMessage
+{
+    Fps = 58,
+    BitrateKbps = 8000,
+    CaptureUs = 312,
+    EncodeUs = 1880,
+    QueuedFrames = 3,
+};
+var statsBack = StatsMessage.Parse(stats.Serialize());
+Check("Stats 采集 μs 往返", statsBack.CaptureUs == 312, statsBack.CaptureUs.ToString());
+Check("Stats 编码 μs 往返", statsBack.EncodeUs == 1880, statsBack.EncodeUs.ToString());
+Check("Stats 在途帧数往返", statsBack.QueuedFrames == 3, statsBack.QueuedFrames.ToString());
+Check("Stats 帧率/码率往返", statsBack.Fps == 58 && statsBack.BitrateKbps == 8000,
+    $"{statsBack.Fps}/{statsBack.BitrateKbps}");
+
+// 契约 2：在途帧是 U16 字段，超范围夹到 65535；负积压夹到 0（Agent 侧用 max(0, 推送-回包) 兜底）。
+var queuedOverflow = new StatsMessage { QueuedFrames = 70_000 };
+Check("在途帧超 65535 被夹到 65535", StatsMessage.Parse(queuedOverflow.Serialize()).QueuedFrames == 65535,
+    StatsMessage.Parse(queuedOverflow.Serialize()).QueuedFrames.ToString());
+var queuedNegative = new StatsMessage { QueuedFrames = -5 };
+Check("在途帧负值线上夹到 0", StatsMessage.Parse(queuedNegative.Serialize()).QueuedFrames == 0);
+
+// 契约 3：μs 字段是 U32，负值线上夹到 0（不可测路径不上负哨兵，由日志/UI 标注）。
+var usNegative = new StatsMessage { CaptureUs = -1, EncodeUs = -1 };
+var usNegativeBack = StatsMessage.Parse(usNegative.Serialize());
+Check("采集/编码负值线上夹到 0", usNegativeBack.CaptureUs == 0 && usNegativeBack.EncodeUs == 0,
+    $"{usNegativeBack.CaptureUs}/{usNegativeBack.EncodeUs}");
+
 Console.WriteLine();
 Console.WriteLine(failed == 0 ? "全部通过" : $"失败 {failed} 项");
 return failed;
