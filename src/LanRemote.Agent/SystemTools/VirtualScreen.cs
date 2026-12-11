@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using LanRemote.Shared;
+using LanRemote.Shared.Video;
 
 namespace LanRemote.Agent.SystemTools;
 
@@ -190,25 +191,6 @@ public static class VirtualScreen
             // 记下物理屏当前模式，退出时照它恢复
             DisplayTopology.SavePhysical(vdd.DeviceName);
 
-            // 虚拟屏必须先挂在桌面上，才谈得上"只留它"。之前执行过 DisplaySwitch /internal
-            // 会把虚拟屏整体摘出拓扑，这时 FindVirtual 拿不到活动 path，切换必然失败。
-            if (!IsOnDesktop(all, vdd.DeviceName))
-            {
-                Log.Warn("虚拟屏不在桌面拓扑里，先扩展一次把输出都挂回来");
-                DisplayTopology.ExtendAll();
-                // O1：条件等待虚拟屏挂回桌面，上限 1500ms，就绪即继续。
-                if (!WaitForOnDesktop(vdd.DeviceName, 1500))
-                {
-                    detail = "虚拟显示器没有挂到桌面（扩展失败），先手动在显示设置里启用它";
-                    Log.Warn(detail);
-                    return false;
-                }
-                all = Enumerate();
-                vdd = FindVirtual(all) ?? vdd;
-            }
-
-            // 先套分辨率、再切拓扑：此刻虚拟屏还是扩展位，改模式不会闪断整个桌面；
-            // 切完它成了唯一一块屏，桌面尺寸就已经是用户要的那个，不会二次重排。
             if (width <= 0 || height <= 0)
             {
                 // 不知道要多大就用虚拟屏自己的当前模式：传 0×0 进 SwitchToSingle 会拿不到模式而失败
@@ -226,9 +208,55 @@ public static class VirtualScreen
                 }
             }
 
+            // 先套分辨率、再切拓扑：此刻虚拟屏还是扩展位，改模式不会闪断整个桌面；
+            // 切完它成了唯一一块屏，桌面尺寸就已经是用户要的那个，不会二次重排。
+            // 2026-12-12 真机修正：这一步必须排在"挂回桌面"之前——ChangeDisplaySettingsEx 会把该适配器的
+            // 源模式登记进 CCD 数据库，摘出桌面的虚拟屏（.DISPLAY123 已连接=False）查回来一条源模式都没有，
+            // 后置执行时 ActivateVirtual 只能报"没有可用的源模式条目"；前置后才有条目可补正。
             if (width > 0 && height > 0)
             {
                 ApplyMode(vdd.DeviceName, width, height, fps);
+            }
+
+            // 虚拟屏必须先挂在桌面上，才谈得上"只留它"。之前执行过 DisplaySwitch /internal
+            // 会把虚拟屏整体摘出拓扑，这时 FindVirtual 拿不到活动 path，切换必然失败。
+            if (!IsOnDesktop(all, vdd.DeviceName))
+            {
+                Log.Warn("虚拟屏不在桌面拓扑里，先走系统扩展命令把它挂回桌面");
+                // 2026-12-12 真机：SDC_TOPOLOGY_EXTEND 在这台机器上恒被拒（rc=87，带不带 0x8000 都拒），
+                // 但系统自带的 DisplaySwitch /extend 能把摘出桌面的 DISPLAY123 挂回来（实测上桌成功）。
+                // 它和 CCD 走同一条通道，只是由系统自己拼配置，不会被这套 supplied-config 的校验拒掉。
+                // O1：只有真挂上才值得等那 1500ms。
+                bool back = ExtendViaDisplaySwitch() && WaitForOnDesktop(vdd.DeviceName, 1500);
+                if (!back)
+                {
+                    back = DisplayTopology.ExtendAll() && WaitForOnDesktop(vdd.DeviceName, 1500);
+                }
+                if (!back)
+                {
+                    // 2026-12-12 真机：SDC_TOPOLOGY_EXTEND 在这台机器上被拒（rc=87，带不带 0x8000 都拒），
+                    // 摘出桌面后的虚拟屏只能自己翻 ACTIVE 位挂回来。
+                    Log.Warn("扩展开没能把虚拟屏挂回桌面，改用显式激活");
+                    back = DisplayTopology.ActivateVirtual(vdd.DeviceName, width, height, out string actDetail)
+                           && WaitForOnDesktop(vdd.DeviceName, 1500);
+                    if (!back) Log.Warn($"显式激活也失败：{actDetail}");
+                }
+
+                if (!back)
+                {
+                    detail = "虚拟显示器没有挂到桌面（扩展与显式激活都失败），先手动在显示设置里启用它";
+                    Log.Warn(detail);
+                    return false;
+                }
+
+                all = Enumerate();
+                vdd = FindVirtual(all) ?? vdd;
+
+                // 挂回桌面后系统会给它一个自己的默认模式（实测 2194×1234），必须再套一次用户要的那档。
+                if (width > 0 && height > 0)
+                {
+                    ApplyMode(vdd.DeviceName, width, height, fps);
+                }
             }
 
             // 关键一步：走 CCD（SetDisplayConfig）一次把"虚拟屏 active + 物理屏 inactive"整份拓扑提交上去。
@@ -238,9 +266,13 @@ public static class VirtualScreen
             if (!ok)
             {
                 Log.Warn($"切虚拟屏失败（{ccdDetail}），扩展开重挂后重试一次");
-                DisplayTopology.ExtendAll();
-                // O1：条件等待重挂，上限 1500ms，就绪即继续。
-                WaitForOnDesktop(vdd.DeviceName, 1500);
+                // O1：扩展开失败是同步 rc，只有成功才值得等 1500ms。
+                if (!(DisplayTopology.ExtendAll() && WaitForOnDesktop(vdd.DeviceName, 1500))
+                    && !IsOnDesktop(all, vdd.DeviceName))
+                {
+                    DisplayTopology.ActivateVirtual(vdd.DeviceName, width, height, out _);
+                    WaitForOnDesktop(vdd.DeviceName, 1500);
+                }
                 all = Enumerate();
                 vdd = FindVirtual(all) ?? vdd;
                 ok = DisplayTopology.SwitchToSingle(vdd.DeviceName, width, height, fps, out ccdDetail);
@@ -692,10 +724,43 @@ public static class VirtualScreen
         }
     }
 
+    /// <summary>
+    /// 用系统自带的 DisplaySwitch /extend 把摘出桌面的输出挂回桌面。
+    /// 为什么用外挂命令而不是 CCD：本机 SDC_TOPOLOGY_EXTEND 提交恒 rc=87（带 0x8000 也拒），
+    /// 而 DisplaySwitch 由系统自己拼配置，实测能把 \\.\DISPLAY123 挂回桌面。
+    /// 只负责"触发 + 等它退出"，成不成由调用方的 WaitForOnDesktop 判定。
+    /// </summary>
+    private static bool ExtendViaDisplaySwitch()
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("C:\\Windows\\System32\\DisplaySwitch.exe", "/extend")
+            {
+                UseShellExecute = true,
+                CreateNoWindow = true,
+            };
+            var p = System.Diagnostics.Process.Start(psi);
+            if (p is null) return false;
+            p.WaitForExit(3000);
+            Log.Info("已执行 DisplaySwitch /extend（系统扩展命令）");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"DisplaySwitch /extend 执行失败：{ex.Message}");
+            return false;
+        }
+    }
+
     private static bool ApplyMode(string deviceName, int width, int height, int fps)
     {
         var current = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
-        if (!EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, ref current)) return false;
+        if (!EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, ref current))
+        {
+            // 被摘出桌面的虚拟屏常常拿不到 ENUM_CURRENT_SETTINGS（已连接=False），
+            // 拿不到就只能退回注册表里那份，否则连"当前多大"都不知道、直接放弃套模式。
+            if (!EnumDisplaySettings(deviceName, ENUM_REGISTRY_SETTINGS, ref current)) return false;
+        }
 
         uint wantW = (uint)(width > 0 ? width : (int)current.dmPelsWidth);
         uint wantH = (uint)(height > 0 ? height : (int)current.dmPelsHeight);
@@ -803,19 +868,23 @@ public static class VirtualScreen
 
     private static Display? FindVirtual(List<Display> all)
     {
+        // 2026-12-12 真机修正：虚拟屏平时是"摘出桌面"的（服务退出兜底/上次关屏都这么做），
+        // 这时它的 ATTACHED_TO_DESKTOP 位是 0。旧代码 `if (!d.Attached) continue;` 于是直接
+        // 认不出它 → TryEnter 在 179 行就返回"这台机器上没有虚拟显示器"，关闭屏幕和
+        // 非原生分辨率的虚拟屏分支整条失效（MENGYAN 实测：关闭屏幕 3 连击全失败、
+        // [门控] path=TryEnter elapsedMs=4 秒退直采）。
+        // 改为"优先已挂桌面的，摘出桌面的作为候选"，交给后续 ExtendAll 把它挂回来。
+        Display? detached = null;
         foreach (var d in all)
         {
-            if (!d.Attached) continue;
-            string id = d.DeviceId.ToUpperInvariant();
-            string name = d.DeviceString.ToUpperInvariant();
-            if (id.Contains("MTT") || id.Contains("VDD")
-                || name.Contains("VDD") || name.Contains("VIRTUAL DISPLAY DRIVER"))
+            if (VirtualScreenMatcher.IsVirtual(d.DeviceId, d.DeviceString))
             {
-                return d;
+                if (d.Attached) return d;
+                detached ??= d;
             }
         }
 
-        return null;
+        return detached;
     }
 
     private static List<Display> Enumerate()

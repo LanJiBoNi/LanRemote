@@ -677,12 +677,26 @@ public sealed class AgentSession
                         // 在屏幕模式刚变过时会反复拿 ACCESS_LOST，ffmpeg 正常启动却只吐零星几帧
                         // （实测 10fps、画面延迟固定 1 秒）。光看进程在不在完全看不出来，
                         // 所以这里要求"2.5 秒内至少 3 帧"，否则当失败重试。
+                        // 2026-12-12 真机修正：桌面上没有任何变化时 DXGI 本来就只在变化时给帧，
+                        // 静止桌面 2.5 秒内只出 1~2 帧是正常现象，不是故障。旧口径把这种情况
+                        // 当失败重试（MENGYAN 实测连重试 3 次、起流白等 7.4 秒：03:05:25.8 起
+                        // 第一次、03:05:32.3 才成功）。改为"只要出过帧且进程还活着就算起流"，
+                        // 0 帧仍判定失败并重试。
                         bool flowing = false;
                         while (Environment.TickCount64 - beforeTicks < 2500)
                         {
                             if (Interlocked.Read(ref _framesSent) - beforeFrames >= 3) { flowing = true; break; }
                             if (!grab.IsAlive) break;
                             Thread.Sleep(40);
+                        }
+                        if (!flowing && grab.IsAlive)
+                        {
+                            long idle = Interlocked.Read(ref _framesSent) - beforeFrames;
+                            if (idle > 0)
+                            {
+                                flowing = true;
+                                Log.Info($"DXGI 抓屏 2.5 秒出 {idle} 帧（静止桌面，按起流处理）");
+                            }
                         }
 
                         if (!flowing)
@@ -1762,8 +1776,14 @@ public sealed class AgentSession
                 var offGate = ResolutionGate.Classify(vw, vh, _nativeSnapshot, VirtualScreen.Active, out string offReason);
                 var offSnap = _nativeSnapshot;
                 string offNativeTxt = offSnap is null ? "unknown" : $"{offSnap.NativeW}×{offSnap.NativeH}";
+                // 这条路径无论分辨率是否等于原生都必须进虚拟屏，所以对外报的门控结论恒为 VirtualRequired，
+                // 判定原始值挂在 reason 后面：否则日志里会出现"gate=DirectPhysical 却进了虚拟屏"的自相矛盾，
+                // 排查时读不出到底是门控放行了还是被关屏强制覆盖。
+                string offGateTxt = offGate == ResolutionGateResult.VirtualRequired
+                    ? "VirtualRequired"
+                    : $"VirtualRequired(覆盖{offGate})";
                 Log.Info($"[门控] native={offNativeTxt} target={vw}×{vh} virtualActive={VirtualScreen.Active} "
-                         + $"gate={offGate} path=TryEnter device={(offSnap?.DeviceName ?? "unknown")} "
+                         + $"gate={offGateTxt} path=TryEnter device={(offSnap?.DeviceName ?? "unknown")} "
                          + $"refresh={(offSnap?.NativeRefreshHz ?? 0)} elapsedMs=0 reason={offReason}(关屏强制虚拟屏)");
                 Log.Info($"关闭屏幕：准备进入超级屏 {vw}×{vh}@{_options.Fps}");
                 if (VirtualScreen.TryEnter(vw, vh, _options.Fps, out string virtualDetail))
