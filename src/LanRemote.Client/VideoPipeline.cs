@@ -177,6 +177,24 @@ public sealed class VideoPipeline : IDisposable
         }
     }
 
+    /// <summary>
+    /// 分辨率/拓扑刚变过：旧帧已经没意义，立刻丢掉管道里的积压并等下一个关键帧。
+    /// 以前要等"在途帧数 > 8"才触发，中间那 1 秒多的旧尺寸画面就是用户说的"切分辨率卡一下"。
+    /// </summary>
+    public void ForceResync()
+    {
+        lock (_gate)
+        {
+            if (_codec is not (VideoCodec.H264 or VideoCodec.H265)) return;
+            if (_decoder == null) return;
+
+            _resync = true;
+            _decoder.FlushInput();
+            lock (_ptsLock) _ptsQueue.Clear();
+            try { NeedKeyframe?.Invoke(); } catch { /* 会话可能正好断了 */ }
+        }
+    }
+
     /// <summary>处理一条视频消息（在收包线程同步调用）。</summary>
     public void Feed(ReadOnlySpan<byte> payload)
     {

@@ -2473,8 +2473,20 @@ public sealed partial class MainWindow : Window, IVideoSurface
     {
         int nw = _nativeWidth > 0 ? _nativeWidth : 2560;
         int nh = _nativeHeight > 0 ? _nativeHeight : 1600;
+        double native = (double)nw / nh;
 
         var list = new List<(int W, int H)> { (nw, nh) };
+
+        // 常用档位（超级屏 / MTT VDD 的 vdd_settings.xml 里都有）：只收"比例跟原生一致"的，
+        // 差 1.5% 以内才算一致，避免把 16:10 的屏列成 16:9 强行拉扁。
+        foreach (var (w, h) in new[] { (1920, 1200), (1680, 1050), (1600, 1000), (1280, 800), (1280, 720), (1920, 1080), (2560, 1440) })
+        {
+            if (w >= nw) continue;
+            if (Math.Abs((double)w / h - native) / native > 0.015) continue;
+            if (!list.Contains((w, h))) list.Add((w, h));
+        }
+
+        // 再补两档等比缩小（原生比例严格不变），保证任何屏都有"半分辨率"可选
         foreach (double k in new[] { 0.75, 0.5 })
         {
             int w = Math.Max(640, (int)Math.Round(nw * k / 8.0) * 8);
@@ -3908,6 +3920,10 @@ public sealed partial class MainWindow : Window, IVideoSurface
             _lastDisplayModeTicks = Environment.TickCount64;
             _pipelineSlowTicks = 0;
 
+            // 尺寸刚变过：立刻丢掉旧尺寸的积压帧、只管等关键帧，
+            // 不然会先花一秒多把旧画面放完，看起来就是"切完分辨率卡一下"。
+            _pipeline?.ForceResync();
+
             // 「关闭屏幕」和「分辨率」其实是同一件事：两者都靠超级屏（虚拟显示器）实现。
             // 所以只要被控端说这次走的是超级屏，开关就要跟着亮/灭，别让界面和真实状态打架。
             bool onSuper = ack.Detail.Contains("超级屏", StringComparison.Ordinal)
@@ -3935,7 +3951,18 @@ public sealed partial class MainWindow : Window, IVideoSurface
         if (ack.Action == ControlAction.DisplayScale)
         {
             Log.Info($"系统缩放回执：{ack.Detail}");
-            if (!ack.Ok) ShowToast($"失败：{ack.Detail}");
+            ShowToast(ack.Ok ? ack.Detail : $"失败：{ack.Detail}");
+            return;
+        }
+
+        // 「关闭屏幕」成功：开关要落在"开"，否则界面和真实状态打架（用户会以为没生效）
+        if (ack.Action == ControlAction.MonitorOff && ack.Ok)
+        {
+            Log.Info($"关闭屏幕回执：{ack.Detail}");
+            _syncingDisplayOff = true;
+            if (_displayOffSwitch.IsChecked != true) _displayOffSwitch.IsChecked = true;
+            _syncingDisplayOff = false;
+            ShowToast(ack.Detail);
             return;
         }
 

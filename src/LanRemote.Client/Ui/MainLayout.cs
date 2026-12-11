@@ -650,8 +650,11 @@ internal static class MainLayout
             BorderBrush="{StaticResource StrokeBrush}" BorderThickness="1" CornerRadius="10"
             ClipToBounds="True">
       <Grid x:Name="Stage" Background="Transparent" Focusable="True">
+        <!-- HighQuality：2560×1600 缩到窗口（约 1448 宽）时 LowQuality 只是双线性采样、
+             不做降采样预滤，细字与描边会被抹成一层灰、看着"发虚发灰"。
+             HighQuality 在 GPU 上走带预滤的缩放，同一帧明显更锐。 -->
         <Image x:Name="ScreenImage" Stretch="Uniform"
-               RenderOptions.BitmapScalingMode="LowQuality"/>
+               RenderOptions.BitmapScalingMode="HighQuality"/>
         <!-- 自绘远端光标：被控端不再把系统光标编进画面（draw_mouse=0），
              改由这里按输入事件即时画出。否则光标只能跟着视频帧 60 次/秒跳，
              快速甩动时看起来就是一个个"瞬移"的点，看不到轨迹。 -->
@@ -930,7 +933,7 @@ internal static class MainLayout
                            Foreground="{StaticResource CaptionBrush}" FontSize="10.5" TextWrapping="Wrap"
                            Margin="2,6,0,10"/>
                 <!-- 缩放 = 被控端 Windows 自己的「缩放与布局」：界面真的变大，分辨率不动、比例不动 -->
-                <TextBlock Text="缩放：改被控端 Windows 的文本与应用大小（同设置里的 125%），不改分辨率也不改比例"
+                <TextBlock Text="缩放：改被控端 Windows 的文本与应用大小（同设置里的 125%），不改分辨率也不改比例；选完 1~2 秒任务栏就会跟着变，已开着的程序重开窗口后跟随"
                            Foreground="{StaticResource CaptionBrush}" FontSize="10.5" TextWrapping="Wrap"
                            Margin="2,-6,0,6"/>
                 <Grid Margin="0,0,0,10">

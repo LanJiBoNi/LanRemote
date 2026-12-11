@@ -203,6 +203,23 @@ public static class VirtualScreen
 
             // 先套分辨率、再切拓扑：此刻虚拟屏还是扩展位，改模式不会闪断整个桌面；
             // 切完它成了唯一一块屏，桌面尺寸就已经是用户要的那个，不会二次重排。
+            if (width <= 0 || height <= 0)
+            {
+                // 不知道要多大就用虚拟屏自己的当前模式：传 0×0 进 SwitchToSingle 会拿不到模式而失败
+                var cur = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
+                if (EnumDisplaySettings(vdd.DeviceName, ENUM_CURRENT_SETTINGS, ref cur))
+                {
+                    width = (int)cur.dmPelsWidth;
+                    height = (int)cur.dmPelsHeight;
+                    Log.Warn($"关闭屏幕没给尺寸，沿用超级屏当前模式 {width}×{height}");
+                }
+                else
+                {
+                    width = 1920;
+                    height = 1080;
+                }
+            }
+
             if (width > 0 && height > 0)
             {
                 ApplyMode(vdd.DeviceName, width, height, fps);
@@ -288,6 +305,23 @@ public static class VirtualScreen
 
             Log.Info(detail);
             return ok;
+        }
+    }
+
+    /// <summary>虚拟屏当前模式（拿不到就返回 0×0），给"关闭屏幕时不知道该用多大"兜底。</summary>
+    public static (int Width, int Height) CurrentMode()
+    {
+        try
+        {
+            var vdd = FindVirtual(Enumerate());
+            if (vdd == null) return (0, 0);
+            var dm = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
+            if (!EnumDisplaySettings(vdd.DeviceName, ENUM_CURRENT_SETTINGS, ref dm)) return (0, 0);
+            return ((int)dm.dmPelsWidth, (int)dm.dmPelsHeight);
+        }
+        catch
+        {
+            return (0, 0);
         }
     }
 
@@ -438,6 +472,26 @@ public static class VirtualScreen
             {
                 Detached.Clear();
                 detail = restoreDetail;
+
+                // 退出后必须把虚拟屏从桌面上摘掉，否则桌面会一直"扩展"到一块看不见的屏上：
+                // 鼠标能滑进那片空白、窗口可能跑过去，用户会以为分辨率/缩放出问题了。
+                try
+                {
+                    var all = Enumerate();
+                    var vddExit = FindVirtual(all);
+                    if (vddExit != null && vddExit.Attached)
+                    {
+                        int rc = ChangeDisplaySettingsEx(vddExit.DeviceName, IntPtr.Zero, IntPtr.Zero,
+                            CDS_UPDATEREGISTRY, IntPtr.Zero);
+                        Log.Info($"已把超级屏摘出桌面（{vddExit.DeviceName} rc={rc}），桌面只剩物理屏");
+                        detail += $"，超级屏已摘出桌面 rc={rc}";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"摘出超级屏失败：{ex.Message}");
+                }
+
                 return true;
             }
 
@@ -607,7 +661,10 @@ public static class VirtualScreen
     private static List<Display> Enumerate()
     {
         var list = new List<Display>();
-        for (int i = 0; i < 16; i++)
+        // 上限必须给足：这台机器的显示适配器早就超过 16 个（Oray ×5、MuMu ×2、GameViewer ×2、
+        // NVIDIA ×4、AMD ×5…），虚拟屏被排到索引 20 以后（实测 \\.\DISPLAY123）。
+        // 16 会让 FindVirtual 永远返回 null → 关闭屏幕一路掉到 SC_MONITORPOWER（屏还亮着、1fps）。
+        for (int i = 0; i < 128; i++)
         {
             var dd = NewDisplayDevice();
             if (!EnumDisplayDevices(null, i, ref dd, 0)) break;

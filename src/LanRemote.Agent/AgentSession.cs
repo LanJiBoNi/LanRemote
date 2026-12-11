@@ -176,6 +176,21 @@ public sealed class AgentSession
                 Log.Warn($"启动自检异常：{ex.Message}");
             }
 
+            // 上一次可能是被强杀的：物理屏还停在 SC_MONITORPOWER 的"关着"状态，
+            // 而 _active 已经归零，谁都不会去点亮它 —— 用户回到机器前就是一块黑屏。
+            // 这里无条件点一次，多点亮一次没有任何副作用。
+            try
+            {
+                if (!VirtualScreen.Active && PowerControl.MonitorOn(out string onDetail))
+                {
+                    Log.Info($"启动自检：{onDetail}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"点亮显示器失败：{ex.Message}");
+            }
+
             // 虚拟屏兜底到点时要回到本会话，把物理屏点亮并重建管线
             VirtualScreen.SafetyExpired -= OnVirtualSafetyExpired;
             VirtualScreen.SafetyExpired += OnVirtualSafetyExpired;
@@ -1559,12 +1574,22 @@ public sealed class AgentSession
                 // 优先走"虚拟屏增强档"（对标 UU 第三档）：桌面搬到虚拟显示器、物理输出摘出拓扑。
                 // 这是唯一能满足"物理屏真的没信号 + 画面照常流畅"的做法：
                 // SC_MONITORPOWER 那一档熄屏后 DWM 停止合成，DXGI 只能重复最后一帧（实测 2fps）。
-                int vw = _monitors.Count > 0 && _monitorIndex < _monitors.Count ? _monitors[_monitorIndex].Width : 0;
-                int vh = _monitors.Count > 0 && _monitorIndex < _monitors.Count ? _monitors[_monitorIndex].Height : 0;
+                int vw = _monitors.Count > 0 && _monitorIndex >= 0 && _monitorIndex < _monitors.Count ? _monitors[_monitorIndex].Width : 0;
+                int vh = _monitors.Count > 0 && _monitorIndex >= 0 && _monitorIndex < _monitors.Count ? _monitors[_monitorIndex].Height : 0;
+                if (vw <= 0 || vh <= 0)
+                {
+                    // 拿不到当前屏尺寸时不能直接传 0×0：那会让 SwitchToSingle 拿不到模式而失败，
+                    // 一路掉到 SC_MONITORPOWER（屏还亮着、帧率掉到 1fps）。退回虚拟屏自己的当前模式。
+                    var vddNow = VirtualScreen.CurrentMode();
+                    vw = vddNow.Width > 0 ? vddNow.Width : 1920;
+                    vh = vddNow.Height > 0 ? vddNow.Height : 1080;
+                    Log.Warn($"关闭屏幕：没有读到当前屏尺寸，退回超级屏模式 {vw}×{vh}");
+                }
+                Log.Info($"关闭屏幕：准备进入超级屏 {vw}×{vh}@{_options.Fps}");
                 if (VirtualScreen.TryEnter(vw, vh, _options.Fps, out string virtualDetail))
                 {
-                    SendControlAck(message.Action, true, "已切到虚拟屏：" + virtualDetail);
-                    Log.Info($"系统控制：{message.Action} → 虚拟屏增强档：{virtualDetail}");
+                    SendControlAck(message.Action, true, "已切到超级屏：" + virtualDetail);
+                    Log.Info($"系统控制：{message.Action} → 超级屏：{virtualDetail}");
                     PowerControl.SetScreenOff(true);
                     _monitorOff = false;
                     _monitors = Monitors.Enumerate();
@@ -1580,27 +1605,12 @@ public sealed class AgentSession
                     return;
                 }
 
-                // SendMessage(HWND_BROADCAST) 要等所有顶层窗口处理，可能卡住收包线程，
-                // 所以先回执再干活：控制端立刻有反馈，不会觉得点了没反应。
-                SendControlAck(message.Action, true, "正在关闭显示器");
-                ok = PowerControl.MonitorOff(out detail);
-                _monitorOff = ok;
-                // 只关屏，不睡眠：关屏期间压住系统睡眠，被控端照常跑
-                if (ok) PowerControl.SetScreenOff(true);
-                if (ok)
-                {
-                    Log.Info($"系统控制：{message.Action} → {detail}（保持抓屏会话，不重建）");
-                    // 2026-12-11 在 MENGYAN 上实测（ffmpeg ddagrab 直连，30fps，-frames:v 计量）：
-                    //   1) 关屏后【已经建立】的 DXGI 复制会话照常出帧：60 帧/2 秒，fps=30，零报错；
-                    //   2) 关屏期间【新起】的会话直接卡死：进程挂住、日志 0 字节，永远等不到第一帧。
-                    // 结论：关屏与抓屏可以共存，唯一的死法是"关屏后又去重建抓屏"。
-                    // 之前的"一开隐私屏就断链"就是这里重建管线造成的（重建即 ACCESS_LOST / 卡死）。
-                    // 所以关屏后一律不动会话，帧率与画质完全不受影响。
-                    StartPrivacyWatchdog();
-                    return;
-                }
-
-                break;
+                // 超级屏没进去就不要再退到 SC_MONITORPOWER 那一档：
+                // 那一档是"屏还亮着但没画面"+"DWM 停合成，DXGI 掉到 1fps"，用户已经明确否掉了。
+                // 老老实实把原因回给控制端，界面不会误显示成"已关闭屏幕"。
+                Log.Warn($"关闭屏幕失败：超级屏没进去（{virtualDetail}），不退回熄屏");
+                SendControlAck(message.Action, false, $"超级屏没进去：{virtualDetail}");
+                return;
 
             case ControlAction.MonitorOn:
                 if (!_options.AllowMonitorPower)
@@ -2086,6 +2096,20 @@ public sealed class AgentSession
             }
 
             _displayModeChanged = false;
+        }
+
+        // 系统缩放也是我们改的，退出/断开时一并还原（用户明确要求：关掉的屏、改过的缩放都得还回去）
+        if (DpiScale.Changed)
+        {
+            try
+            {
+                DpiScale.Restore(out string dpiDetail);
+                Log.Info($"断开还原系统缩放：{dpiDetail}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"还原系统缩放异常：{ex.Message}");
+            }
         }
 
         _encoder?.Dispose();

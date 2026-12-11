@@ -396,7 +396,9 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             _stdoutThread.Start();
 
             // 给编码器一点时间暴露初始化错误（例如显卡不支持该配置）
-            if (proc.WaitForExit(700))
+            // 原来是 700ms：成功时这 700ms 白等，而"切关闭屏幕 / 切分辨率"每次都要重启编码器，
+            // 用户看到的"切一下卡一秒多"里就有这 700ms。失败一般 100ms 内就退出，所以压到 300ms。
+            if (proc.WaitForExit(300))
             {
                 _running = false;
                 error = _stderrTail.Length > 0 ? _stderrTail.ToString() : $"进程退出码 {proc.ExitCode}";
