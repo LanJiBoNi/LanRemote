@@ -156,13 +156,6 @@ public sealed partial class MainWindow
                         Text = "锁定被控端（立刻）",
                         Invoke = () => SendControl(ControlAction.LockSession, "已发出锁屏"),
                     },
-                    new CcItem
-                    {
-                        Text = "隐私屏（关闭被控端显示）",
-                        Hint = "被控端屏幕全黑，远控画面和帧率不受影响",
-                        Checked = () => _privacySwitch.IsChecked == true,
-                        Invoke = () => SetSwitch(_privacySwitch, _privacySwitch.IsChecked != true, TogglePrivacyMask),
-                    },
                 },
             },
             new()

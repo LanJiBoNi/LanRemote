@@ -233,6 +233,50 @@ var usNegativeBack = StatsMessage.Parse(usNegative.Serialize());
 Check("采集/编码负值线上夹到 0", usNegativeBack.CaptureUs == 0 && usNegativeBack.EncodeUs == 0,
     $"{usNegativeBack.CaptureUs}/{usNegativeBack.EncodeUs}");
 
+// ───────────────── 分辨率门控（ResolutionGate） ─────────────────
+
+Console.WriteLine("ResolutionGate");
+
+var nativeSnap = new NativeSnapshot(2560, 1600, 60, "\\.\\DISPLAY1", "registry", 0);
+
+// 契约 1：目标严格等于原生像素尺寸 → DirectPhysical。
+Check("等于原生 → DirectPhysical",
+    ResolutionGate.Classify(2560, 1600, nativeSnap, false, out _) == ResolutionGateResult.DirectPhysical);
+
+// 契约 2：等比但不等于原生（1920×1200 @ 2560×1600，比例 1.60000）必须 VirtualRequired，不能软化成直采。
+Check("等比非原生 → VirtualRequired",
+    ResolutionGate.Classify(1920, 1200, nativeSnap, false, out _) == ResolutionGateResult.VirtualRequired);
+Check("其它非原生尺寸 → VirtualRequired",
+    ResolutionGate.Classify(1280, 800, nativeSnap, false, out _) == ResolutionGateResult.VirtualRequired);
+
+// 契约 3：无快照 → NativeUnknown，走保守虚拟屏路径。
+Check("无快照 → NativeUnknown",
+    ResolutionGate.Classify(1920, 1080, null, false, out _) == ResolutionGateResult.NativeUnknown);
+
+// 契约 4：宽高任一不等都不算直采（禁止比例容差）。
+Check("宽等高不等 → VirtualRequired",
+    ResolutionGate.Classify(2560, 1080, nativeSnap, false, out _) == ResolutionGateResult.VirtualRequired);
+Check("高等宽不等 → VirtualRequired",
+    ResolutionGate.Classify(1920, 1600, nativeSnap, false, out _) == ResolutionGateResult.VirtualRequired);
+
+// ───────────────── 虚拟屏识别（VirtualScreenMatcher） ─────────────────
+
+Console.WriteLine("VirtualScreenMatcher");
+
+// 契约 1：MTT/VDD 是虚拟屏（MENGYAN 实测 ID 含 DISPLAY\MTT1337、描述 "Virtual Display Driver"）。
+Check("MTT 设备 ID → 是虚拟屏",
+    VirtualScreenMatcher.IsVirtual(@"\\DISPLAY\MTT1337\5&1f9c2b3c&0&UID4353", "Generic Monitor (VDD by MTT)"));
+Check("Virtual Display Driver 描述 → 是虚拟屏",
+    VirtualScreenMatcher.IsVirtual(@"\\DISPLAY\MTT1337\5&1f9c2b3c&0&UID256", "Virtual Display Driver"));
+
+// 契约 2：第三方虚拟显示适配器不得误命中（这台机器上有 Oray ×5 / MuMu ×10 / GameViewer ×20）。
+Check("MuMu 虚拟显示 → 不是虚拟屏",
+    !VirtualScreenMatcher.IsVirtual(@"\\DISPLAY\MU9536\4&2e1e0d3e&0&UID4352", "MuMu Virtual Display Adapter"));
+Check("GameViewer 虚拟显示 → 不是虚拟屏",
+    !VirtualScreenMatcher.IsVirtual(@"\\DISPLAY\NV0009\5&2b1e0d3e&0&UID200", "GameViewer Virtual Display Adapter"));
+Check("裸 Virtual Display（不是 Driver 命名）→ 不是虚拟屏",
+    !VirtualScreenMatcher.IsVirtual(@"\\DISPLAY\VDX01\5&2b1e0d3e&0&UID201", "Virtual Display"));
+
 Console.WriteLine();
 Console.WriteLine(failed == 0 ? "全部通过" : $"失败 {failed} 项");
 return failed;

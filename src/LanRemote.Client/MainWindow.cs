@@ -256,7 +256,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private readonly ListBox _fileList;
     private readonly ListBox _transferList;
     private readonly TextBlock _transferHint;
-    private readonly ToggleButton _privacySwitch;
     private readonly ToggleButton _displayOffSwitch;
 
     private readonly ToggleButton _muteSwitch;
@@ -464,7 +463,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private readonly List<string> _transfers = new();
     private bool _agentSupportsQuit = true;
     private bool _agentSupportsSleep = true;
-    private bool _agentSupportsPrivacyMask;
     private bool _agentSupportsNormalizedMouse;   // 被控端认"0..65535 比例坐标"，坐标从此与尺寸无关
     private bool _agentSupportsMute = true;
     private bool _agentSupportsSelfUpdate;  // 新版被控端能自己换自己，不用再模拟键盘敲命令
@@ -709,7 +707,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _fileList = Find<ListBox>("FileList");
         _transferList = Find<ListBox>("TransferList");
         _transferHint = Find<TextBlock>("TransferHint");
-        _privacySwitch = Find<ToggleButton>("PrivacySwitch");
         _displayOffSwitch = Find<ToggleButton>("DisplayOffSwitch");
         _muteSwitch = Find<ToggleButton>("MuteSwitch");
         _relativeSwitch = Find<ToggleButton>("RelativeSwitch");
@@ -1498,10 +1495,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
         _fileList.MouseDoubleClick += (_, _) => OpenSelected();
 
-        // 隐私屏用 Checked/Unchecked 而不是 Click：鼠标点、键盘空格、点整行、程序里改状态
-        // 都会走到这里。只挂 Click 的话，程序化切换会"看着打开了、实际没给被控端发指令"。
-        _privacySwitch.Checked += (_, _) => TogglePrivacyMask();
-        _privacySwitch.Unchecked += (_, _) => TogglePrivacyMask();
         _muteSwitch.Click += (_, _) => ToggleMute();
         _relativeSwitch.Click += (_, _) => ApplyRelativeMouse();
         _trueColorSwitch.Click += (_, _) => ApplyTrueColor();
@@ -1521,8 +1514,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
             };
         }
 
-        // 隐私屏的开关状态变化由 Checked/Unchecked 统一处理，这里不再补一次，否则会发两条指令
-        ClickableRow("PrivacyRow", _privacySwitch, null);
         // 关闭屏幕（走超级屏）：同样走 Checked/Unchecked，状态才是唯一真相
         _displayOffSwitch.Checked += (_, _) => ToggleDisplayOff();
         _displayOffSwitch.Unchecked += (_, _) => ToggleDisplayOff();
@@ -2084,7 +2075,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _selfDrawnCursor = (ack.Capabilities & AgentCapabilities.SelfDrawnCursor) != 0;
         _agentSupportsSelfUpdate = (ack.Capabilities & AgentCapabilities.SelfUpdate) != 0;
         _agentBuildTicksUtc = ack.BuildTicksUtc;
-        _agentSupportsPrivacyMask = (ack.Capabilities & AgentCapabilities.PrivacyMask) != 0;
         _agentSupportsNormalizedMouse = (ack.Capabilities & AgentCapabilities.NormalizedMouse) != 0;
         Log.Info(_agentSupportsNormalizedMouse
             ? "[鼠标] 坐标系=画面比例（0..65535），与远端分辨率/编码尺寸/窗口大小无关"
@@ -2154,8 +2144,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
     private void ApplyCapabilities()
     {
-        _privacySwitch.IsEnabled = _agentSupportsPrivacyMask;
-        _privacySwitch.ToolTip = _agentSupportsPrivacyMask ? null : "被控端版本较旧，不支持隐私屏";
         _muteSwitch.IsEnabled = _agentSupportsMute;
         Find<Button>("QuitAgentButton").IsEnabled = _agentSupportsQuit;
         _muteSwitch.ToolTip = _agentSupportsMute ? null : "被控端已禁用音频控制";
@@ -2298,7 +2286,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _agentEncoderDetail = string.Empty;
         _qualityText.Text = "—";
         _gamepadText.Text = "手柄：未检测到";
-        _privacySwitch.IsChecked = false;
         _displayOffSwitch.IsChecked = false;
         _muteSwitch.IsChecked = false;
         _fileList.Items.Clear();
@@ -3797,19 +3784,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
     }
 
     /// <summary>
-    /// 隐私屏：被控端物理屏幕全黑，但显示器没断电、抓屏后端不变，所以画面和帧率完全不受影响。
-    /// 以前分成"息屏远控（真关显示器）"和"隐私遮罩"两个开关，前者会把抓屏逼到 GDI，
-    /// 显示器断电后 GDI 也抓不到，表现就是"一点就掉线、十几秒后整条连接重来"。已合并成一个。
-    /// </summary>
-    private void TogglePrivacyMask()
-    {
-        if (_session is not { IsConnected: true }) return;
-
-        bool on = _privacySwitch.IsChecked == true;
-        _session.SendControl(on ? ControlAction.PrivacyMaskOn : ControlAction.PrivacyMaskOff);
-    }
-
-    /// <summary>
     /// 关闭屏幕（对标 UU 的"关闭显示屏"，这里统一叫"关闭屏幕"）：走超级屏——
     /// 桌面整体搬到虚拟显示器（VDD），物理输出从拓扑里摘掉，物理屏真的无信号，
     /// 而抓到的是虚拟屏的合成结果，帧率与画质完全不受影响。关掉即原样回灌物理拓扑。
@@ -3993,7 +3967,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
         if (!ack.Ok)
         {
-            if (ack.Action == ControlAction.PrivacyMaskOn) _privacySwitch.IsChecked = false;
             if (ack.Action == ControlAction.MuteOn) _muteSwitch.IsChecked = false;
             // 关屏/点亮被被控端拒绝（禁用显示器控制、抓屏未就绪等）：把开关收回去，别假装成功
             if (ack.Action is ControlAction.MonitorOff or ControlAction.MonitorOn)

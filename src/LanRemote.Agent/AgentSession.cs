@@ -8,6 +8,7 @@ using LanRemote.Agent.Input;
 using LanRemote.Agent.Net;
 using LanRemote.Agent.SystemTools;
 using LanRemote.Shared;
+using LanRemote.Shared.Video;
 
 namespace LanRemote.Agent;
 
@@ -23,6 +24,8 @@ public sealed class AgentSession
     private readonly string _remote;
     private readonly bool _allowStart;
     private List<MonitorInfo> _monitors = new();
+    /// <summary>会话首次在物理屏上取到的原生分辨率快照；null 表示无快照，门控降级 NativeUnknown。</summary>
+    private NativeSnapshot? _nativeSnapshot;
 
     private FramedConnection? _conn;
     private IScreenCapture? _capture;
@@ -51,6 +54,8 @@ public sealed class AgentSession
     private long _lastInputTicks;
     private long _lastPushTicks;
     private long _framesSent;
+    /// <summary>本次管线重建起点已发出的帧数（O2 复用首段出帧判定，避免二次 1.5s 等待）。</summary>
+    private long _framesAtRebuild;
     /// <summary>最后一个视频包发出的时刻；看门狗用它判断编码器是否真在出流。</summary>
     private long _lastPacketTicks;
     /// <summary>当前编码器起来（或重建）的时刻，看门狗只统计这之后的包。</summary>
@@ -229,6 +234,26 @@ public sealed class AgentSession
                 Log.Warn($"点亮显示器失败：{ex.Message}");
             }
 
+            // 启动自检之后、任何远程改模式之前：物理屏未挂虚拟屏时取一次原生分辨率快照，
+            // 供分辨率门控判定"目标是否严格等于原生像素尺寸"。虚拟屏路径上读到的模式不回写快照。
+            try
+            {
+                if (!VirtualScreen.Active)
+                {
+                    _nativeSnapshot = NativeResolutionProbe.CapturePrimary();
+                    if (_nativeSnapshot is null)
+                        Log.Warn("原生分辨率快照：物理主输出读取失败，门控将按 native=unknown 保守走虚拟屏");
+                    else
+                        Log.Info($"原生分辨率快照：{_nativeSnapshot.DeviceName} "
+                                 + $"{_nativeSnapshot.NativeW}×{_nativeSnapshot.NativeH}@{_nativeSnapshot.NativeRefreshHz}"
+                                 + $"（来源 {_nativeSnapshot.Source}）");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"原生分辨率快照采集异常：{ex.Message}");
+            }
+
             // 虚拟屏兜底到点时要回到本会话，把物理屏点亮并重建管线
             VirtualScreen.SafetyExpired -= OnVirtualSafetyExpired;
             VirtualScreen.SafetyExpired += OnVirtualSafetyExpired;
@@ -294,8 +319,6 @@ public sealed class AgentSession
         finally
         {
             PowerControl.EndSession();
-            // 控制端一走就撤掉隐私遮罩：没人远控了还黑着屏，坐在电脑前的人无从下手
-            try { PrivacyMask.Hide(); } catch { /* 忽略 */ }
             Teardown();
             Log.Info($"连接结束：{_remote}");
         }
@@ -445,7 +468,7 @@ public sealed class AgentSession
     {
         var caps = AgentCapabilities.FileTransfer | AgentCapabilities.Gamepad | AgentCapabilities.OutputScaling
                    | AgentCapabilities.SelfDrawnCursor | AgentCapabilities.SelfUpdate
-                   | AgentCapabilities.PrivacyMask | AgentCapabilities.NormalizedMouse;
+                   | AgentCapabilities.NormalizedMouse;
         if (_ffmpegPath != null && HevcAvailable()) caps |= AgentCapabilities.Hevc;
 
         // 真彩 4:4:4 只有硬件能出的时候才敢报：软编 4:4:4 在 1440p 上只有 ~30fps，
@@ -552,7 +575,6 @@ public sealed class AgentSession
         // 以前「息屏远控」（真关显示器）也走这里，实测是个坑：显示器断电后 DXGI 停发，
         // 退到 GDI 的 BitBlt 同样抓不到东西——不出帧、也不回包，客户端 12 秒后判定断流，
         // 把整条连接拆了重来，用户看到的就是"一点息屏就掉线"。
-        // 现在隐私屏只在物理屏上盖一层抓屏不可见的黑罩，显示器不断电，抓屏始终走 DXGI。
         bool forceGdi = Desktop.SecureDesktop.IsSecure;
         bool secure = Desktop.SecureDesktop.IsSecure;
         if (secure) Log.Info("当前在安全桌面（UAC/登录），改用 ffmpeg 直接在 Winlogon 上抓屏");
@@ -655,12 +677,26 @@ public sealed class AgentSession
                         // 在屏幕模式刚变过时会反复拿 ACCESS_LOST，ffmpeg 正常启动却只吐零星几帧
                         // （实测 10fps、画面延迟固定 1 秒）。光看进程在不在完全看不出来，
                         // 所以这里要求"2.5 秒内至少 3 帧"，否则当失败重试。
+                        // 2026-12-12 真机修正：桌面上没有任何变化时 DXGI 本来就只在变化时给帧，
+                        // 静止桌面 2.5 秒内只出 1~2 帧是正常现象，不是故障。旧口径把这种情况
+                        // 当失败重试（MENGYAN 实测连重试 3 次、起流白等 7.4 秒：03:05:25.8 起
+                        // 第一次、03:05:32.3 才成功）。改为"只要出过帧且进程还活着就算起流"，
+                        // 0 帧仍判定失败并重试。
                         bool flowing = false;
                         while (Environment.TickCount64 - beforeTicks < 2500)
                         {
                             if (Interlocked.Read(ref _framesSent) - beforeFrames >= 3) { flowing = true; break; }
                             if (!grab.IsAlive) break;
                             Thread.Sleep(40);
+                        }
+                        if (!flowing && grab.IsAlive)
+                        {
+                            long idle = Interlocked.Read(ref _framesSent) - beforeFrames;
+                            if (idle > 0)
+                            {
+                                flowing = true;
+                                Log.Info($"DXGI 抓屏 2.5 秒出 {idle} 帧（静止桌面，按起流处理）");
+                            }
                         }
 
                         if (!flowing)
@@ -831,6 +867,7 @@ public sealed class AgentSession
         _encoder = null;
         _capture?.Dispose();
         _capture = null;
+        _framesAtRebuild = Interlocked.Read(ref _framesSent);
 
         // 注入器/调度线程不在这里拆：视频重建和键鼠是两件事，
         // 拆掉注入线程会让重建窗口内的点击丢失、按住的键被抬起。
@@ -865,7 +902,9 @@ public sealed class AgentSession
         // 否则兜底到点会把物理屏点亮，用户至少不会对着一块永远黑的屏。
         if (VirtualScreen.Active)
         {
-            if (WaitFrames(1500, 3))
+            // O2：首段出帧判定已达 3 帧就不再等第二个 1.5s；否则再走一次 WaitFrames 兜底。
+            bool flowing = Interlocked.Read(ref _framesSent) - _framesAtRebuild >= 3 || WaitFrames(1500, 3);
+            if (flowing)
             {
                 VirtualScreen.Confirm();
                 Log.Info($"虚拟屏模式已确认：{VirtualScreen.VirtualDeviceName}，物理输出已在拓扑里置为 inactive");
@@ -877,8 +916,30 @@ public sealed class AgentSession
         }
     }
 
+    /// <summary>
+    /// O1 条件等待：轮询枚举到尺寸就绪的输出（宽高 &gt; 0），上限 timeoutMs，就绪即返回。
+    /// </summary>
+    private void WaitForMonitorsReady(int timeoutMs)
+    {
+        var sw = Environment.TickCount64;
+        while (Environment.TickCount64 - sw < timeoutMs)
+        {
+            try
+            {
+                var latest = Monitors.Enumerate();
+                if (latest.Count > 0 && latest.Any(m => m.Width > 0 && m.Height > 0)) return;
+            }
+            catch
+            {
+                // 枚举偶发异常：继续等下一轮
+            }
+            Thread.Sleep(50);
+        }
+    }
+
     /// <summary>等编码器真的吐出至少 need 个包，最多等 timeoutMs。</summary>
     private bool WaitFrames(int timeoutMs, int need)
+
     {
         long before = Interlocked.Read(ref _framesSent);
         long start = Environment.TickCount64;
@@ -910,7 +971,7 @@ public sealed class AgentSession
             DxgiOutputs.Reset();
             _rebuildRequested = true;
             SendControlAck(ControlAction.MonitorOff, false,
-                "虚拟屏没出画面，已自动点亮物理屏并把画面接回来（隐私屏已关闭）");
+                "虚拟屏没出画面，已自动点亮物理屏并把画面接回来");
             Log.Warn("虚拟屏兜底已生效：物理屏重新点亮，管线重建到物理屏");
         }
         catch (Exception ex)
@@ -1575,22 +1636,58 @@ public sealed class AgentSession
             int h = req.Height & ~1;
             int fps = Math.Max(30, _options.Fps);
 
-            if (VirtualScreen.Active)
+            var gate = ResolutionGate.Classify(w, h, _nativeSnapshot, VirtualScreen.Active, out string gateReason);
+            string gatePath;
+            var gateSw = Stopwatch.StartNew();
+
+            if (gate == ResolutionGateResult.DirectPhysical)
             {
-                // 已经在超级屏上：只换模式，拓扑不动，最快的一条路
-                ok = VirtualScreen.ApplyActiveMode(w, h, fps, out detail);
+                // 目标严格等于原生像素尺寸：允许物理屏直采，不进虚拟屏、不断物理输出。
+                if (VirtualScreen.Active)
+                {
+                    ok = VirtualScreen.TryExit(out detail);
+                    if (ok) PowerControl.SetScreenOff(false);
+                    gatePath = "TryExit";
+                }
+                else
+                {
+                    // 物理屏当前不是原生尺寸时拉回原生；失败 Warn 不静默（由下层日志 + detail 带出）。
+                    ok = VirtualScreen.RestorePhysicalToNative(
+                        _nativeSnapshot?.NativeW ?? w, _nativeSnapshot?.NativeH ?? h, out detail);
+                    if (!ok) Log.Warn($"门控直采：物理屏拉回原生失败：{detail}");
+                    gatePath = "DirectCapture";
+                }
+                _monitorOff = false;
             }
             else
             {
-                ok = VirtualScreen.TryEnter(w, h, fps, out detail);
-                if (ok)
+                // VirtualRequired / NativeUnknown：必须走虚拟屏；无快照时保守按虚拟屏处理。
+                if (VirtualScreen.Active)
                 {
-                    // 超级屏起来就等于"物理屏已关"：压住系统唤醒/息屏，别让物理屏自己又亮
-                    PowerControl.SetScreenOff(true);
-                    _monitorOff = false;
-                    Log.Info("改分辨率 → 已自动切到超级屏（物理屏保持无信号）");
+                    // 已经在超级屏上：只换模式，拓扑不动，最快的一条路
+                    ok = VirtualScreen.ApplyActiveMode(w, h, fps, out detail);
+                    gatePath = "ApplyActiveMode";
+                }
+                else
+                {
+                    ok = VirtualScreen.TryEnter(w, h, fps, out detail);
+                    gatePath = "TryEnter";
+                    if (ok)
+                    {
+                        // 超级屏起来就等于"物理屏已关"：压住系统唤醒/息屏，别让物理屏自己又亮
+                        PowerControl.SetScreenOff(true);
+                        _monitorOff = false;
+                        Log.Info("改分辨率 → 已自动切到超级屏（物理屏保持无信号）");
+                    }
                 }
             }
+
+            gateSw.Stop();
+            var snap = _nativeSnapshot;
+            string nativeTxt = snap is null ? "unknown" : $"{snap.NativeW}×{snap.NativeH}";
+            Log.Info($"[门控] native={nativeTxt} target={w}×{h} virtualActive={VirtualScreen.Active} "
+                     + $"gate={gate} path={gatePath} device={(snap?.DeviceName ?? "unknown")} "
+                     + $"refresh={(snap?.NativeRefreshHz ?? 0)} elapsedMs={gateSw.ElapsedMilliseconds} reason={gateReason}");
         }
         else if (VirtualScreen.Active)
         {
@@ -1608,7 +1705,8 @@ public sealed class AgentSession
 
         // 只等桌面重排完成，不再等 DXGI：gdigrab 的 BitBlt 拿的是 DWM 位图，不需要复制会话预热。
         // 原来那 2500ms 是给 ddagrab 的 ACCESS_LOST 准备的，那条路现在只在物理屏上用。
-        if (ok) Thread.Sleep(wantSuper ? 350 : 700);
+        // O1：条件等待目标输出矩形就绪，上限 350/700ms，就绪即继续。
+        if (ok) WaitForMonitorsReady(wantSuper ? 350 : 700);
 
         // 抓屏尺寸变了：把输出尺寸清成"不缩放"，重建管线自己适配新的显示器尺寸
         _outputWidth = 0;
@@ -1674,6 +1772,19 @@ public sealed class AgentSession
                     vh = vddNow.Height > 0 ? vddNow.Height : 1080;
                     Log.Warn($"关闭屏幕：没有读到当前屏尺寸，退回超级屏模式 {vw}×{vh}");
                 }
+                // 关屏天然要走虚拟屏（物理输出要断信号），门控在此只做判定与留档，不改变行为。
+                var offGate = ResolutionGate.Classify(vw, vh, _nativeSnapshot, VirtualScreen.Active, out string offReason);
+                var offSnap = _nativeSnapshot;
+                string offNativeTxt = offSnap is null ? "unknown" : $"{offSnap.NativeW}×{offSnap.NativeH}";
+                // 这条路径无论分辨率是否等于原生都必须进虚拟屏，所以对外报的门控结论恒为 VirtualRequired，
+                // 判定原始值挂在 reason 后面：否则日志里会出现"gate=DirectPhysical 却进了虚拟屏"的自相矛盾，
+                // 排查时读不出到底是门控放行了还是被关屏强制覆盖。
+                string offGateTxt = offGate == ResolutionGateResult.VirtualRequired
+                    ? "VirtualRequired"
+                    : $"VirtualRequired(覆盖{offGate})";
+                Log.Info($"[门控] native={offNativeTxt} target={vw}×{vh} virtualActive={VirtualScreen.Active} "
+                         + $"gate={offGateTxt} path=TryEnter device={(offSnap?.DeviceName ?? "unknown")} "
+                         + $"refresh={(offSnap?.NativeRefreshHz ?? 0)} elapsedMs=0 reason={offReason}(关屏强制虚拟屏)");
                 Log.Info($"关闭屏幕：准备进入超级屏 {vw}×{vh}@{_options.Fps}");
                 if (VirtualScreen.TryEnter(vw, vh, _options.Fps, out string virtualDetail))
                 {
@@ -1690,7 +1801,7 @@ public sealed class AgentSession
 
                     DxgiOutputs.Reset();
                     _rebuildRequested = true;
-                    StartPrivacyWatchdog();
+                    StartDisplayOffWatchdog();
                     return;
                 }
 
@@ -1735,59 +1846,6 @@ public sealed class AgentSession
                     return;
                 }
 
-                break;
-
-            case ControlAction.PrivacyMaskOn:
-                {
-                    // 隐私屏暂时回到"只盖抓屏不可见的黑罩"，一律不碰显示输出。
-                    // 两次实测教训：
-                    // 1) 关屏后紧接着重建抓屏管线 → DXGI 复制会话随显示输出一起消失，重建即 ACCESS_LOST，控制端判断流；
-                    // 2) 这台被控端的输出本身就是虚拟屏/采集卡类输出，对"关屏"的响应跟物理显示器不一样，
-                    //    关掉它等于把抓屏的源整个拔掉，画面直接没了。
-                    // 稳定性优先：宁可屏幕亮着全黑，也不能断链。真正的隐私应该由虚拟显示器方案解决
-                    // （游戏跑在一块只有远控能看到的虚拟屏上，物理屏看不看都无所谓）。
-                    PrivacyMask.Show(out string maskDetail);
-                    Log.Info($"系统控制：{message.Action} → 只盖黑罩：{maskDetail}");
-                    StartPrivacyWatchdog();
-                    ok = true;
-                    detail = "隐私屏已开启：已盖上抓屏不可见的黑罩";
-                    return;
-                }
-
-            case ControlAction.PrivacyImage:
-                {
-                    // 控制端已经把 privacy.raw 传到接收目录了，这里只负责解码好的原始像素上屏。
-                    string file = Path.Combine(_options.ResolveReceiveDir(), "privacy.raw");
-                    if (!File.Exists(file))
-                    {
-                        ok = false;
-                        detail = "被控端没收到伪装图片（privacy.raw）";
-                        break;
-                    }
-
-                    bool loaded = PrivacyMask.SetImage(file, out detail);
-                    ok = loaded;
-                    if (!loaded) break;
-
-                    PrivacyMask.Show(out _);
-                    Log.Info($"系统控制：{message.Action} → {detail}");
-                    StartPrivacyWatchdog();
-                    ok = true;
-                    return;
-                }
-
-            case ControlAction.PrivacyImageClear:
-                PrivacyMask.ClearImage();
-                ok = true;
-                detail = "已恢复纯黑隐私防护";
-                break;
-
-            case ControlAction.PrivacyMaskOff:
-                PrivacyMask.Hide();
-                // 隐私屏本身不动显示输出，所以这里也不点亮显示器：
-                // 万一是"息屏远控"开着，贸然点亮会把用户的息屏状态破坏掉。
-                ok = true;
-                detail = "已撤掉隐私屏";
                 break;
 
             case ControlAction.DisplayScale:
@@ -1945,17 +2003,17 @@ public sealed class AgentSession
         conn.TryWrite(MessageType.InputEcho, w.Span);
     }
 
-    /// <summary>隐私屏看门狗的互斥位，避免连点开关堆线程。</summary>
-    private int _privacyWatchdog;
+    /// <summary>关屏兜底看门狗的互斥位，避免连点开关堆线程。</summary>
+    private int _displayOffWatchdog;
 
     /// <summary>
     /// 开关屏之后盯 3.5 秒出帧数：有些机器（尤其独显直连/部分笔记本面板）关屏后
-    /// DXGI Desktop Duplication 会直接停出帧，此时"隐私屏"对控制端就成了黑屏。
-    /// 宁可回退成亮屏+黑罩，也不能让远控本身断画面。
+    /// DXGI Desktop Duplication 会直接停出帧，此时控制端就会看到黑屏。
+    /// 宁可回退成亮屏，也不能让远控本身断画面。
     /// </summary>
-    private void StartPrivacyWatchdog()
+    private void StartDisplayOffWatchdog()
     {
-        if (Interlocked.CompareExchange(ref _privacyWatchdog, 1, 0) != 0) return;
+        if (Interlocked.CompareExchange(ref _displayOffWatchdog, 1, 0) != 0) return;
 
         var thread = new Thread(() =>
         {
@@ -1965,13 +2023,14 @@ public sealed class AgentSession
                 Thread.Sleep(3500);
                 long got = Interlocked.Read(ref _framesSent) - before;
 
-                if (got < 5)
+                // P1-5：虚拟屏已 Confirm() 稳定出帧后，不再用 3.5s/<5 帧把链路回拉物理屏二次重建；
+                // 假活场景仍由 VirtualScreen 的 25s 安全定时器兜底接住。
+                if (got < 5 && !VirtualScreen.Confirmed)
                 {
-                    Log.Warn($"隐私屏看门狗：关屏后 3.5 秒只出 {got} 帧，这台机器关屏即停帧，自动点亮显示器并重建抓屏");
+                    Log.Warn($"关屏兜底看门狗：关屏后 3.5 秒只出 {got} 帧，这台机器关屏即停帧，自动点亮显示器并重建抓屏");
                     PowerControl.MonitorOn(out _);
                     PowerControl.SetScreenOff(false);
                     _monitorOff = false;
-                    PrivacyMask.Show(out _);                       // 黑罩本来就在，重复调用无害
                     Thread.Sleep(800);                             // 等显示输出恢复后再重建，否则又是 ACCESS_LOST
                     Interlocked.Exchange(ref _switchRequest, _monitorIndex);
                 }
@@ -1982,12 +2041,12 @@ public sealed class AgentSession
             }
             finally
             {
-                Interlocked.Exchange(ref _privacyWatchdog, 0);
+                Interlocked.Exchange(ref _displayOffWatchdog, 0);
             }
         })
         {
             IsBackground = true,
-            Name = "privacy-watchdog",
+            Name = "displayoff-watchdog",
         };
         thread.Start();
     }
@@ -2160,8 +2219,6 @@ public sealed class AgentSession
             DpiScale.Restore(out string dpiDetail);
             DpiScale.RestoreFromDisk(out _);
             if (!string.IsNullOrEmpty(dpiDetail)) Log.Info($"{reason}兜底：{dpiDetail}");
-
-            PrivacyMask.Hide();
         }
         catch
         {

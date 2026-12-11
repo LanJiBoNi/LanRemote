@@ -241,6 +241,14 @@ public static class DisplayTopology
                 return false;
             }
 
+            // O2 无变化短路：目标已是唯一活动输出、没有别的活动 path 时，跳过整表 CCD 提交。
+            if (otherActive < 0)
+            {
+                detail = $"已是单目标拓扑（{gdiName}），跳过 CCD 提交";
+                Log.Ok($"显示拓扑：{detail}");
+                return true;
+            }
+
             var target = paths[targetIndex];
 
             // 铁律 3：只留一块屏时它的 source 模式必须落在 (0,0)。
@@ -436,11 +444,161 @@ public static class DisplayTopology
         }
     }
 
+    /// <summary>
+    /// 显式把一条当前不在桌面拓扑里的输出激活（supplied-config 形态）。
+    /// 与 ExtendAll 的区别：ExtendAll 走 SDC_TOPOLOGY_EXTEND 预设，只对"系统认为可扩展"的输出生效；
+    /// 虚拟屏被摘出桌面后往往不在这个集合里，只能把目标 path 的 ACTIVE 位自己翻过来再整份提交。
+    /// 失败不改动现状（SetDisplayConfig 被拒 = 什么都没变）。
+    /// </summary>
+    public static bool ActivateVirtual(string gdiName, int width, int height, out string detail)
+    {
+        lock (Gate)
+        {
+            detail = string.Empty;
+            if (!TryQuery(out var paths, out var modes, out string queryError))
+            {
+                detail = queryError;
+                return false;
+            }
+
+            int index = -1;
+            for (int i = 0; i < paths.Length; i++)
+            {
+                if (string.Equals(GetGdiName(paths[i]), gdiName, StringComparison.OrdinalIgnoreCase))
+                {
+                    index = i;
+                    break;
+                }
+            }
+
+            if (index < 0)
+            {
+                detail = $"拓扑里没有 {gdiName} 这条 path（活动输出：{DescribeActive(paths)}）";
+                return false;
+            }
+
+            if ((paths[index].Flags & PathActive) != 0)
+            {
+                detail = $"{gdiName} 已经是活动输出";
+                return true;
+            }
+
+            var target = paths[index];
+            var patchedModes = (ModeInfo[])modes.Clone();
+            int patched = 0;
+            int right = RightEdge(paths, modes);
+
+            for (int i = 0; i < patchedModes.Length; i++)
+            {
+                if (patchedModes[i].InfoType != ModeSource) continue;
+                if (patchedModes[i].AdapterId.LowPart != target.Source.AdapterId.LowPart) continue;
+                if (patchedModes[i].AdapterId.HighPart != target.Source.AdapterId.HighPart) continue;
+                if (patchedModes[i].Id != target.Source.Id) continue;
+
+                // 扩展位必须摆在现有桌面右边界之外：和主屏重叠在 CCD 里等于克隆，必被拒。
+                if (patchedModes[i].Source.PositionX < right) patchedModes[i].Source.PositionX = right;
+                if (patchedModes[i].Source.PositionY != 0) patchedModes[i].Source.PositionY = 0;
+                patched++;
+            }
+
+            if (patched == 0) Log.Warn($"{gdiName} 没有可用的源模式条目，走合成兜底");
+
+            var form = (PathInfo[])paths.Clone();
+            form[index].Flags |= PathActive;
+
+            uint synthIdx = uint.MaxValue;
+            if (patched == 0)
+            {
+                // 2026-12-12 真机：被摘出桌面的 DISPLAY123 在 QDC_ALL_PATHS 结果里一条源模式都没有
+                // （整表只有 3 条 mode，全是活着的物理屏的），照旧逻辑只能报"没有可用的源模式条目"。
+                // 这里自己合成一条源模式补进数组：Id 沿用 path 引用的那个 Id（SetDisplayConfig 按 Id 认），
+                // 位置摆到现有桌面右边界之外（重叠＝克隆，必被拒）。
+                var synth = default(ModeInfo);
+                synth.InfoType = ModeSource;
+                synth.Id = target.Source.Id;
+                synth.AdapterId = target.Source.AdapterId;
+                synth.Source.Width = (uint)(width > 0 ? width : 1920);
+                synth.Source.Height = (uint)(height > 0 ? height : 1080);
+                synth.Source.PixelFormat = 32; // DISPLAYCONFIG_PIXELFORMAT_32BPP
+                synth.Source.PositionX = right;
+                synth.Source.PositionY = 0;
+
+                Array.Resize(ref patchedModes, patchedModes.Length + 1);
+                patchedModes[^1] = synth;
+                synthIdx = (uint)(patchedModes.Length - 1);
+                form[index].Source.ModeInfoIdx = synthIdx;
+                patched = 1;
+                Log.Warn($"{gdiName} 没有可用的源模式条目，已合成 1 条 {synth.Source.Width}×{synth.Source.Height}@({right},0)");
+            }
+
+            foreach (uint flags in FlagSets)
+            {
+                int rc = SetDisplayConfig((uint)form.Length, form, (uint)patchedModes.Length, patchedModes, flags);
+                if (rc == 0)
+                {
+                    detail = $"{gdiName} 已挂回桌面（flags 0x{flags:X}，"
+                             + (synthIdx == uint.MaxValue ? $"源位置补正 {patched} 条" : $"合成源模式 idx={synthIdx}")
+                             + $"，右边界 {right}）";
+                    Log.Ok(detail);
+                    return true;
+                }
+
+                Log.Warn($"激活 {gdiName} 失败 rc={rc}（flags 0x{flags:X}）");
+            }
+
+            detail = $"激活 {gdiName} 的四种提交形态都被系统拒绝";
+            return false;
+        }
+    }
+
+    /// <summary>现有活动桌面的右边界（像素），给扩展位定位用。</summary>
+    private static int RightEdge(PathInfo[] paths, ModeInfo[] modes)
+    {
+        int right = 0;
+        foreach (var p in paths)
+        {
+            if ((p.Flags & PathActive) == 0) continue;
+            foreach (var m in modes)
+            {
+                if (m.InfoType != ModeSource) continue;
+                if (m.AdapterId.LowPart != p.Source.AdapterId.LowPart) continue;
+                if (m.AdapterId.HighPart != p.Source.AdapterId.HighPart) continue;
+                if (m.Id != p.Source.Id) continue;
+                int edge = m.Source.PositionX + (int)m.Source.Width;
+                if (edge > right) right = edge;
+            }
+        }
+
+        return right;
+    }
+
     public static bool ExtendAll()
     {
-        int rc = SetDisplayConfig(0, Array.Empty<PathInfo>(), 0, Array.Empty<ModeInfo>(), SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-        Log.Info($"扩展开所有显示输出 rc={rc}");
-        return rc == 0;
+        // 2026-12-12 真机修正：原来只传 SDC_TOPOLOGY_EXTEND|SDC_APPLY(0x84)，缺 SDC_VIRTUAL_MODE_AWARE(0x8000)，
+        // 在这台机器上每次都被 ERROR_INVALID_PARAMETER(87) 拒（日志"MENGYAN 扩展开所有显示输出 rc=87"出现过 3 次），
+        // 于是虚拟屏一旦被摘出桌面（服务退出兜底/关屏退出都会摘）就再也挂不回来：
+        // 关闭屏幕与非原生分辨率的虚拟屏分支全部退化成"这台机器上没有虚拟显示器"。
+        // 按本文件顶部铁律 1，提交必须带 0x8000。这里给三档递进，日志记下真正过的那一档。
+        uint[] sets =
+        {
+            SDC_TOPOLOGY_EXTEND | SDC_APPLY | SDC_VIRTUAL_MODE_AWARE,
+            SDC_TOPOLOGY_EXTEND | SDC_APPLY | SDC_VIRTUAL_MODE_AWARE | SDC_ALLOW_CHANGES,
+            SDC_TOPOLOGY_EXTEND | SDC_APPLY | SDC_VIRTUAL_MODE_AWARE | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES,
+        };
+
+        foreach (uint flags in sets)
+        {
+            int rc = SetDisplayConfig(0, Array.Empty<PathInfo>(), 0, Array.Empty<ModeInfo>(), flags);
+            if (rc == 0)
+            {
+                Log.Info($"扩展开所有显示输出 rc=0（flags 0x{flags:X}）");
+                return true;
+            }
+
+            Log.Warn($"扩展开显示输出失败 rc={rc}（flags 0x{flags:X}）");
+        }
+
+        return false;
     }
 
     private static bool TryQuery(out PathInfo[] paths, out ModeInfo[] modes, out string error)
