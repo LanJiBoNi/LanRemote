@@ -13,7 +13,7 @@
    - `LanRemote.Agent.exe` 只是兼容外壳（服务安装/自更新/已部署路径用），能力与单 exe 完全同一份
    - 回环自测时两端同机，必须显式写 `--role`，别依赖默认值。
 2. **身份写在哪**：`%LOCALAPPDATA%\LanRemote\role.json`（`RoleProfile`）。启动日志第一行就是身份，连错机器先看这一行。
-3. **验收口径**：构建 0 错误 → `UnitTests` 全绿 → `run-bench` 六项指标对预算表。
+3. **验收口径**：构建 0 错误 → `UnitTests` 全绿 → `run-bench` 六项指标对预算表；性能结论附 `result-*.txt`、功能结论附截图/日志行，场景 A（回环）/场景 B（真机）分开阈值（详见 §5 与 `SPEC.md §8`）。
 
 ---
 
@@ -86,16 +86,40 @@ LanRemote.exe 127.0.0.1 8765 DEMO-2026
 
 ---
 
-## 5. 当前状态（2026-12-11）
+## 5. 当前状态（2026-12-12 归位）
 
-| 项 | 状态 |
-| --- | --- |
-| 构建 | ✅ 0 错误 |
-| 单元测试 | ✅ 全绿（四组：帧率档位 / 尺寸策略 / 角色解析 / 身份档案） |
-| 视频预算 §4 | 5/6 达标，**收包速率未达标**（D1） |
-| 单 exe 双角色 | ✅ 已合并：同一 `LanRemote.exe` 按 `--role` 起主控台/被控服务，实测两种角色都能连（`SPEC.md §5`） |
-| 待修缺陷 | D1 收包 26~52/s、D2 帧率爬坡（与 D1 同源）、D4 二次重采样、D5 4K 呈现上限 |
-| 自更新 | 仍推 `LanRemote.Agent.exe`（走兼容外壳，可用）；改推单 exe 见 `SPEC.md §5.5` |
+> 台账口径与 `SPEC.md §7`、`融合分批计划 §1.2` 一致：D1–D13 + T1/T2/T3；状态分已完成 / 进行 / 未测 / 不支持 / 另一 Agent 处理中。D4/D5/D6/D7 归另一 Agent，结论以其批次为准，本页不写已修/未修。
+
+| 项 | 状态 | 证据 / 落点 |
+| --- | --- | --- |
+| 构建 | ✅ 0 错误 | 仅 2 个已知警告：`Agent/AgentSession.cs:72-73` 未使用字段 `_stallSeconds`/`_stallHeals` |
+| 单元测试 | ✅ 全绿（四组：帧率档位 / 尺寸策略 / 角色解析 / 身份档案） | `tools/UnitTests` |
+| 视频预算 §4 | 5/6 达标，**收包速率未达标**（D1） | `SPEC §4`；`docs/perf/result-*.txt` |
+| 单 exe 双角色 | ✅ 已合并：同一 `LanRemote.exe` 按 `--role` 起主控台/被控服务，实测两种角色都能连（`SPEC.md §5`） | `Client/Program.cs`、`Agent/AgentEntry.cs`、`Agent/Shim.cs:9` |
+| D1 收包 26~52/s | 进行（计数器口径修复中，定性未闭合） | `Agent/AgentSession.cs` 发送循环；`Client/ClientSession.cs` |
+| D2 帧率爬坡 | 进行（与 D1 同源） | `Agent/AgentSession.cs`；`MainWindow.AdaptiveTick` |
+| D3 自适应断崖 | ✅ 已完成（连续档 45/50/40） | `Shared/Video/QualityLadder.cs` + 纯策略单测 |
+| D4 二次重采样 | 另一 Agent 处理中 | `Encoding/H264Encoder.cs` 端侧缩放链；`MainWindow.ResolveVideoSize` |
+| D5 4K 呈现上限 | 另一 Agent 处理中 | `MainWindow.RenderPending`；`Decoding/H264Decoder.cs` |
+| D6 物理屏熄不掉 | 另一 Agent 处理中 | `SystemTools/DisplayTopology.cs`、`VirtualScreen.cs`、`PowerControl.cs` 息屏段 |
+| D7 虚拟屏花屏 | 另一 Agent 处理中 | `Capture/ScreenCapture.cs`；`SystemTools/VirtualScreen.cs` |
+| D8 4:4:4 偶发卡顿 | 未根治（复现过一次；兜底软编禁 4:4:4 + 延迟看门狗） | `Encoding/H264Encoder.cs`；`AgentSession.cs` |
+| D9 统计三项恒 0 | 进行（计数器口径修复中） | `AgentSession.cs:1155-1157` |
+| D10 UAC 安全桌面 | 未测 / 范围待定（D0 未拍板）：画面可见，点击/注入不可用 | `Input/InputInjector.cs`；`Desktop/SecureInputAgent.cs` |
+| D11 游戏内注入 | 未测 / 范围待定（D0 未拍板）：VHF 未加载，卡点 Secure Boot / 测试签名 / ACE | `tools/VirtualHid/*`；`Input/Hid/*` |
+| D12 控制台抢占 | 未实测 | `Agent/ConsoleSupport.cs`；`Client/Program.cs`；`Agent/AgentEntry.cs` |
+| D13 自更新推包 | 进行：走 shim 可用，未改推单 exe | `Client/ControlCenter.cs:349`；`Agent/SelfUpdater.cs`、`ClientPackage.cs` |
+| T1 常规 5 项 | 未做（待办） | 见分批计划 §1.2 |
+| T2 网络加固 | 未做（待办） | `Agent/AgentServer.cs`；`Client/Net/DeviceStore.cs` |
+| T3 真虚拟显示器路线 | 另一 Agent 处理中 / D0 决策待定；现成 VDD 试用目录为历史部署路径 `E:\Agent\vdd`（非源码位置） | `SystemTools/VirtualScreen.cs` |
+| 自更新 | 仍推 `LanRemote.Agent.exe`（走兼容外壳，可用）；改推单 exe 见 `SPEC.md §5.5`（D13） | — |
+
+### 验收口径（一轮一证据）
+
+- **性能结论**必须附 `docs/perf/result-*.txt` 文件名（含 Tag、场景、取值段）；**功能结论**必须附截图（`docs/*.png`）或日志行（文件:行 / 日志片段）。
+- **单轮数据不作结论**；视频/呈现改动至少 3 轮连击（不同 Tag）+ 全量界面巡检。
+- **场景 A（回环基准，127.0.0.1）与场景 B（真机交付，LAN ↔ MENGYAN）分开阈值**，不得用回环数据替代真机达标；场景 B 阈值待首轮真机跑完按实测收敛。
+- 源码唯一位置：`D:\Program Files\DouBao\yuankong\LanRemote`；文档中 `E:\Agent` 等为历史部署路径，不是源码位置。
 
 ---
 

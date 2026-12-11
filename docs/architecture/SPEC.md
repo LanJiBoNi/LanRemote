@@ -133,7 +133,7 @@ LanRemote.Agent.exe  ← 兼容外壳（Shim.cs），Main 只有一行：return 
 
 1. 服务安装走 SCM，注册的镜像路径是 `LanRemote.Agent.exe`，删了会让已装服务的机器开机即失效。
 2. 自更新推送的包也是 `LanRemote.Agent.exe`；改成推单 exe 要动 `SelfUpdater` 与 `build.ps1` 的打包，属于独立一步，不能顺带做。
-3. 已部署机（`E:\Agent`）的快捷方式/计划任务都指向旧名。
+3. 已部署机（历史部署路径 `E:\Agent`，非源码位置）的快捷方式/计划任务都指向旧名。
 
 ### 5.3 角色纪律（违反即缺陷）
 
@@ -194,27 +194,48 @@ LanRemote.Agent.exe  ← 兼容外壳（Shim.cs），Main 只有一行：return 
 
 ---
 
-## 7. 已知缺陷清单（谁都可以接手）
+## 7. 已知缺陷清单（D1–D13 + 待办 T1/T2/T3）
 
-| # | 现象 | 已排除 | 下一步 | 归属 |
-| --- | --- | --- | --- | --- |
-| D1 | 客户端收包 26~52/s，编码端入队 60/s | 解码/CPU/GC/位图通道/喂帧阻塞/遮挡 | 被控端加"实际写 socket 包数+字节数"与发送队列深度计数器 | 传输层 |
-| D2 | 帧率 30~40 秒才爬到 60 | 同上 | 与 D1 同源，先修 D1 | 传输层 |
-| D3 | 自适应降档曾断崖 60→30 | — | 本轮已改为连续档（45/50/40） | 已完成 |
-| D4 | 3440 宽被缩到 2560 再放大，观感偏软 | — | 长期正解：被控端按控制端窗口像素编码，解码端零缩放 | 采集/编码 |
-| D5 | 4K 原生渲染 WPF 位图通道只有 12~20fps | — | 需 GPU 呈现方案（非 D3D9 路线），暂以 2560 上限规避 | 呈现 |
+> 状态口径：**已完成**（有回归证据）／**进行**（修复中，证据未闭合）／**未测**（缺真机或场景证据，暂不下结论）／**不支持**（范围决策已关闭，见 D0）／**另一 Agent 处理中**（归属模块不在本批边界内，结论以其批次为准，本批不写已修/未修）。
+> 证据落点：`文件:行` 或 `文档名` / `docs/perf/result-*.txt`；拿不准的标"未测"并写明缺什么证据。
+
+| # | 现象 | 状态 | 归属模块 | 证据落点 | 下一步 |
+| --- | --- | --- | --- | --- | --- |
+| D1 | 客户端收包 26~52/s，编码端入队 60/s；统计口径疑似错误（`个/5s` vs `个/s`） | 进行（计数器口径修复中，定性未闭合） | 传输层 | `Agent/AgentSession.cs` 发送循环；`Client/ClientSession.cs` 收包统计；`SPEC §4` 预算表 | 被控端补"实际写 socket 包数/字节数 + 发送队列深度"计数器；稳态收包 = 编码 ±1 包/s，60s × 3 轮 |
+| D2 | 帧率 30~40 秒才爬到 60 | 进行（与 D1 同源） | 传输层 / 自适应 | `Agent/AgentSession.cs`；`Client/MainWindow.AdaptiveTick` | 先修 D1；启动 5s / 30s / 稳态三段取值，不用 30s 单轮均值判达标 |
+| D3 | 自适应降档曾断崖 60→30 | 已完成 | 策略层 | `Shared/Video/QualityLadder.cs`；纯策略单测全绿 | 回归不掉连续档（45/50/40） |
+| D4 | 3440 宽被缩到 2560 再放大，观感偏软（二次重采样） | 另一 Agent 处理中 | 采集/编码 · 呈现 | `Agent/Encoding/H264Encoder.cs` 端侧缩放链；`Client/MainWindow.cs` 的 `ResolveVideoSize` | 结论以另一 Agent 批次为准；方向：被控端按控制端窗口像素编码，解码端零缩放 |
+| D5 | 4K 原生渲染 WPF 位图通道只有 12~20fps | 另一 Agent 处理中 | 呈现 | `Client/MainWindow.RenderPending`；`Decoding/H264Decoder.cs` | 结论以另一 Agent 批次为准；暂以 2560 上限规避，GPU 呈现（非 D3D9 路线）另立 ADR |
+| D6 | 物理屏熄不掉（0.6s 被挂回，连摘 4 次失败），待 CCD 拓扑替换 `ApplyMode` | 另一 Agent 处理中 | 息屏 / 隐私屏 / 拓扑 | `Agent/SystemTools/DisplayTopology.cs`、`VirtualScreen.cs`、`PowerControl.cs` 息屏段；`Agent/Desktop/SecureDesktop.cs` | 结论以另一 Agent 批次为准；验收：息屏 10 分钟不掉线、可唤醒 |
+| D7 | 虚拟屏花屏（ddagrab pitch 错位），已绕过退回 DISPLAY1 | 另一 Agent 处理中 | 采集 / 虚拟屏 | `Agent/Capture/ScreenCapture.cs`；`Agent/SystemTools/VirtualScreen.cs` | 结论以另一 Agent 批次为准；按实际 pitch 取帧，不再退主屏 |
+| D8 | 4:4:4 偶发 30fps + 1000~2000ms，根因未定 | 未根治（复现过一次） | 编码 / 会话 | `Agent/Encoding/H264Encoder.cs`；`Agent/AgentSession.cs`；`docs/perf/result-*.txt` | 兜底：软编禁 4:4:4 + 延迟看门狗；定位触发条件（疑似某次重建后 ffmpeg 管道积压）；4:4:4 连续 30 分钟不降档 |
+| D9 | `StatsMessage` 采集/编码/积压三项恒发 0 | 进行（计数器口径修复中） | 会话 / 可观测性 | `Agent/AgentSession.cs:1155-1157`（`CaptureUs/EncodeUs/QueuedFrames = 0`） | 补真值并在 tooltip 展示；不得再发 0 冒充 |
+| D10 | UAC 安全桌面点击被系统按设计丢弃；画面可见（安全桌面可切 GDI 逐帧采集），点击/注入不可用（UIPI 与安全桌面按设计丢弃） | 未测 / 范围待定（D0 决策未拍板） | 输入 · 安全桌面 | `Agent/Input/InputInjector.cs`；`Agent/Desktop/SecureInputAgent.cs`、`SecureDesktop.cs`；`docs/uac1.png`/`uac2.png` | 按 D0-1 结论：做内核虚拟键鼠则排加载验证闭环；不做则写进"明确不支持"清单 |
+| D11 | 游戏内注入不可见（Raw Input `hDevice=0`、带 injected 标记）；VHF 未加载，卡点 Secure Boot / 测试签名 / ACE | 未测 / 范围待定（D0 决策未拍板） | 输入 · 内核备选 | `tools/VirtualHid/*`；`Agent/Input/Hid/*`；《虚拟HID键鼠-实现与验证.md》 | 同 D10；范围外则记录为不支持 |
+| D12 | 单 exe 合并后 `ConsoleSupport` 是否抢远程键盘，未实测 | 未实测 | 工程 / 控制台 | `Agent/ConsoleSupport.cs`；`Client/Program.cs`；`Agent/AgentEntry.cs` | 实测"远程点得动"；服务 worker 跳过接控制台路径（`CREATE_NO_WINDOW`） |
+| D13 | 自更新仍推 `LanRemote.Agent.exe`（兼容外壳） | 进行（走 shim 可用，未改推单 exe） | 自更新 / 打包 | `Client/ControlCenter.cs:349`（`remoteName`）；`Agent/SelfUpdater.cs`、`Agent/ClientPackage.cs`；`Agent/Shim.cs:9` | 自更新改推 `LanRemote.exe`；备份/覆盖/重启/回连三段 + 看门狗还原 `.bak` |
+| T1 | 常规 5 项：开机自启收尾、远程开机 WoL、防休眠开关、文件拖拽浮窗、剪贴板图片/文件识别 | 未做（待办） | 交付形态 | 服务安装 `Agent/Service/ServiceInstaller.cs`；其余尚无独立落点 | 逐项落地并纳入 TestSuite 或手工验收 |
+| T2 | 网络加固：仅私网来源、连接码错误限流、Token 明文改 DPAPI | 未做（待办） | 传输安全 | `Agent/AgentServer.cs`；`Client/Net/DeviceStore.cs`（`client.json`） | 私网校验 / 限流 / DPAPI 三项落地 |
+| T3 | 真虚拟显示器路线：自研 IddCx vs 现成 VDD，未定稿（属虚拟屏路线） | 另一 Agent 处理中 / D0 决策待定 | 虚拟屏路线 | `Agent/SystemTools/VirtualScreen.cs`；现成 VDD 试用目录为历史部署路径 `E:\Agent\vdd`（非源码位置） | 书面结论：做 / 不做 / 用哪条；结论以另一 Agent 批次与 D0 决策为准 |
+
+> 边界提示：D4/D5/D6/D7 及息屏/隐私屏/虚拟显示器驱动相关结论，归另一 Agent 单独负责；本批只登记编号、归属与现状入口，不替其下"已修/未修"结论。
 
 ---
 
 ## 8. 测试与验收口径
 
-1. **构建**：`.\build.ps1 -Configuration Release` 必须 0 错误。
-2. **单测**：`dotnet run --project src\LanRemote.Tests -c Release` 必须全绿（无 NuGet 依赖，纯控制台断言）。
+1. **构建**：`.\build.ps1 -Configuration Release` 必须 0 错误。当前基线：0 错误，仅 2 个已知警告（`src/LanRemote.Agent/AgentSession.cs:72-73` 未使用字段 `_stallSeconds`/`_stallHeals`）。
+2. **单测**：`dotnet run --project tools\UnitTests -c Release` 必须全绿（无 NuGet 依赖，纯控制台断言）。
 3. **端到端**：`.\docs\perf\run-bench.ps1 -TrueColor $true -Seconds 40 -Tag <名> -MaxRender 2560`，
    看日志尾部的「收包 / 解码 / 显示 / 节拍 / 写图 / GC2」六项，对照 §4 预算表。
 4. **回归要求**（本机约定）：涉及视频链路或呈现的改动，**至少 3 轮连击**（不同 Tag），并全量巡检界面显示；
    单轮数据不作为结论。
-5. **禁止**用"看起来更快"替代数字；所有性能结论必须附 `docs\perf\result-*.txt` 文件名。
+5. **一轮一证据（硬规则）**：
+   - **性能结论必须附** `docs/perf/result-*.txt` 文件名（含 Tag、场景、取值段）；
+   - **功能结论必须附**截图（`docs/*.png`）或日志行（文件:行 / 日志片段）；
+   - **单轮数据不作结论**：帧率、延迟、收包速率等指标须多轮可复现；
+   - **场景 A（回环基准，127.0.0.1）与场景 B（真机交付，LAN ↔ MENGYAN）分开阈值**，不得用回环数据替代真机达标；场景 B 阈值为待校准暂定值，首轮跑完按实测收敛。
+6. **禁止**用"看起来更快"替代数字；所有性能结论必须附 `docs/perf/result-*.txt` 文件名。
 
 ---
 
