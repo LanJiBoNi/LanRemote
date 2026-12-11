@@ -60,6 +60,114 @@ internal static class DpiScale
     private static object? _oldWin8;
     private static readonly Dictionary<string, int> _oldPerMonitor = new(StringComparer.OrdinalIgnoreCase);
 
+    // 快照必须落盘：进程被强杀 / 服务重启时，内存里的 _old* 全没了，缩放就永久留在被改过的值上
+    //（LAN 那台机器就被回环测试留成了 100%，用户整屏变小）。
+    private static string SnapshotFile => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "LanRemote", "dpi-snapshot.txt");
+
+    private static void WriteSnapshot()
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(SnapshotFile)!;
+            Directory.CreateDirectory(dir);
+            var lines = new List<string>
+            {
+                "LogPixels=" + (_oldLogPixels?.ToString() ?? "-"),
+                "Win8DpiScaling=" + (_oldWin8?.ToString() ?? "-"),
+            };
+            foreach (var (name, value) in _oldPerMonitor)
+                lines.Add($"PM|{name}|{value}");
+            File.WriteAllLines(SnapshotFile, lines);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("DPI 快照落盘失败（强杀后将无法自动还原）：" + ex.Message);
+        }
+    }
+
+    private static void DeleteSnapshot()
+    {
+        try { if (File.Exists(SnapshotFile)) File.Delete(SnapshotFile); } catch { /* 忽略 */ }
+    }
+
+    /// <summary>
+    /// 启动自检用：如果盘上还留着上次没还原的缩放快照，说明上次进程被强杀/服务重启了，
+    /// 这里按快照把注册表写回去并广播，别让用户一开机就是"整屏变小"。
+    /// </summary>
+    public static bool RestoreFromDisk(out string detail)
+    {
+        detail = string.Empty;
+        if (!File.Exists(SnapshotFile)) return false;
+
+        try
+        {
+            object? logPixels = null;
+            object? win8 = null;
+            var per = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (string line in File.ReadAllLines(SnapshotFile))
+            {
+                if (line.StartsWith("LogPixels=", StringComparison.Ordinal))
+                {
+                    string v = line["LogPixels=".Length..];
+                    logPixels = v == "-" ? null : int.Parse(v);
+                }
+                else if (line.StartsWith("Win8DpiScaling=", StringComparison.Ordinal))
+                {
+                    string v = line["Win8DpiScaling=".Length..];
+                    win8 = v == "-" ? null : int.Parse(v);
+                }
+                else if (line.StartsWith("PM|", StringComparison.Ordinal))
+                {
+                    var parts = line.Split('|');
+                    if (parts.Length == 3 && int.TryParse(parts[2], out int dv)) per[parts[1]] = dv;
+                }
+            }
+
+            using (var desktop = Registry.CurrentUser.OpenSubKey(DesktopKey, writable: true))
+            {
+                if (desktop != null)
+                {
+                    if (logPixels is int lp) desktop.SetValue("LogPixels", lp, RegistryValueKind.DWord);
+                    else desktop.DeleteValue("LogPixels", throwOnMissingValue: false);
+
+                    if (win8 is int w8) desktop.SetValue("Win8DpiScaling", w8, RegistryValueKind.DWord);
+                    else desktop.DeleteValue("Win8DpiScaling", throwOnMissingValue: false);
+                }
+            }
+
+            using (var pm = Registry.CurrentUser.OpenSubKey(PerMonitorKey, writable: true))
+            {
+                if (pm != null)
+                {
+                    foreach (var (name, value) in per)
+                    {
+                        using var sub = pm.OpenSubKey(name, writable: true);
+                        sub?.SetValue("DpiValue", value, RegistryValueKind.DWord);
+                    }
+                }
+            }
+
+            int index = per.Count > 0 ? per.Values.First() : 2;
+            SystemParametersInfo(SPI_SETLOGICALDPIOVERRIDE, unchecked((uint)index), IntPtr.Zero,
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+            SendMessageTimeout((IntPtr)HWND_BROADCAST, WM_SETTINGCHANGE, IntPtr.Zero, "WindowMetrics", SMTO_ABORTIFHUNG, 1500, out _);
+
+            DeleteSnapshot();
+            detail = $"启动自检：已按快照还原上次没还原的系统缩放（当前 {CurrentPercent()}%）";
+            Log.Ok(detail);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            detail = "按快照还原缩放失败：" + ex.Message;
+            Log.Warn(detail);
+            return false;
+        }
+    }
+
     /// <summary>
     /// 当前缩放百分比。优先读任务栏窗口的 DPI（per-monitor 感知，代表用户真正看到的比例），
     /// 读不到再退回系统 DC 的 LOGPIXELSX。
@@ -205,6 +313,7 @@ internal static class DpiScale
 
             Changed = false;
             detail = $"已还原系统缩放到 {CurrentPercent()}%";
+            DeleteSnapshot();
             Log.Ok(detail);
             return true;
         }
@@ -241,5 +350,7 @@ internal static class DpiScale
         {
             // 快照失败就退化成"不还原"，但绝不能挡住本次缩放
         }
+
+        WriteSnapshot();
     }
 }

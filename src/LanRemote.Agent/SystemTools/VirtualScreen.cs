@@ -387,7 +387,53 @@ public static class VirtualScreen
                 CDS_UPDATEREGISTRY | CDS_SET_PRIMARY, IntPtr.Zero);
             detail = $"已把物理屏 {physical.DeviceName} 接回桌面并把主屏还给它 rc={rc}";
             Log.Ok(detail);
+
+            // ExtendAll 会把**所有**输出一起挂到桌面，超级屏也跟着上来了。
+            // 物理屏接回来之后立刻把虚拟屏摘掉，否则用户会看到"没开会话却多出一块看不见的屏"。
+            if (DetachVirtualIfAttached(out string dv)) detail += "，" + dv;
+
             return rc == 0;
+        }
+    }
+
+    /// <summary>
+    /// 把虚拟屏（超级屏）从桌面上摘掉，不管当前是不是虚拟屏模式。
+    /// 退出软件、服务重启、强杀后自检都要调它：虚拟屏不该在没有会话时留在桌面上。
+    /// </summary>
+    public static bool DetachVirtualIfAttached(out string detail)
+    {
+        lock (Gate)
+        {
+            detail = string.Empty;
+            try
+            {
+                var all = Enumerate();
+                var vdd = FindVirtual(all);
+                if (vdd == null)
+                {
+                    detail = "没有虚拟屏设备";
+                    return false;
+                }
+
+                if (!vdd.Attached)
+                {
+                    detail = $"虚拟屏 {vdd.DeviceName} 本来就没挂在桌面";
+                    return false;
+                }
+
+                int rc = ChangeDisplaySettingsEx(vdd.DeviceName, IntPtr.Zero, IntPtr.Zero,
+                    CDS_UPDATEREGISTRY, IntPtr.Zero);
+                detail = $"已把虚拟屏 {vdd.DeviceName} 摘出桌面 rc={rc}";
+                if (rc == 0) Log.Ok(detail);
+                else Log.Warn(detail);
+                return rc == 0;
+            }
+            catch (Exception ex)
+            {
+                detail = "摘出虚拟屏失败：" + ex.Message;
+                Log.Warn(detail);
+                return false;
+            }
         }
     }
 

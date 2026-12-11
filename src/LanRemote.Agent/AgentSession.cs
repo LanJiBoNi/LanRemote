@@ -162,6 +162,35 @@ public sealed class AgentSession
             _client.ReceiveTimeout = 15_000;
             _running = true;
 
+            // 退出软件的收尾兜底：进程被强杀 / 服务被 Stop 时不会走 Teardown，
+            // 这里挂一次 ProcessExit，把"虚拟屏摘掉 + 物理屏点亮 + 缩放还原"做完。
+            HookProcessExitCleanup();
+
+            // 启动自检第一件事：把上次残留的虚拟屏从桌面摘掉。
+            // 没开会话却多挂一块看不见的屏，用户会以为分辨率/缩放坏了；这一步不看 Active 标志，
+            // 因为强杀之后 Active 已经在内存里丢了，桌面却还留着。
+            try
+            {
+                if (VirtualScreen.DetachVirtualIfAttached(out string dvResidual) && !string.IsNullOrEmpty(dvResidual))
+                {
+                    Log.Info($"启动自检：{dvResidual}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"启动自检摘虚拟屏异常：{ex.Message}");
+            }
+
+            // 缩放同理：盘上还留着上次的快照，就按快照还原（强杀时内存快照已经丢了）。
+            try
+            {
+                DpiScale.RestoreFromDisk(out string dpiResidual);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"启动自检还原缩放异常：{ex.Message}");
+            }
+
             // 启动自检：上一次没正常退出（进程被杀、服务重启）可能把桌面留在超级屏上，
             // 这时物理屏是"无信号"的。连上第一件事就是把物理屏接回来。
             try
@@ -2084,6 +2113,57 @@ public sealed class AgentSession
 
     // ─────────────────────────────── 收尾 ───────────────────────────────
 
+    // ─────────────────────────── 退出兜底 ───────────────────────────
+
+    private static bool _exitCleanupHooked;
+
+    /// <summary>
+    /// 挂一次进程退出兜底：服务被 Stop、控制台 Ctrl+C、进程被杀以外能走到 ProcessExit 的场景，
+    /// 都要把"虚拟屏 + 关闭屏幕 + 缩放"还原，不能指望 Teardown 一定跑到。
+    /// </summary>
+    private static void HookProcessExitCleanup()
+    {
+        if (_exitCleanupHooked) return;
+        _exitCleanupHooked = true;
+        try
+        {
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => RunExitCleanup("进程退出");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("挂退出兜底失败：" + ex.Message);
+        }
+    }
+
+    private static void RunExitCleanup(string reason)
+    {
+        // 进程快消失了，这里只做"把机器还原成能用的状态"，任何异常都不能往外抛
+        try
+        {
+            if (VirtualScreen.Active)
+            {
+                VirtualScreen.TryExit(out string exitDetail);
+                Log.Info($"{reason}兜底：退出虚拟屏 {exitDetail}");
+            }
+
+            VirtualScreen.DetachVirtualIfAttached(out string dvDetail);
+            if (!string.IsNullOrEmpty(dvDetail)) Log.Info($"{reason}兜底：{dvDetail}");
+
+            if (PowerControl.MonitorOn(out string onDetail)) Log.Info($"{reason}兜底：{onDetail}");
+            PowerControl.SetScreenOff(false);
+
+            DpiScale.Restore(out string dpiDetail);
+            DpiScale.RestoreFromDisk(out _);
+            if (!string.IsNullOrEmpty(dpiDetail)) Log.Info($"{reason}兜底：{dpiDetail}");
+
+            PrivacyMask.Hide();
+        }
+        catch
+        {
+            // 忽略：退出路径上不再抛异常
+        }
+    }
+
     private void Teardown()
     {
         _running = false;
@@ -2133,6 +2213,20 @@ public sealed class AgentSession
             }
 
             PowerControl.SetScreenOff(false);
+        }
+
+        // 不管刚才是不是虚拟屏模式，退出软件都必须把虚拟屏从桌面上摘掉。
+        // 这条是硬要求：软件不跑了，桌面就不该多出一块看不见的屏。
+        try
+        {
+            if (VirtualScreen.DetachVirtualIfAttached(out string dvExitCleanup))
+            {
+                Log.Info($"退出收尾：{dvExitCleanup}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"退出收尾摘虚拟屏异常：{ex.Message}");
         }
 
         // 分辨率是我们改的，就得我们还原：不然被控端会一直停在远控时的模式上
