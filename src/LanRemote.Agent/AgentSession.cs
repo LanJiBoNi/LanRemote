@@ -2116,6 +2116,7 @@ public sealed class AgentSession
     // ─────────────────────────── 退出兜底 ───────────────────────────
 
     private static bool _exitCleanupHooked;
+    private static bool _exitCleanupDone;
 
     /// <summary>
     /// 挂一次进程退出兜底：服务被 Stop、控制台 Ctrl+C、进程被杀以外能走到 ProcessExit 的场景，
@@ -2135,8 +2136,11 @@ public sealed class AgentSession
         }
     }
 
-    private static void RunExitCleanup(string reason)
+    internal static void RunExitCleanup(string reason)
     {
+        if (_exitCleanupDone) return;
+        _exitCleanupDone = true;
+
         // 进程快消失了，这里只做"把机器还原成能用的状态"，任何异常都不能往外抛
         try
         {

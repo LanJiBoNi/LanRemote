@@ -251,11 +251,29 @@ public static class AgentEntry
         static void StartWorkerHeartbeat()
         {
             string path = Path.Combine(AppContext.BaseDirectory, "worker.hb");
+            string stopPath = Path.Combine(AppContext.BaseDirectory, "worker.stop");
 
             var thread = new Thread(() =>
             {
                 while (true)
                 {
+                    // 服务宿主发的"收尾后退出"信号：正常 Stop-Service 走这里，
+                    // 先把虚拟屏/关闭屏幕/缩放还原，再让进程退，避免桌面留下看不见的超级屏。
+                    try
+                    {
+                        if (File.Exists(stopPath))
+                        {
+                            try { File.Delete(stopPath); } catch { }
+                            Log.Info("收到服务停止信号，开始退出收尾");
+                            AgentSession.RunExitCleanup("服务停止");
+                            Environment.Exit(0);
+                        }
+                    }
+                    catch
+                    {
+                        // 忽略：收尾失败也不能卡住心跳
+                    }
+
                     try
                     {
                         File.WriteAllText(path, DateTime.UtcNow.Ticks.ToString());
