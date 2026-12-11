@@ -167,6 +167,12 @@ public sealed class HelloAckMessage
     /// <summary>上面那份包的大小，0 表示没有。</summary>
     public long ClientPackageSize { get; set; }
 
+    /// <summary>
+    /// 被控端当前系统缩放（100/125/150/175/200…）。控制端的"缩放"下拉框靠它显示真实档位，
+    /// 而不是一上来就假装是 100%。旧版本没有这个字段，解析时为 0。
+    /// </summary>
+    public int ScalePercent { get; set; }
+
     public byte[] Serialize()
     {
         var w = new SpanWriter(160);
@@ -185,6 +191,7 @@ public sealed class HelloAckMessage
         w.Str(AppVersion ?? string.Empty);
         w.Str(ClientPackagePath ?? string.Empty);
         w.I64(ClientPackageSize);
+        w.U16((ushort)Math.Clamp(ScalePercent, 0, 600));
         return w.ToArray();
     }
 
@@ -209,6 +216,7 @@ public sealed class HelloAckMessage
         if (r.Remaining >= 2) ack.AppVersion = r.Str();
         if (r.Remaining >= 2) ack.ClientPackagePath = r.Str();
         if (r.Remaining >= 8) ack.ClientPackageSize = r.I64();
+        if (r.Remaining >= 2) ack.ScalePercent = r.U16();
         return ack;
     }
 }

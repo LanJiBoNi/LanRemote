@@ -224,10 +224,44 @@ public static class AgentService
 
         StopEvent.Wait();
 
-        Log.Info("服务收到停止请求，结束 worker");
+        Log.Info("服务收到停止请求，通知 worker 收尾后退出");
+        RequestWorkerGracefulStop();
         KillWorker();
         ReportStatus(SERVICE_STOPPED, 0);
         GC.KeepAlive(handler);
+    }
+
+    /// <summary>
+    /// 停服务前先给 worker 一个"体面退出"的机会：写 worker.stop 让它把虚拟屏、关闭屏幕、系统缩放还原，
+    /// 超时才硬杀。硬杀会把桌面留在"超级屏挂在上面但没信号"的状态（关屏不还原就是这么来的）。
+    /// </summary>
+    private static void RequestWorkerGracefulStop(int waitMs = 8000)
+    {
+        if (_workerPid == 0) return;
+        try
+        {
+            string dir = BaseDir();
+            File.WriteAllText(Path.Combine(dir, "worker.stop"), DateTime.UtcNow.Ticks.ToString());
+            var process = Process.GetProcessById(_workerPid);
+            if (process.WaitForExit(waitMs))
+            {
+                Log.Ok("worker 已收尾退出");
+                _workerPid = 0;
+                return;
+            }
+
+            Log.Warn("worker 收尾超时，转为强制结束");
+        }
+        catch
+        {
+            // 进程已经自己退了
+        }
+    }
+
+    private static string BaseDir()
+    {
+        string exe = Environment.ProcessPath ?? string.Empty;
+        return string.IsNullOrEmpty(exe) ? AppContext.BaseDirectory : (Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory);
     }
 
     private static int Handler(int control, int eventType, IntPtr eventData, IntPtr context)
@@ -373,6 +407,11 @@ public static class AgentService
         }
 
         string workDir = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory;
+
+        // 上一次停服务可能留下 worker.stop（比如 worker 没撑到处理就退出了）：
+        // 不清掉的话，新 worker 起来两秒内就会自己退出，服务看上去"起来了但没画面"。
+        try { File.Delete(Path.Combine(workDir, "worker.stop")); } catch { }
+
         var cmd = new StringBuilder();
         cmd.Append('"').Append(exe).Append('"').Append(" --service-worker");
         foreach (string arg in _workerArgs)
@@ -612,6 +651,7 @@ if (-not $healthy) {
                 ? AppContext.BaseDirectory
                 : (Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory);
             File.Delete(Path.Combine(dir, "worker.hb"));
+            File.Delete(Path.Combine(dir, "worker.stop"));
         }
         catch
         {

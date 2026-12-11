@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -375,6 +376,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private double _fpsRecv;             // 解码帧率（平滑）
     private double _fpsShow;             // 实际上屏帧率（平滑）
     private double _tickRate;            // 渲染节拍（平滑）
+    /// <summary>收包速率（个/s，平滑）；与解码/显示帧率同口径，不再用窗口内原始包数。</summary>
+    private double _packetRate;
     /// <summary>已经排了一次"帧到达即渲染"，同一时刻只允许一个，避免消息队列堆积。</summary>
     private int _renderScheduled;
     private volatile int _videoLatencyMs = -1;
@@ -401,7 +404,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
     // 待上屏的帧按到达顺序排（最多 2 帧）：只留一个槽位的话，帧只要晚半个刷新周期就丢，
     // 丢帧在时间上是不均匀的，60fps 看着也一抖一抖。留 1 帧缓冲把抖动吃掉，
     // 代价是 +16ms，换来的是"匀速 60 帧"的观感。超过 2 帧说明本机画不过来，丢最老的。
-    private readonly Queue<(byte[] Buffer, int Length, int X, int Y, int W, int H, uint Pts)> _pendingFrames = new();
+    private readonly Queue<(byte[] Buffer, int Length, int X, int Y, int W, int H, uint Pts, long ArriveQpc)> _pendingFrames = new();
     private const int MaxPendingPaints = 6;
     private long _paintDropped;
     private bool _renderHooked;          // CompositionTarget.Rendering 是否已挂上（按屏幕刷新拉帧）
@@ -411,6 +414,10 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private int _paintWaitMs = -1;
     private long _lastStatsLog;           // 上一次落"画面统计"的时间，5 秒一条
     private int _renderCostMs = -1;       // 单帧写屏耗时：这个数大说明是 WPF 写图太慢，不是网络
+
+    // 分段埋点（LR_PERF_TRACE=1 才启用）：S5a 排队等待、S5b 写位图，单位 µs
+    private readonly PerfRing _perfS5a = new();
+    private readonly PerfRing _perfS5b = new();
 
     private string _lastClipboard = string.Empty;
     private bool _suppressMonitorChange;
@@ -2046,6 +2053,19 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _syncingCustomRes = true;
         RebuildCustomResItems();
         _syncingCustomRes = false;
+
+        // 缩放下拉框显示被控端真实的系统缩放（以前固定选 100%，用户以为"缩放没生效"）
+        if (ack.ScalePercent >= 100)
+        {
+            foreach (ComboBoxItem si in _scaleBox.Items)
+            {
+                if (si.Tag?.ToString() == ack.ScalePercent.ToString())
+                {
+                    _scaleBox.SelectedItem = si;
+                    break;
+                }
+            }
+        }
         _videoCodec = ack.Codec;
         _encodeWidth = 0;
         _encodeHeight = 0;
@@ -2458,8 +2478,20 @@ public sealed partial class MainWindow : Window, IVideoSurface
     {
         int nw = _nativeWidth > 0 ? _nativeWidth : 2560;
         int nh = _nativeHeight > 0 ? _nativeHeight : 1600;
+        double native = (double)nw / nh;
 
         var list = new List<(int W, int H)> { (nw, nh) };
+
+        // 常用档位（超级屏 / MTT VDD 的 vdd_settings.xml 里都有）：只收"比例跟原生一致"的，
+        // 差 1.5% 以内才算一致，避免把 16:10 的屏列成 16:9 强行拉扁。
+        foreach (var (w, h) in new[] { (1920, 1200), (1680, 1050), (1600, 1000), (1280, 800), (1280, 720), (1920, 1080), (2560, 1440) })
+        {
+            if (w >= nw) continue;
+            if (Math.Abs((double)w / h - native) / native > 0.015) continue;
+            if (!list.Contains((w, h))) list.Add((w, h));
+        }
+
+        // 再补两档等比缩小（原生比例严格不变），保证任何屏都有"半分辨率"可选
         foreach (double k in new[] { 0.75, 0.5 })
         {
             int w = Math.Max(640, (int)Math.Round(nw * k / 8.0) * 8);
@@ -2502,6 +2534,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
     {
         Interlocked.Increment(ref _framesReceived);
         Interlocked.Exchange(ref _frameArriveTicks, Environment.TickCount64);
+        long arriveQpc = PerfTrace.Enabled ? Stopwatch.GetTimestamp() : 0L;
 
         lock (_frameLock)
         {
@@ -2512,7 +2545,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
                 _paintDropped++;
             }
 
-            _pendingFrames.Enqueue((bgra, length, x, y, width, height, ptsMs));
+            _pendingFrames.Enqueue((bgra, length, x, y, width, height, ptsMs, arriveQpc));
         }
 
         // 只由屏幕刷新节拍驱动上屏：一帧一个 tick，画面匀速、不抢 UI 线程。
@@ -2561,6 +2594,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         byte[]? buffer = null;
         int x = 0, y = 0, w = 0, h = 0;
         uint pts = 0;
+        long arriveQpc = 0;
 
         lock (_frameLock)
         {
@@ -2571,7 +2605,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
             // 一次只取一帧、按到达顺序画：攒着的那几帧由后续 tick 慢慢消化，
             // 这样成批到达的帧不会变成"一 tick 画一帧、下一 tick 空着"的顿感。
-            (buffer, _, x, y, w, h, pts) = _pendingFrames.Dequeue();
+            (buffer, _, x, y, w, h, pts, arriveQpc) = _pendingFrames.Dequeue();
         }
 
         try
@@ -2580,13 +2614,29 @@ public sealed partial class MainWindow : Window, IVideoSurface
             if (buffer != null && bitmap != null && w > 0 && h > 0 &&
                 x >= 0 && y >= 0 && x + w <= bitmap.PixelWidth && y + h <= bitmap.PixelHeight)
             {
-                long paintStart = Environment.TickCount64;
+                long paintStart = Stopwatch.GetTimestamp();
                 bitmap.WritePixels(new Int32Rect(x, y, w, h), buffer, w * 4, 0);
-                _renderCostMs = (int)(Environment.TickCount64 - paintStart);
+                long paintCostUs = PerfTrace.Us(Stopwatch.GetTimestamp() - paintStart);
+                _renderCostMs = (int)(paintCostUs / 1000);
+                if (PerfTrace.Enabled) _perfS5b.Add(paintCostUs);
                 Interlocked.Increment(ref _framesPresented);
 
-                int wait = (int)(Environment.TickCount64 - Interlocked.Read(ref _frameArriveTicks));
-                if (wait >= 0 && wait < 5000) _paintWaitMs = wait;
+                // S5a：本帧自己的到达时刻 → 被节拍取出，这才是"这一帧等了多久"。
+                // 旧口径用全局最后一帧到达时刻，帧一旦成批到达就会算小。
+                if (arriveQpc != 0)
+                {
+                    long waitUs = PerfTrace.Us(Stopwatch.GetTimestamp() - arriveQpc);
+                    if (waitUs >= 0 && waitUs < 5_000_000)
+                    {
+                        _paintWaitMs = (int)(waitUs / 1000);
+                        if (PerfTrace.Enabled) _perfS5a.Add(waitUs);
+                    }
+                }
+                else
+                {
+                    int wait = (int)(Environment.TickCount64 - Interlocked.Read(ref _frameArriveTicks));
+                    if (wait >= 0 && wait < 5000) _paintWaitMs = wait;
+                }
 
                 // 真正"看到"的延迟：从被控端采集这一帧，到它被画进窗口
                 if (pts != 0)
@@ -3893,6 +3943,10 @@ public sealed partial class MainWindow : Window, IVideoSurface
             _lastDisplayModeTicks = Environment.TickCount64;
             _pipelineSlowTicks = 0;
 
+            // 尺寸刚变过：立刻丢掉旧尺寸的积压帧、只管等关键帧，
+            // 不然会先花一秒多把旧画面放完，看起来就是"切完分辨率卡一下"。
+            _pipeline?.ForceResync();
+
             // 「关闭屏幕」和「分辨率」其实是同一件事：两者都靠超级屏（虚拟显示器）实现。
             // 所以只要被控端说这次走的是超级屏，开关就要跟着亮/灭，别让界面和真实状态打架。
             bool onSuper = ack.Detail.Contains("超级屏", StringComparison.Ordinal)
@@ -3920,7 +3974,18 @@ public sealed partial class MainWindow : Window, IVideoSurface
         if (ack.Action == ControlAction.DisplayScale)
         {
             Log.Info($"系统缩放回执：{ack.Detail}");
-            if (!ack.Ok) ShowToast($"失败：{ack.Detail}");
+            ShowToast(ack.Ok ? ack.Detail : $"失败：{ack.Detail}");
+            return;
+        }
+
+        // 「关闭屏幕」成功：开关要落在"开"，否则界面和真实状态打架（用户会以为没生效）
+        if (ack.Action == ControlAction.MonitorOff && ack.Ok)
+        {
+            Log.Info($"关闭屏幕回执：{ack.Detail}");
+            _syncingDisplayOff = true;
+            if (_displayOffSwitch.IsChecked != true) _displayOffSwitch.IsChecked = true;
+            _syncingDisplayOff = false;
+            ShowToast(ack.Detail);
             return;
         }
 
@@ -4589,16 +4654,19 @@ public sealed partial class MainWindow : Window, IVideoSurface
         long packets = Interlocked.Read(ref _videoPackets);
         long nowTicks = Environment.TickCount64;
         double windowSec = (nowTicks - _statsBaseTicks) / 1000.0;
-        double packetsInWindow = packets - _statsBasePackets;
+        double packetsDelta = packets - _statsBasePackets;
         if (windowSec >= 0.25)
         {
             double instRecv = (frames - _statsBaseFrames) / windowSec;
             double instShow = (presentedRaw - _statsBasePresented) / windowSec;
             double instTick = (renderTicksRaw - _statsBaseTicksCount) / windowSec;
+            // 收包速率 = 窗口内包数差 ÷ 窗口秒数，与解码/显示帧率同口径（个/s）。
+            double instPackets = packetsDelta / windowSec;
 
             _fpsRecv = _fpsRecv <= 0 ? instRecv : _fpsRecv * 0.65 + instRecv * 0.35;
             _fpsShow = _fpsShow <= 0 ? instShow : _fpsShow * 0.65 + instShow * 0.35;
             _tickRate = _tickRate <= 0 ? instTick : _tickRate * 0.65 + instTick * 0.35;
+            _packetRate = _packetRate <= 0 ? instPackets : _packetRate * 0.65 + instPackets * 0.35;
 
             _statsBaseTicks = nowTicks;
             _statsBaseFrames = frames;
@@ -4626,10 +4694,25 @@ public sealed partial class MainWindow : Window, IVideoSurface
         if (Environment.TickCount64 - _lastStatsLog > 5000)
         {
             _lastStatsLog = Environment.TickCount64;
-            Log.Info($"画面统计：收包 {packetsInWindow:F0} 个/窗口，解码 {_fpsRecv:F1} fps，显示 {_fpsShow:F1} fps，节拍 {_tickRate:F0}/s，目标 {_targetFps} fps，" +
+            // 收包与解码/显示同为速率口径（个/s）；被控采集/编码 μs 在不可测路径上为 0（见被控端心跳标注）。
+            Log.Info($"画面统计：收包 {_packetRate:F0} 个/s，解码 {_fpsRecv:F1} fps，显示 {_fpsShow:F1} fps，节拍 {_tickRate:F0}/s，目标 {_targetFps} fps，" +
                      $"写图 {_renderCostMs} ms，上屏排队 {_paintWaitMs} ms，画面 {videoLatency} ms，RTT {latency} ms，" +
-                     $"编码 {_encodeWidth}×{_encodeHeight}，丢帧 {session.TakeDroppedOldest()}+{session.TakeDroppedResync()}(挤/等) 迟到 {_pipeline?.TakeDroppedLate() ?? 0}，" +
+                     $"编码 {_encodeWidth}×{_encodeHeight}，被控采集 {_remoteCaptureUs} μs，被控编码 {_remoteEncodeUs} μs，在途 {_remoteQueued} 帧，" +
+                     $"丢帧 {session.TakeDroppedOldest()}+{session.TakeDroppedResync()}(挤/等) 迟到 {_pipeline?.TakeDroppedLate() ?? 0}，" +
                      $"GC2 {GC.CollectionCount(2)} / 暂停 {GC.GetTotalPauseDuration().TotalMilliseconds:N0}ms");
+
+            // 分段行单独一条：不改上面这条的字段顺序，run-bench 的既有正则不受影响。
+            if (PerfTrace.Enabled)
+            {
+                var s5a = _perfS5a.TakeWindow();
+                var s5b = _perfS5b.TakeWindow();
+                var s3 = _pipeline?.PerfS3.TakeWindow() ?? default(PerfRing.Stat);
+                var s4 = _pipeline?.PerfS4.TakeWindow() ?? default(PerfRing.Stat);
+                Log.Info($"[分段] 端=控制端 窗口=5s " +
+                         $"环路={s3.TextMs}ms 样本={s3.Count} 解码={s4.TextMs}ms 样本={s4.Count} " +
+                         $"上屏排队={s5a.TextMs}ms 样本={s5a.Count} 写位图={s5b.TextMs}ms 样本={s5b.Count} " +
+                         $"待绘={_pendingFrames.Count} 挤掉={_paintDropped}");
+            }
         }
         int netLatency = _netLatencyMs;
         string latencyText = latency < 0 ? "RTT —" : $"RTT {latency} ms";

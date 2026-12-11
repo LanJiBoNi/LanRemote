@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using LanRemote.Client.Decoding;
 using LanRemote.Shared;
 
@@ -36,6 +37,18 @@ public sealed class VideoPipeline : IDisposable
     /// <summary>已送进解码器、但还没吐出来的帧时间戳（FIFO，用来把 pts 配到解码后的帧上）。</summary>
     private readonly Queue<uint> _ptsQueue = new();
     private readonly object _ptsLock = new();
+
+    /// <summary>
+    /// S4 配对：每送一帧记一个 QPC 时刻，解码回调 FIFO 取最旧一条求"投喂 → 出 BGRA"。
+    /// 与 <see cref="_ptsQueue"/> 同进同出、同清，任何一个清空点都必须一起清，否则配对会错位。
+    /// </summary>
+    private readonly Queue<long> _feedQpc = new();
+
+    /// <summary>S3 环路（pts → 本机拿到包，含被控端待发队列、网络与时钟对齐误差），单位 µs。</summary>
+    public readonly PerfRing PerfS3 = new();
+
+    /// <summary>S4 解码（投喂解码器 → 出可呈现帧，含码流队列等待），单位 µs。</summary>
+    public readonly PerfRing PerfS4 = new();
 
     /// <summary>迟到被丢的帧数（超过 150ms 才到，解出来只会是"旧画面"）。</summary>
     private long _droppedLate;
@@ -131,7 +144,16 @@ public sealed class VideoPipeline : IDisposable
         var decoder = new H264Decoder(_width, _height, outWidth, outHeight, (buffer, length) =>
         {
             uint pts;
-            lock (_ptsLock) pts = _ptsQueue.Count > 0 ? _ptsQueue.Dequeue() : 0u;
+            long feedQpc = 0;
+            lock (_ptsLock)
+            {
+                pts = _ptsQueue.Count > 0 ? _ptsQueue.Dequeue() : 0u;
+                if (_feedQpc.Count > 0) feedQpc = _feedQpc.Dequeue();
+            }
+            if (PerfTrace.Enabled && feedQpc != 0)
+            {
+                PerfS4.Add(PerfTrace.Us(Stopwatch.GetTimestamp() - feedQpc));
+            }
             _surface.OnFrame(buffer, length, 0, 0, outWidth, outHeight, pts);
         })
         {
@@ -143,7 +165,7 @@ public sealed class VideoPipeline : IDisposable
         // 否则"画面延迟"会永久偏掉几百毫秒，看着像管线坏了。
         decoder.QueueFlushed += () =>
         {
-            lock (_ptsLock) _ptsQueue.Clear();
+                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
         };
 
         if (decoder.Start(_ffmpegPath)) _decoder = decoder;
@@ -163,7 +185,7 @@ public sealed class VideoPipeline : IDisposable
 
             _decoder?.Dispose();
             _decoder = null;
-            lock (_ptsLock) _ptsQueue.Clear();
+                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
 
             CreateDecoder(_outWidth, _outHeight);
             if (_decoder == null)
@@ -174,6 +196,24 @@ public sealed class VideoPipeline : IDisposable
 
             _resync = false;
             return true;
+        }
+    }
+
+    /// <summary>
+    /// 分辨率/拓扑刚变过：旧帧已经没意义，立刻丢掉管道里的积压并等下一个关键帧。
+    /// 以前要等"在途帧数 > 8"才触发，中间那 1 秒多的旧尺寸画面就是用户说的"切分辨率卡一下"。
+    /// </summary>
+    public void ForceResync()
+    {
+        lock (_gate)
+        {
+            if (_codec is not (VideoCodec.H264 or VideoCodec.H265)) return;
+            if (_decoder == null) return;
+
+            _resync = true;
+            _decoder.FlushInput();
+                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
+            try { NeedKeyframe?.Invoke(); } catch { /* 会话可能正好断了 */ }
         }
     }
 
@@ -196,7 +236,13 @@ public sealed class VideoPipeline : IDisposable
         {
             // 两端的毫秒时钟已在握手时对齐，这里直接相减就是"采集→到达"的真实延迟
             int latency = unchecked((int)((uint)Environment.TickCount64 - header.PtsMs));
-            if (latency >= 0 && latency < 10_000) _surface.OnVideoLatency(latency);
+            if (latency >= 0 && latency < 10_000)
+            {
+                _surface.OnVideoLatency(latency);
+                // S3 口径：pts 是分离器出包时写的，所以这里量的是"出包 → 本机拿到"，
+                // 含被控端待发队列 + 网络 + 时钟对齐误差；不是纯净的发出→收到配对（那要第 2 版协议字段）。
+                if (PerfTrace.Enabled) PerfS3.Add(latency * 1000L);
+            }
         }
 
         if (header.Codec == VideoCodec.H264)
@@ -240,7 +286,7 @@ public sealed class VideoPipeline : IDisposable
                     }
 
                     _resync = false;
-                    lock (_ptsLock) _ptsQueue.Clear();
+                                lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
                 }
 
                 lock (_ptsLock)
@@ -248,10 +294,17 @@ public sealed class VideoPipeline : IDisposable
                     _ptsQueue.Enqueue(header.PtsMs);
                     // 解码器卡住时队列会一直长，超过就有帧丢了，留个上限避免无限膨胀
                     while (_ptsQueue.Count > 512) _ptsQueue.Dequeue();
+                    // S4 的配对队列必须与 pts 队列同长，否则超上限后每一帧都会配到上一帧的时刻
+                    while (_feedQpc.Count > 512) _feedQpc.Dequeue();
                 }
             }
 
-            _decoder?.Push(payload[header.DataOffset..], header.PtsMs, header.Keyframe);
+                if (_decoder != null && PerfTrace.Enabled)
+                {
+                    lock (_ptsLock) _feedQpc.Enqueue(Stopwatch.GetTimestamp());
+                }
+
+                _decoder?.Push(payload[header.DataOffset..], header.PtsMs, header.Keyframe);
             return;
         }
 
@@ -274,7 +327,7 @@ public sealed class VideoPipeline : IDisposable
             _decoder = null;
             _resync = false;
 
-            lock (_ptsLock) _ptsQueue.Clear();
+                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
         }
     }
 
@@ -283,7 +336,7 @@ public sealed class VideoPipeline : IDisposable
     {
         lock (_gate)
         {
-            lock (_ptsLock) _ptsQueue.Clear();
+                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
         }
     }
 

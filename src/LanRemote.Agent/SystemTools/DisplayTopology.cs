@@ -345,6 +345,97 @@ public static class DisplayTopology
     }
 
     /// <summary>把所有显示输出扩展开（虚拟屏没挂到桌面时的补救）。</summary>
+    /// <summary>
+    /// 把指定的虚拟屏从桌面拓扑里摘掉，其它输出（所有物理屏）原样保留。
+    /// 和 ChangeDisplaySettingsEx(dev, NULL) 的区别：那个只改注册表、当前会话不生效（实测 rc=0 但屏还挂着），
+    /// 真正让桌面变回去必须走 CCD 提交整表。
+    /// </summary>
+    public static bool DetachVirtual(string gdiName, out string detail)
+    {
+        lock (Gate)
+        {
+            detail = string.Empty;
+            if (string.IsNullOrEmpty(gdiName))
+            {
+                detail = "没有可摘的虚拟屏设备名";
+                return false;
+            }
+
+            if (!TryQuery(out var paths, out var modes, out string queryError))
+            {
+                detail = queryError;
+                return false;
+            }
+
+            int removed = 0;
+            int keptActive = 0;
+            var form = (PathInfo[])paths.Clone();
+            for (int i = 0; i < form.Length; i++)
+            {
+                if ((form[i].Flags & PathActive) == 0) continue;
+                if (!string.Equals(GetGdiName(form[i]), gdiName, StringComparison.OrdinalIgnoreCase)) continue;
+
+                form[i].Flags &= ~PathActive;
+                removed++;
+            }
+
+            for (int i = 0; i < form.Length; i++)
+            {
+                if ((form[i].Flags & PathActive) == 0) continue;
+                keptActive++;
+            }
+
+            if (removed == 0)
+            {
+                detail = $"拓扑里没有活动的 {gdiName}（活动输出：{DescribeActive(paths)}）";
+                return false;
+            }
+
+            if (keptActive == 0)
+            {
+                detail = $"摘掉 {gdiName} 会让桌面一块屏都不剩，已放弃";
+                Log.Warn(detail);
+                return false;
+            }
+
+            // 摘掉虚拟屏后剩下的屏要落在原点，否则桌面会挂在偏移位置上（表现为"墙纸只显示一角"）。
+            var patchedModes = (ModeInfo[])modes.Clone();
+            int patched = 0;
+            for (int i = 0; i < form.Length; i++)
+            {
+                if ((form[i].Flags & PathActive) == 0) continue;
+                for (int m = 0; m < patchedModes.Length; m++)
+                {
+                    if (patchedModes[m].InfoType != ModeSource) continue;
+                    if (patchedModes[m].AdapterId.LowPart != form[i].Source.AdapterId.LowPart) continue;
+                    if (patchedModes[m].AdapterId.HighPart != form[i].Source.AdapterId.HighPart) continue;
+                    if (patchedModes[m].Id != form[i].Source.Id) continue;
+
+                    patchedModes[m].Source.PositionX = 0;
+                    patchedModes[m].Source.PositionY = 0;
+                    patched++;
+                }
+            }
+
+            foreach (uint flags in FlagSets)
+            {
+                int rc = SetDisplayConfig((uint)form.Length, form, (uint)patchedModes.Length, patchedModes, flags);
+                if (rc == 0)
+                {
+                    detail = $"已把虚拟屏 {gdiName} 摘出桌面（{removed} 条活动 path，剩 {keptActive} 块屏，源位置补正 {patched} 条，flags 0x{flags:X}）";
+                    Log.Ok(detail);
+                    return true;
+                }
+
+                Log.Warn($"摘虚拟屏 {gdiName} 失败 rc={rc}（flags 0x{flags:X}）");
+            }
+
+            detail = $"摘虚拟屏 {gdiName} 的四种提交形态都被系统拒绝";
+            Log.Warn(detail);
+            return false;
+        }
+    }
+
     public static bool ExtendAll()
     {
         int rc = SetDisplayConfig(0, Array.Empty<PathInfo>(), 0, Array.Empty<ModeInfo>(), SDC_TOPOLOGY_EXTEND | SDC_APPLY);

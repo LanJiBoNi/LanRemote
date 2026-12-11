@@ -76,6 +76,32 @@ public sealed class AgentSession
     private long _hbTicks;
     private long _hbFrames;
 
+    // ── D9 统计口径：采集/编码墙钟耗时窗口均值 + 在途帧计数 ──
+    /// <summary>已 PushFrame 喂给编码器的帧数；与 OnPacket 回包计数之差即在途积压。</summary>
+    private long _pushFrameCount;
+    /// <summary>本窗口采集耗时累计（μs，仅 .NET 侧抓屏可测路径）。</summary>
+    private long _captureSumUs;
+    private int _captureSamples;
+    /// <summary>本窗口 PushFrame 墙钟耗时累计（μs）。</summary>
+    private long _encodeSumUs;
+    private int _encodeSamples;
+    /// <summary>上一窗口对外上报的口径，心跳日志据此区分"实测均值 / 无样本 / 进程内不可测"。</summary>
+    private int _lastCaptureUs;
+    private int _lastEncodeUs;
+    private int _lastQueuedFrames;
+    private bool _lastCapturePathMeasurable;
+    private bool _lastEncodePathMeasurable;
+    private int _lastCaptureSamples;
+    private int _lastEncodeSamples;
+
+    // ── 分段埋点（LR_PERF_TRACE=1 才启用）：S1 采集自闭合、S2 编码靠入队序号 FIFO 配对 ──
+    private readonly PerfRing _perfS1 = new();
+    private readonly PerfRing _perfS2 = new();
+    /// <summary>进 stdin 的时刻（S2 配对起点）。编码参数无 B 帧、无前瞻，输出顺序与输入一致，FIFO 可配对。</summary>
+    private readonly Queue<long> _perfS2Start = new();
+    private readonly object _perfS2Lock = new();
+    private long _perfS2Lost;
+
     /// <summary>看门狗兜底强制出来的编码（H.265 在这台机器上跑不出包时钉成 H.264）。</summary>
     private VideoCodec? _codecOverride;
 
@@ -136,6 +162,36 @@ public sealed class AgentSession
             _client.ReceiveTimeout = 15_000;
             _running = true;
 
+            // 退出软件的收尾兜底：进程被强杀 / 服务被 Stop 时不会走 Teardown，
+            // 这里挂一次 ProcessExit，把"虚拟屏摘掉 + 物理屏点亮 + 缩放还原"做完。
+            HookProcessExitCleanup();
+
+            // 启动自检第一件事：把上次残留的虚拟屏从桌面摘掉。
+            // 没开会话却多挂一块看不见的屏，用户会以为分辨率/缩放坏了；这一步不看 Active 标志，
+            // 因为强杀之后 Active 已经在内存里丢了，桌面却还留着。
+            try
+            {
+                bool dvDone = VirtualScreen.DetachVirtualIfAttached(out string dvResidual);
+                if (!string.IsNullOrEmpty(dvResidual))
+                {
+                    Log.Info($"启动自检：{(dvDone ? "已清残留" : "未动")} {dvResidual}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"启动自检摘虚拟屏异常：{ex.Message}");
+            }
+
+            // 缩放同理：盘上还留着上次的快照，就按快照还原（强杀时内存快照已经丢了）。
+            try
+            {
+                DpiScale.RestoreFromDisk(out string dpiResidual);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"启动自检还原缩放异常：{ex.Message}");
+            }
+
             // 启动自检：上一次没正常退出（进程被杀、服务重启）可能把桌面留在超级屏上，
             // 这时物理屏是"无信号"的。连上第一件事就是把物理屏接回来。
             try
@@ -156,6 +212,21 @@ public sealed class AgentSession
             catch (Exception ex)
             {
                 Log.Warn($"启动自检异常：{ex.Message}");
+            }
+
+            // 上一次可能是被强杀的：物理屏还停在 SC_MONITORPOWER 的"关着"状态，
+            // 而 _active 已经归零，谁都不会去点亮它 —— 用户回到机器前就是一块黑屏。
+            // 这里无条件点一次，多点亮一次没有任何副作用。
+            try
+            {
+                if (!VirtualScreen.Active && PowerControl.MonitorOn(out string onDetail))
+                {
+                    Log.Info($"启动自检：{onDetail}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"点亮显示器失败：{ex.Message}");
             }
 
             // 虚拟屏兜底到点时要回到本会话，把物理屏点亮并重建管线
@@ -410,6 +481,7 @@ public sealed class AgentSession
             AppVersion = VersionStamp.Version,
             ClientPackagePath = package ?? string.Empty,
             ClientPackageSize = ClientPackage.SizeOf(package),
+            ScalePercent = DpiScale.CurrentPercent(),
         };
 
         conn.TryWrite(MessageType.HelloAck, ack.Serialize());
@@ -437,6 +509,7 @@ public sealed class AgentSession
             AppVersion = VersionStamp.Version,
             ClientPackagePath = package ?? string.Empty,
             ClientPackageSize = ClientPackage.SizeOf(package),
+            ScalePercent = DpiScale.CurrentPercent(),
         };
 
         conn.TryWrite(MessageType.HelloAck, ack.Serialize());
@@ -726,6 +799,30 @@ public sealed class AgentSession
         _rebuildRequested = false;
         _gdiHealAttempts = 0;
         Interlocked.Exchange(ref _lastGdiHealTicks, 0);
+        ResetStatsCounters();
+    }
+
+    /// <summary>管线重建/停摆时清空统计窗口样本与在途计数，避免旧管线的均值和积压带到新管线。</summary>
+    private void ResetStatsCounters()
+    {
+        Interlocked.Exchange(ref _pushFrameCount, 0);
+        _captureSumUs = 0;
+        _captureSamples = 0;
+        _encodeSumUs = 0;
+        _encodeSamples = 0;
+        _lastCaptureUs = 0;
+        _lastEncodeUs = 0;
+        _lastQueuedFrames = 0;
+        _lastCapturePathMeasurable = false;
+        _lastEncodePathMeasurable = false;
+        _lastCaptureSamples = 0;
+        _lastEncodeSamples = 0;
+
+        // 埋点缓冲跟着管线一起清：重建后旧序号的配对已经没有意义，留着会把后帧配到前帧。
+        _perfS1.Clear();
+        _perfS2.Clear();
+        lock (_perfS2Lock) _perfS2Start.Clear();
+        Interlocked.Exchange(ref _perfS2Lost, 0);
     }
 
     private void RebuildPipeline(int monitorIndex)
@@ -742,6 +839,7 @@ public sealed class AgentSession
         // DXGI 还没腾出来的窗口期，不代表这次也没戏。
         _gdiHealAttempts = 0;
         Interlocked.Exchange(ref _lastGdiHealTicks, 0);
+        ResetStatsCounters();
 
         StartPipeline(monitorIndex);
         Interlocked.Exchange(ref _encoderStartedTicks, Environment.TickCount64);
@@ -830,6 +928,35 @@ public sealed class AgentSession
         return Math.Clamp(kbps, 6000, 60000);
     }
 
+    /// <summary>S2 配对起点：记下这一帧进 stdin 的时刻。环形上限 256 帧，超了丢最旧（不扩队列）。</summary>
+    private void PerfMarkEncodeStart()
+    {
+        lock (_perfS2Lock)
+        {
+            _perfS2Start.Enqueue(Stopwatch.GetTimestamp());
+            while (_perfS2Start.Count > 256) _perfS2Start.Dequeue();
+        }
+    }
+
+    /// <summary>
+    /// S2 配对终点：出一个访问单元（AU）就取最旧一条入队时刻，差值即"入 stdin → 出 AU"。
+    /// 注意这不是单帧编码耗时——流水线下多帧并行，出包间隔会被摊平；管道深度看"在途"。
+    /// </summary>
+    private void PerfMarkPacketOut()
+    {
+        long start;
+        lock (_perfS2Lock)
+        {
+            if (_perfS2Start.Count == 0)
+            {
+                Interlocked.Increment(ref _perfS2Lost);
+                return;
+            }
+            start = _perfS2Start.Dequeue();
+        }
+        _perfS2.Add(PerfTrace.Us(Stopwatch.GetTimestamp() - start));
+    }
+
     private void OnPacket(EncodedPacket packet)
     {
         var conn = _conn;
@@ -837,6 +964,7 @@ public sealed class AgentSession
 
         if (conn.TryWrite(MessageType.Video, packet.Span))
         {
+            if (PerfTrace.Enabled) PerfMarkPacketOut();
             Interlocked.Increment(ref _framesSent);
             Interlocked.Exchange(ref _lastPacketTicks, Environment.TickCount64);
             WarnIfInputBlocked(conn);
@@ -1066,7 +1194,14 @@ public sealed class AgentSession
             else
             {
                 long startTicks = Stopwatch.GetTimestamp();
+
+                // D9：采集耗时只在 .NET 侧抓屏（GDI）可测；Stopwatch 计墙钟，按 1s 窗口取均值。
+                long capTicks = Stopwatch.GetTimestamp();
                 ReadOnlySpan<byte> frame = capture.Capture();
+                long capElapsed = Stopwatch.GetTimestamp() - capTicks;
+                _captureSumUs += (long)(capElapsed * 1_000_000.0 / Stopwatch.Frequency);
+                _captureSamples++;
+                if (PerfTrace.Enabled) _perfS1.Add(PerfTrace.Us(capElapsed));
 
                 ulong hash = SampleHash(frame);
                 bool changed = hash != lastHash;
@@ -1087,7 +1222,14 @@ public sealed class AgentSession
                 {
                     try
                     {
+                        // D9：编码口径 = PushFrame 墙钟耗时（喂帧到 stdin / 同步差分编码），窗口取均值。
+                        long encTicks = Stopwatch.GetTimestamp();
+                        if (PerfTrace.Enabled) PerfMarkEncodeStart();
                         encoder.PushFrame(capture.Bits, capture.Stride, capture.Width, capture.Height);
+                        long encElapsed = Stopwatch.GetTimestamp() - encTicks;
+                        _encodeSumUs += (long)(encElapsed * 1_000_000.0 / Stopwatch.Frequency);
+                        _encodeSamples++;
+                        Interlocked.Increment(ref _pushFrameCount);
                         Interlocked.Exchange(ref _lastPushTicks, Environment.TickCount64);
                     }
                     catch (ObjectDisposedException)
@@ -1112,7 +1254,11 @@ public sealed class AgentSession
             {
                 long sent = Interlocked.Read(ref _framesSent);
                 string mode = _capture == null ? "DXGI" : (_capture is GdiCaptureSource ? "GDI" : "其它");
-                Log.Info($"[心跳] 抓屏={mode} 3秒出帧={sent - _hbFrames} 输入桌面={Desktop.SecureDesktop.CurrentName} 线程桌面={Desktop.SecureDesktop.ThreadName()}");
+                string capInfo = !_lastCapturePathMeasurable ? "进程内不可测"
+                    : _lastCaptureSamples > 0 ? $"{_lastCaptureUs} μs" : "无样本";
+                string encInfo = !_lastEncodePathMeasurable ? "进程内不可测"
+                    : _lastEncodeSamples > 0 ? $"{_lastEncodeUs} μs" : "无样本";
+                Log.Info($"[心跳] 抓屏={mode} 3秒出帧={sent - _hbFrames} 采集={capInfo} 编码={encInfo} 在途={_lastQueuedFrames} 输入桌面={Desktop.SecureDesktop.CurrentName} 线程桌面={Desktop.SecureDesktop.ThreadName()}");
                 _hbTicks = now;
                 _hbFrames = sent;
             }
@@ -1148,16 +1294,52 @@ public sealed class AgentSession
                 double seconds = Math.Max(0.001, (now - lastStatsMs) / 1000.0);
                 int fpsThisTick = (int)((frames - lastFrames) / seconds);
 
+                // D9 口径：
+                // 采集/编码只在 .NET 侧喂帧路径（GDI 抓屏 + stdin/差分编码器）可测；
+                // DXGI/gdigrab 抓屏与编码都在 ffmpeg 进程内完成，.NET 取不到真值。
+                // 线上格式是 U32、负哨兵会被序列化夹成 0，所以不可测路径线上值同样为 0，
+                // 但由心跳日志标注"进程内不可测"，绝不拿 0 冒充实测均值。
+                bool pathMeasurable = _capture != null;
+                int captureUs = _captureSamples > 0 ? (int)(_captureSumUs / _captureSamples) : 0;
+                int encodeUs = _encodeSamples > 0 ? (int)(_encodeSumUs / _encodeSamples) : 0;
+                long queued = Math.Max(0, Interlocked.Read(ref _pushFrameCount) - frames);
+
                 var stats = new StatsMessage
                 {
                     Fps = fpsThisTick,
                     BitrateKbps = (int)((bytes - lastBytes) * 8 / 1000.0 / seconds),
-                    CaptureUs = 0,
-                    EncodeUs = 0,
-                    QueuedFrames = 0,
+                    CaptureUs = captureUs,
+                    EncodeUs = encodeUs,
+                    QueuedFrames = (int)Math.Min(ushort.MaxValue, queued),
                 };
 
+                if (PerfTrace.Enabled)
+                {
+                    // 分段行独立一条，不改动上面心跳与画面统计的既有字段，避免 run-bench 的正则被打乱。
+                    // S1 只在 .NET 侧抓屏（GDI）路径有样本；DXGI/gdigrab 的采集与编码都在 ffmpeg 进程内，只能 N/A。
+                    var s1 = _perfS1.TakeWindow();
+                    var s2 = _perfS2.TakeWindow();
+                    int lost = (int)Interlocked.Exchange(ref _perfS2Lost, 0);
+                    string modeText = _capture == null ? "DXGI" : (_capture is GdiCaptureSource ? "GDI" : "其它");
+                    Log.Info($"[分段] 端=被控端 窗口={seconds:F1}s 抓屏={modeText} " +
+                             $"S1采集={s1.Text}us 样本={s1.Count} S2编码={s2.Text}us 样本={s2.Count} " +
+                             $"配对失败={lost} 在途={queued}");
+                }
+
                 _conn?.TryWrite(MessageType.Stats, stats.Serialize());
+
+                // 记录本窗口口径供心跳标注；窗口样本清空，不沿用旧假均值。
+                _lastCaptureUs = captureUs;
+                _lastEncodeUs = encodeUs;
+                _lastQueuedFrames = (int)Math.Min(ushort.MaxValue, queued);
+                _lastCapturePathMeasurable = pathMeasurable;
+                _lastEncodePathMeasurable = pathMeasurable;
+                _lastCaptureSamples = _captureSamples;
+                _lastEncodeSamples = _encodeSamples;
+                _captureSumUs = 0;
+                _captureSamples = 0;
+                _encodeSumUs = 0;
+                _encodeSamples = 0;
 
                 lastFrames = frames;
                 lastBytes = bytes;
@@ -1184,6 +1366,7 @@ public sealed class AgentSession
                 try { _capture?.Dispose(); } catch { }
                 _encoder = null;
                 _capture = null;
+                ResetStatsCounters();
                 Thread.Sleep(3000);
             }
         }
@@ -1480,12 +1663,22 @@ public sealed class AgentSession
                 // 优先走"虚拟屏增强档"（对标 UU 第三档）：桌面搬到虚拟显示器、物理输出摘出拓扑。
                 // 这是唯一能满足"物理屏真的没信号 + 画面照常流畅"的做法：
                 // SC_MONITORPOWER 那一档熄屏后 DWM 停止合成，DXGI 只能重复最后一帧（实测 2fps）。
-                int vw = _monitors.Count > 0 && _monitorIndex < _monitors.Count ? _monitors[_monitorIndex].Width : 0;
-                int vh = _monitors.Count > 0 && _monitorIndex < _monitors.Count ? _monitors[_monitorIndex].Height : 0;
+                int vw = _monitors.Count > 0 && _monitorIndex >= 0 && _monitorIndex < _monitors.Count ? _monitors[_monitorIndex].Width : 0;
+                int vh = _monitors.Count > 0 && _monitorIndex >= 0 && _monitorIndex < _monitors.Count ? _monitors[_monitorIndex].Height : 0;
+                if (vw <= 0 || vh <= 0)
+                {
+                    // 拿不到当前屏尺寸时不能直接传 0×0：那会让 SwitchToSingle 拿不到模式而失败，
+                    // 一路掉到 SC_MONITORPOWER（屏还亮着、帧率掉到 1fps）。退回虚拟屏自己的当前模式。
+                    var vddNow = VirtualScreen.CurrentMode();
+                    vw = vddNow.Width > 0 ? vddNow.Width : 1920;
+                    vh = vddNow.Height > 0 ? vddNow.Height : 1080;
+                    Log.Warn($"关闭屏幕：没有读到当前屏尺寸，退回超级屏模式 {vw}×{vh}");
+                }
+                Log.Info($"关闭屏幕：准备进入超级屏 {vw}×{vh}@{_options.Fps}");
                 if (VirtualScreen.TryEnter(vw, vh, _options.Fps, out string virtualDetail))
                 {
-                    SendControlAck(message.Action, true, "已切到虚拟屏：" + virtualDetail);
-                    Log.Info($"系统控制：{message.Action} → 虚拟屏增强档：{virtualDetail}");
+                    SendControlAck(message.Action, true, "已切到超级屏：" + virtualDetail);
+                    Log.Info($"系统控制：{message.Action} → 超级屏：{virtualDetail}");
                     PowerControl.SetScreenOff(true);
                     _monitorOff = false;
                     _monitors = Monitors.Enumerate();
@@ -1501,27 +1694,12 @@ public sealed class AgentSession
                     return;
                 }
 
-                // SendMessage(HWND_BROADCAST) 要等所有顶层窗口处理，可能卡住收包线程，
-                // 所以先回执再干活：控制端立刻有反馈，不会觉得点了没反应。
-                SendControlAck(message.Action, true, "正在关闭显示器");
-                ok = PowerControl.MonitorOff(out detail);
-                _monitorOff = ok;
-                // 只关屏，不睡眠：关屏期间压住系统睡眠，被控端照常跑
-                if (ok) PowerControl.SetScreenOff(true);
-                if (ok)
-                {
-                    Log.Info($"系统控制：{message.Action} → {detail}（保持抓屏会话，不重建）");
-                    // 2026-12-11 在 MENGYAN 上实测（ffmpeg ddagrab 直连，30fps，-frames:v 计量）：
-                    //   1) 关屏后【已经建立】的 DXGI 复制会话照常出帧：60 帧/2 秒，fps=30，零报错；
-                    //   2) 关屏期间【新起】的会话直接卡死：进程挂住、日志 0 字节，永远等不到第一帧。
-                    // 结论：关屏与抓屏可以共存，唯一的死法是"关屏后又去重建抓屏"。
-                    // 之前的"一开隐私屏就断链"就是这里重建管线造成的（重建即 ACCESS_LOST / 卡死）。
-                    // 所以关屏后一律不动会话，帧率与画质完全不受影响。
-                    StartPrivacyWatchdog();
-                    return;
-                }
-
-                break;
+                // 超级屏没进去就不要再退到 SC_MONITORPOWER 那一档：
+                // 那一档是"屏还亮着但没画面"+"DWM 停合成，DXGI 掉到 1fps"，用户已经明确否掉了。
+                // 老老实实把原因回给控制端，界面不会误显示成"已关闭屏幕"。
+                Log.Warn($"关闭屏幕失败：超级屏没进去（{virtualDetail}），不退回熄屏");
+                SendControlAck(message.Action, false, $"超级屏没进去：{virtualDetail}");
+                return;
 
             case ControlAction.MonitorOn:
                 if (!_options.AllowMonitorPower)
@@ -1936,6 +2114,61 @@ public sealed class AgentSession
 
     // ─────────────────────────────── 收尾 ───────────────────────────────
 
+    // ─────────────────────────── 退出兜底 ───────────────────────────
+
+    private static bool _exitCleanupHooked;
+    private static bool _exitCleanupDone;
+
+    /// <summary>
+    /// 挂一次进程退出兜底：服务被 Stop、控制台 Ctrl+C、进程被杀以外能走到 ProcessExit 的场景，
+    /// 都要把"虚拟屏 + 关闭屏幕 + 缩放"还原，不能指望 Teardown 一定跑到。
+    /// </summary>
+    private static void HookProcessExitCleanup()
+    {
+        if (_exitCleanupHooked) return;
+        _exitCleanupHooked = true;
+        try
+        {
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => RunExitCleanup("进程退出");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("挂退出兜底失败：" + ex.Message);
+        }
+    }
+
+    internal static void RunExitCleanup(string reason)
+    {
+        if (_exitCleanupDone) return;
+        _exitCleanupDone = true;
+
+        // 进程快消失了，这里只做"把机器还原成能用的状态"，任何异常都不能往外抛
+        try
+        {
+            if (VirtualScreen.Active)
+            {
+                VirtualScreen.TryExit(out string exitDetail);
+                Log.Info($"{reason}兜底：退出虚拟屏 {exitDetail}");
+            }
+
+            VirtualScreen.DetachVirtualIfAttached(out string dvDetail);
+            if (!string.IsNullOrEmpty(dvDetail)) Log.Info($"{reason}兜底：{dvDetail}");
+
+            if (PowerControl.MonitorOn(out string onDetail)) Log.Info($"{reason}兜底：{onDetail}");
+            PowerControl.SetScreenOff(false);
+
+            DpiScale.Restore(out string dpiDetail);
+            DpiScale.RestoreFromDisk(out _);
+            if (!string.IsNullOrEmpty(dpiDetail)) Log.Info($"{reason}兜底：{dpiDetail}");
+
+            PrivacyMask.Hide();
+        }
+        catch
+        {
+            // 忽略：退出路径上不再抛异常
+        }
+    }
+
     private void Teardown()
     {
         _running = false;
@@ -1987,6 +2220,20 @@ public sealed class AgentSession
             PowerControl.SetScreenOff(false);
         }
 
+        // 不管刚才是不是虚拟屏模式，退出软件都必须把虚拟屏从桌面上摘掉。
+        // 这条是硬要求：软件不跑了，桌面就不该多出一块看不见的屏。
+        try
+        {
+            if (VirtualScreen.DetachVirtualIfAttached(out string dvExitCleanup))
+            {
+                Log.Info($"退出收尾：{dvExitCleanup}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"退出收尾摘虚拟屏异常：{ex.Message}");
+        }
+
         // 分辨率是我们改的，就得我们还原：不然被控端会一直停在远控时的模式上
         if (_displayModeChanged)
         {
@@ -2007,6 +2254,20 @@ public sealed class AgentSession
             }
 
             _displayModeChanged = false;
+        }
+
+        // 系统缩放也是我们改的，退出/断开时一并还原（用户明确要求：关掉的屏、改过的缩放都得还回去）
+        if (DpiScale.Changed)
+        {
+            try
+            {
+                DpiScale.Restore(out string dpiDetail);
+                Log.Info($"断开还原系统缩放：{dpiDetail}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"还原系统缩放异常：{ex.Message}");
+            }
         }
 
         _encoder?.Dispose();
