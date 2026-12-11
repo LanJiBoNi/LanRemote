@@ -94,6 +94,14 @@ public sealed class AgentSession
     private int _lastCaptureSamples;
     private int _lastEncodeSamples;
 
+    // ── 分段埋点（LR_PERF_TRACE=1 才启用）：S1 采集自闭合、S2 编码靠入队序号 FIFO 配对 ──
+    private readonly PerfRing _perfS1 = new();
+    private readonly PerfRing _perfS2 = new();
+    /// <summary>进 stdin 的时刻（S2 配对起点）。编码参数无 B 帧、无前瞻，输出顺序与输入一致，FIFO 可配对。</summary>
+    private readonly Queue<long> _perfS2Start = new();
+    private readonly object _perfS2Lock = new();
+    private long _perfS2Lost;
+
     /// <summary>看门狗兜底强制出来的编码（H.265 在这台机器上跑不出包时钉成 H.264）。</summary>
     private VideoCodec? _codecOverride;
 
@@ -779,6 +787,12 @@ public sealed class AgentSession
         _lastEncodePathMeasurable = false;
         _lastCaptureSamples = 0;
         _lastEncodeSamples = 0;
+
+        // 埋点缓冲跟着管线一起清：重建后旧序号的配对已经没有意义，留着会把后帧配到前帧。
+        _perfS1.Clear();
+        _perfS2.Clear();
+        lock (_perfS2Lock) _perfS2Start.Clear();
+        Interlocked.Exchange(ref _perfS2Lost, 0);
     }
 
     private void RebuildPipeline(int monitorIndex)
@@ -884,6 +898,35 @@ public sealed class AgentSession
         return Math.Clamp(kbps, 6000, 60000);
     }
 
+    /// <summary>S2 配对起点：记下这一帧进 stdin 的时刻。环形上限 256 帧，超了丢最旧（不扩队列）。</summary>
+    private void PerfMarkEncodeStart()
+    {
+        lock (_perfS2Lock)
+        {
+            _perfS2Start.Enqueue(Stopwatch.GetTimestamp());
+            while (_perfS2Start.Count > 256) _perfS2Start.Dequeue();
+        }
+    }
+
+    /// <summary>
+    /// S2 配对终点：出一个访问单元（AU）就取最旧一条入队时刻，差值即"入 stdin → 出 AU"。
+    /// 注意这不是单帧编码耗时——流水线下多帧并行，出包间隔会被摊平；管道深度看"在途"。
+    /// </summary>
+    private void PerfMarkPacketOut()
+    {
+        long start;
+        lock (_perfS2Lock)
+        {
+            if (_perfS2Start.Count == 0)
+            {
+                Interlocked.Increment(ref _perfS2Lost);
+                return;
+            }
+            start = _perfS2Start.Dequeue();
+        }
+        _perfS2.Add(PerfTrace.Us(Stopwatch.GetTimestamp() - start));
+    }
+
     private void OnPacket(EncodedPacket packet)
     {
         var conn = _conn;
@@ -891,6 +934,7 @@ public sealed class AgentSession
 
         if (conn.TryWrite(MessageType.Video, packet.Span))
         {
+            if (PerfTrace.Enabled) PerfMarkPacketOut();
             Interlocked.Increment(ref _framesSent);
             Interlocked.Exchange(ref _lastPacketTicks, Environment.TickCount64);
             WarnIfInputBlocked(conn);
@@ -1127,6 +1171,7 @@ public sealed class AgentSession
                 long capElapsed = Stopwatch.GetTimestamp() - capTicks;
                 _captureSumUs += (long)(capElapsed * 1_000_000.0 / Stopwatch.Frequency);
                 _captureSamples++;
+                if (PerfTrace.Enabled) _perfS1.Add(PerfTrace.Us(capElapsed));
 
                 ulong hash = SampleHash(frame);
                 bool changed = hash != lastHash;
@@ -1149,6 +1194,7 @@ public sealed class AgentSession
                     {
                         // D9：编码口径 = PushFrame 墙钟耗时（喂帧到 stdin / 同步差分编码），窗口取均值。
                         long encTicks = Stopwatch.GetTimestamp();
+                        if (PerfTrace.Enabled) PerfMarkEncodeStart();
                         encoder.PushFrame(capture.Bits, capture.Stride, capture.Width, capture.Height);
                         long encElapsed = Stopwatch.GetTimestamp() - encTicks;
                         _encodeSumUs += (long)(encElapsed * 1_000_000.0 / Stopwatch.Frequency);
@@ -1236,6 +1282,19 @@ public sealed class AgentSession
                     EncodeUs = encodeUs,
                     QueuedFrames = (int)Math.Min(ushort.MaxValue, queued),
                 };
+
+                if (PerfTrace.Enabled)
+                {
+                    // 分段行独立一条，不改动上面心跳与画面统计的既有字段，避免 run-bench 的正则被打乱。
+                    // S1 只在 .NET 侧抓屏（GDI）路径有样本；DXGI/gdigrab 的采集与编码都在 ffmpeg 进程内，只能 N/A。
+                    var s1 = _perfS1.TakeWindow();
+                    var s2 = _perfS2.TakeWindow();
+                    int lost = (int)Interlocked.Exchange(ref _perfS2Lost, 0);
+                    string modeText = _capture == null ? "DXGI" : (_capture is GdiCaptureSource ? "GDI" : "其它");
+                    Log.Info($"[分段] 端=被控端 窗口={seconds:F1}s 抓屏={modeText} " +
+                             $"S1采集={s1.Text}us 样本={s1.Count} S2编码={s2.Text}us 样本={s2.Count} " +
+                             $"配对失败={lost} 在途={queued}");
+                }
 
                 _conn?.TryWrite(MessageType.Stats, stats.Serialize());
 

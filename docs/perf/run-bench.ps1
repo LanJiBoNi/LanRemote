@@ -16,6 +16,9 @@ $ffplay = "D:\ProgramFiles\ffmpeg-n7.0-latest-win64-gpl-7.0\ffmpeg-n7.0-latest-w
 $agentExe = "$root\src\LanRemote.Client\bin\Release\net8.0-windows\LanRemote.exe"  # 单 exe：同一个程序按 --role 起被控
 $clientExe = "$root\src\LanRemote.Client\bin\Release\net8.0-windows\LanRemote.exe"
 $clientLog = "$root\src\LanRemote.Client\bin\Release\net8.0-windows\LanRemote.log"
+# 被控端原来没有 --log，日志只进 stdout，导致"心跳"桶一直是（无样本）；
+# 分段埋点也要从被控端日志取，所以这里显式给一个日志文件。
+$agentLogFile = "$outDir\agentlog-$Tag-$stamp.txt"
 $outDir = "$root\docs\perf"
 $stamp = Get-Date -Format "HHmmss"
 $agentOut = "$outDir\agent-$Tag-$stamp.txt"
@@ -61,7 +64,7 @@ if (Test-Path $cfgPath) {
 }
 if (Test-Path $clientLog) { Remove-Item $clientLog -Force }
 
-$agent = Start-Process -FilePath $agentExe -ArgumentList '--role=controlled','--no-elevate','--no-discovery','--token','DEMO-2026','--fps','60','--capture','dxgi' -PassThru -RedirectStandardOutput $agentOut -RedirectStandardError "$outDir\agent-$Tag-$stamp.err.txt"
+$agent = Start-Process -FilePath $agentExe -ArgumentList '--role=controlled','--no-elevate','--no-discovery','--token','DEMO-2026','--fps','60','--capture','dxgi','--log',$agentLogFile -PassThru -RedirectStandardOutput $agentOut -RedirectStandardError "$outDir\agent-$Tag-$stamp.err.txt"
 
 # 给控制端子进程带上实验开关
 if ($MaxRender -gt 0) { $env:LR_MAX_RENDER = "$MaxRender" } else { Remove-Item Env:LR_MAX_RENDER -ErrorAction SilentlyContinue }
@@ -166,7 +169,10 @@ function Bucket-Lines([string]$path, [string]$pattern) {
 }
 
 $clientBuckets = Bucket-Lines $clientLog '画面统计'
-$agentBuckets = Bucket-Lines $agentOut '心跳'
+$agentBuckets = Bucket-Lines $agentLogFile '心跳'
+# 分段埋点（LR_PERF_TRACE=1 才有）：单独一桶，不混进上面两桶，避免打乱既有解析。
+$segClientBuckets = Bucket-Lines $clientLog '\[分段\] 端=控制端'
+$segAgentBuckets = Bucket-Lines $agentLogFile '\[分段\] 端=被控端'
 
 $lines = @()
 $lines += "=== $Tag  场景=$Scenario  TrueColor=$TrueColor  ${Seconds}s ==="
@@ -187,7 +193,32 @@ foreach ($seg in $agentBuckets.Keys) {
     if ($agentBuckets[$seg].Count -gt 0) { $lines += $agentBuckets[$seg] | Select-Object -Last 4 } else { $lines += "（无样本）" }
 }
 $lines += ""
+foreach ($seg in $segClientBuckets.Keys) {
+    $lines += "--- 控制端分段 · $seg ---"
+    if ($segClientBuckets[$seg].Count -gt 0) { $lines += $segClientBuckets[$seg] | Select-Object -Last 3 } else { $lines += "（无样本）" }
+}
+$lines += ""
+foreach ($seg in $segAgentBuckets.Keys) {
+    $lines += "--- 被控端分段 · $seg ---"
+    if ($segAgentBuckets[$seg].Count -gt 0) { $lines += $segAgentBuckets[$seg] | Select-Object -Last 3 } else { $lines += "（无样本）" }
+}
+$lines += ""
 $lines += Get-ThresholdText
+$lines += ""
+$lines += "=== 分段表（稳态段最后一条；N/A = 该路径不可测，不是 0）==="
+$lines += ("段 | 读数(P50/P95/P99/Max) | 口径")
+if ($segClientBuckets['稳态段(30s+)'].Count -gt 0) {
+    $last = $segClientBuckets['稳态段(30s+)'][-1]
+    $lines += "控制端 | $last"
+} else {
+    $lines += "控制端 | （无样本，检查 LR_PERF_TRACE=1 是否传给控制端）"
+}
+if ($segAgentBuckets['稳态段(30s+)'].Count -gt 0) {
+    $last = $segAgentBuckets['稳态段(30s+)'][-1]
+    $lines += "被控端 | $last"
+} else {
+    $lines += "被控端 | （无样本：DXGI 路径 S1/S2 进程内不可测，或 --log 未生效）"
+}
 
 $lines -join "`r`n" | Tee-Object -FilePath $resFile
 

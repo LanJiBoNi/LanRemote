@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -403,7 +404,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
     // 待上屏的帧按到达顺序排（最多 2 帧）：只留一个槽位的话，帧只要晚半个刷新周期就丢，
     // 丢帧在时间上是不均匀的，60fps 看着也一抖一抖。留 1 帧缓冲把抖动吃掉，
     // 代价是 +16ms，换来的是"匀速 60 帧"的观感。超过 2 帧说明本机画不过来，丢最老的。
-    private readonly Queue<(byte[] Buffer, int Length, int X, int Y, int W, int H, uint Pts)> _pendingFrames = new();
+    private readonly Queue<(byte[] Buffer, int Length, int X, int Y, int W, int H, uint Pts, long ArriveQpc)> _pendingFrames = new();
     private const int MaxPendingPaints = 6;
     private long _paintDropped;
     private bool _renderHooked;          // CompositionTarget.Rendering 是否已挂上（按屏幕刷新拉帧）
@@ -413,6 +414,10 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private int _paintWaitMs = -1;
     private long _lastStatsLog;           // 上一次落"画面统计"的时间，5 秒一条
     private int _renderCostMs = -1;       // 单帧写屏耗时：这个数大说明是 WPF 写图太慢，不是网络
+
+    // 分段埋点（LR_PERF_TRACE=1 才启用）：S5a 排队等待、S5b 写位图，单位 µs
+    private readonly PerfRing _perfS5a = new();
+    private readonly PerfRing _perfS5b = new();
 
     private string _lastClipboard = string.Empty;
     private bool _suppressMonitorChange;
@@ -2529,6 +2534,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
     {
         Interlocked.Increment(ref _framesReceived);
         Interlocked.Exchange(ref _frameArriveTicks, Environment.TickCount64);
+        long arriveQpc = PerfTrace.Enabled ? Stopwatch.GetTimestamp() : 0L;
 
         lock (_frameLock)
         {
@@ -2539,7 +2545,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
                 _paintDropped++;
             }
 
-            _pendingFrames.Enqueue((bgra, length, x, y, width, height, ptsMs));
+            _pendingFrames.Enqueue((bgra, length, x, y, width, height, ptsMs, arriveQpc));
         }
 
         // 只由屏幕刷新节拍驱动上屏：一帧一个 tick，画面匀速、不抢 UI 线程。
@@ -2588,6 +2594,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         byte[]? buffer = null;
         int x = 0, y = 0, w = 0, h = 0;
         uint pts = 0;
+        long arriveQpc = 0;
 
         lock (_frameLock)
         {
@@ -2598,7 +2605,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
             // 一次只取一帧、按到达顺序画：攒着的那几帧由后续 tick 慢慢消化，
             // 这样成批到达的帧不会变成"一 tick 画一帧、下一 tick 空着"的顿感。
-            (buffer, _, x, y, w, h, pts) = _pendingFrames.Dequeue();
+            (buffer, _, x, y, w, h, pts, arriveQpc) = _pendingFrames.Dequeue();
         }
 
         try
@@ -2607,13 +2614,29 @@ public sealed partial class MainWindow : Window, IVideoSurface
             if (buffer != null && bitmap != null && w > 0 && h > 0 &&
                 x >= 0 && y >= 0 && x + w <= bitmap.PixelWidth && y + h <= bitmap.PixelHeight)
             {
-                long paintStart = Environment.TickCount64;
+                long paintStart = Stopwatch.GetTimestamp();
                 bitmap.WritePixels(new Int32Rect(x, y, w, h), buffer, w * 4, 0);
-                _renderCostMs = (int)(Environment.TickCount64 - paintStart);
+                long paintCostUs = PerfTrace.Us(Stopwatch.GetTimestamp() - paintStart);
+                _renderCostMs = (int)(paintCostUs / 1000);
+                if (PerfTrace.Enabled) _perfS5b.Add(paintCostUs);
                 Interlocked.Increment(ref _framesPresented);
 
-                int wait = (int)(Environment.TickCount64 - Interlocked.Read(ref _frameArriveTicks));
-                if (wait >= 0 && wait < 5000) _paintWaitMs = wait;
+                // S5a：本帧自己的到达时刻 → 被节拍取出，这才是"这一帧等了多久"。
+                // 旧口径用全局最后一帧到达时刻，帧一旦成批到达就会算小。
+                if (arriveQpc != 0)
+                {
+                    long waitUs = PerfTrace.Us(Stopwatch.GetTimestamp() - arriveQpc);
+                    if (waitUs >= 0 && waitUs < 5_000_000)
+                    {
+                        _paintWaitMs = (int)(waitUs / 1000);
+                        if (PerfTrace.Enabled) _perfS5a.Add(waitUs);
+                    }
+                }
+                else
+                {
+                    int wait = (int)(Environment.TickCount64 - Interlocked.Read(ref _frameArriveTicks));
+                    if (wait >= 0 && wait < 5000) _paintWaitMs = wait;
+                }
 
                 // 真正"看到"的延迟：从被控端采集这一帧，到它被画进窗口
                 if (pts != 0)
@@ -4677,6 +4700,19 @@ public sealed partial class MainWindow : Window, IVideoSurface
                      $"编码 {_encodeWidth}×{_encodeHeight}，被控采集 {_remoteCaptureUs} μs，被控编码 {_remoteEncodeUs} μs，在途 {_remoteQueued} 帧，" +
                      $"丢帧 {session.TakeDroppedOldest()}+{session.TakeDroppedResync()}(挤/等) 迟到 {_pipeline?.TakeDroppedLate() ?? 0}，" +
                      $"GC2 {GC.CollectionCount(2)} / 暂停 {GC.GetTotalPauseDuration().TotalMilliseconds:N0}ms");
+
+            // 分段行单独一条：不改上面这条的字段顺序，run-bench 的既有正则不受影响。
+            if (PerfTrace.Enabled)
+            {
+                var s5a = _perfS5a.TakeWindow();
+                var s5b = _perfS5b.TakeWindow();
+                var s3 = _pipeline?.PerfS3.TakeWindow() ?? default(PerfRing.Stat);
+                var s4 = _pipeline?.PerfS4.TakeWindow() ?? default(PerfRing.Stat);
+                Log.Info($"[分段] 端=控制端 窗口=5s " +
+                         $"环路={s3.TextMs}ms 样本={s3.Count} 解码={s4.TextMs}ms 样本={s4.Count} " +
+                         $"上屏排队={s5a.TextMs}ms 样本={s5a.Count} 写位图={s5b.TextMs}ms 样本={s5b.Count} " +
+                         $"待绘={_pendingFrames.Count} 挤掉={_paintDropped}");
+            }
         }
         int netLatency = _netLatencyMs;
         string latencyText = latency < 0 ? "RTT —" : $"RTT {latency} ms";
