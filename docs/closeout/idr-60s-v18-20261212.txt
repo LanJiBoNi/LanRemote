@@ -1,0 +1,187 @@
+[    59ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[    62ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[    88ms] idr 回归：先以 60fps 稳态 5s，之后每 1000ms 请求一次关键帧，共 60s
+[   498ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[  1499ms] stats fps= 64 kbps= 18186 queue=0 cap=0us enc=0us
+[  2508ms] stats fps= 60 kbps= 12095 queue=0 cap=0us enc=0us
+[  3517ms] stats fps= 59 kbps= 12030 queue=0 cap=0us enc=0us
+[  4529ms] stats fps= 60 kbps= 12211 queue=0 cap=0us enc=0us
+[  5540ms] stats fps= 61 kbps= 12418 queue=0 cap=0us enc=0us
+[  6089ms] IDR|sec=1|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=3ms|at=22:14:37
+[  6550ms] stats fps= 59 kbps= 12051 queue=0 cap=0us enc=0us
+[  7091ms] IDR|sec=2|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=5ms|at=22:14:38
+[  7819ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[  7819ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[  7819ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[  7873ms] stats fps= 41 kbps=  5975 queue=0 cap=0us enc=0us
+[  8092ms] IDR|sec=3|recv=35|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=10ms|at=22:14:39
+[  8885ms] stats fps= 61 kbps= 16859 queue=0 cap=0us enc=0us
+[  9094ms] IDR|sec=4|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=13ms|at=22:14:40
+[  9896ms] stats fps= 59 kbps= 12135 queue=0 cap=0us enc=0us
+[ 10096ms] IDR|sec=5|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=15ms|at=22:14:41
+[ 10734ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 10734ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 10734ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 10893ms] stats fps= 38 kbps=  6695 queue=0 cap=0us enc=0us
+[ 11098ms] IDR|sec=6|recv=38|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=15ms|at=22:14:42
+[ 11906ms] stats fps= 59 kbps= 15555 queue=0 cap=0us enc=0us
+[ 12100ms] IDR|sec=7|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=3ms|at=22:14:43
+[ 12918ms] stats fps= 61 kbps= 12309 queue=0 cap=0us enc=0us
+[ 13102ms] IDR|sec=8|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=5ms|at=22:14:44
+[ 13693ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 13693ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 13694ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 13908ms] stats fps= 34 kbps=  6674 queue=0 cap=0us enc=0us
+[ 14104ms] IDR|sec=9|recv=35|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=22ms|at=22:14:45
+[ 14918ms] stats fps= 61 kbps= 15643 queue=0 cap=0us enc=0us
+[ 15106ms] IDR|sec=10|recv=61|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=8ms|at=22:14:46
+[ 15929ms] stats fps= 60 kbps= 12127 queue=0 cap=0us enc=0us
+[ 16108ms] IDR|sec=11|recv=59|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=27ms|at=22:14:47
+[ 16610ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 16610ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 16611ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 16925ms] stats fps= 37 kbps=  9288 queue=0 cap=0us enc=0us
+[ 17109ms] IDR|sec=12|recv=38|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=14ms|at=22:14:48
+[ 17937ms] stats fps= 60 kbps= 13647 queue=0 cap=0us enc=0us
+[ 18111ms] IDR|sec=13|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=13ms|at=22:14:49
+[ 18948ms] stats fps= 60 kbps= 12200 queue=0 cap=0us enc=0us
+[ 19113ms] IDR|sec=14|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=8ms|at=22:14:50
+[ 19928ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 19928ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 19928ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 19998ms] stats fps= 38 kbps=  5754 queue=0 cap=0us enc=0us
+[ 20114ms] IDR|sec=15|recv=37|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=16ms|at=22:14:51
+[ 21009ms] stats fps= 60 kbps= 16782 queue=0 cap=0us enc=0us
+[ 21116ms] IDR|sec=16|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=2ms|at=22:14:52
+[ 22021ms] stats fps= 61 kbps= 12191 queue=0 cap=0us enc=0us
+[ 22119ms] IDR|sec=17|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=4ms|at=22:14:53
+[ 22886ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 22886ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 22886ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 23042ms] stats fps= 34 kbps=  6039 queue=0 cap=0us enc=0us
+[ 23121ms] IDR|sec=18|recv=35|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=6ms|at=22:14:54
+[ 24053ms] stats fps= 60 kbps= 15823 queue=0 cap=0us enc=0us
+[ 24122ms] IDR|sec=19|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=5ms|at=22:14:55
+[ 25063ms] stats fps= 59 kbps= 12111 queue=0 cap=0us enc=0us
+[ 25125ms] IDR|sec=20|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=9ms|at=22:14:56
+[ 25802ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 25802ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 25802ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 26108ms] stats fps= 39 kbps=  9217 queue=0 cap=0us enc=0us
+[ 26126ms] IDR|sec=21|recv=38|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=10ms|at=22:14:57
+[ 27120ms] stats fps= 61 kbps= 13897 queue=0 cap=0us enc=0us
+[ 27128ms] IDR|sec=22|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=12ms|at=22:14:58
+[ 28130ms] IDR|sec=23|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=10ms|at=22:14:59
+[ 28132ms] stats fps= 59 kbps= 12097 queue=0 cap=0us enc=0us
+[ 28763ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 28763ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 28763ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 29131ms] IDR|sec=24|recv=36|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=16ms|at=22:15:00
+[ 29172ms] stats fps= 37 kbps=  9610 queue=0 cap=0us enc=0us
+[ 30132ms] IDR|sec=25|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=1ms|at=22:15:01
+[ 30185ms] stats fps= 60 kbps= 12757 queue=0 cap=0us enc=0us
+[ 31134ms] IDR|sec=26|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=3ms|at=22:15:02
+[ 31198ms] stats fps= 60 kbps= 12243 queue=0 cap=0us enc=0us
+[ 31725ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 31725ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 31726ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 32136ms] IDR|sec=27|recv=36|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=5ms|at=22:15:03
+[ 32188ms] stats fps= 35 kbps=  9554 queue=0 cap=0us enc=0us
+[ 33138ms] IDR|sec=28|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=7ms|at=22:15:04
+[ 33201ms] stats fps= 60 kbps= 12559 queue=0 cap=0us enc=0us
+[ 34140ms] IDR|sec=29|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=9ms|at=22:15:05
+[ 34213ms] stats fps= 59 kbps= 12130 queue=0 cap=0us enc=0us
+[ 34642ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 34642ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 34642ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 35141ms] IDR|sec=30|recv=37|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=10ms|at=22:15:06
+[ 35216ms] stats fps= 38 kbps= 10060 queue=0 cap=0us enc=0us
+[ 36143ms] IDR|sec=31|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=2ms|at=22:15:07
+[ 36227ms] stats fps= 61 kbps= 12647 queue=0 cap=0us enc=0us
+[ 37146ms] IDR|sec=32|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=3ms|at=22:15:08
+[ 37240ms] stats fps= 60 kbps= 12179 queue=0 cap=0us enc=0us
+[ 38008ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 38008ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 38008ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 38148ms] IDR|sec=33|recv=36|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=15ms|at=22:15:09
+[ 38261ms] stats fps= 36 kbps=  7934 queue=0 cap=0us enc=0us
+[ 39149ms] IDR|sec=34|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=1ms|at=22:15:10
+[ 39274ms] stats fps= 60 kbps= 14247 queue=0 cap=0us enc=0us
+[ 40151ms] IDR|sec=35|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=2ms|at=22:15:11
+[ 40286ms] stats fps= 60 kbps= 12303 queue=0 cap=0us enc=0us
+[ 40964ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 40965ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 40965ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 41153ms] IDR|sec=36|recv=37|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=4ms|at=22:15:12
+[ 41325ms] stats fps= 37 kbps=  9208 queue=0 cap=0us enc=0us
+[ 42154ms] IDR|sec=37|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=1ms|at=22:15:13
+[ 42339ms] stats fps= 61 kbps= 13307 queue=0 cap=0us enc=0us
+[ 43155ms] IDR|sec=38|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=7ms|at=22:15:14
+[ 43350ms] stats fps= 60 kbps= 12131 queue=0 cap=0us enc=0us
+[ 43920ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 43920ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 43921ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 44156ms] IDR|sec=39|recv=36|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=7ms|at=22:15:15
+[ 44387ms] stats fps= 36 kbps=  9554 queue=0 cap=0us enc=0us
+[ 45158ms] IDR|sec=40|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=16ms|at=22:15:16
+[ 45399ms] stats fps= 61 kbps= 12800 queue=0 cap=0us enc=0us
+[ 46159ms] IDR|sec=41|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=11ms|at=22:15:17
+[ 46411ms] stats fps= 58 kbps= 11906 queue=0 cap=0us enc=0us
+[ 46877ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 46877ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 46877ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 47162ms] IDR|sec=42|recv=37|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=13ms|at=22:15:18
+[ 47450ms] stats fps= 39 kbps= 10016 queue=0 cap=0us enc=0us
+[ 48163ms] IDR|sec=43|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=15ms|at=22:15:19
+[ 48462ms] stats fps= 61 kbps= 12601 queue=0 cap=0us enc=0us
+[ 49164ms] IDR|sec=44|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=16ms|at=22:15:20
+[ 49801ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 49801ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 49801ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 49863ms] stats fps= 42 kbps=  9362 queue=0 cap=0us enc=0us
+[ 50166ms] IDR|sec=45|recv=37|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=9ms|at=22:15:21
+[ 50874ms] stats fps= 60 kbps= 16706 queue=0 cap=0us enc=0us
+[ 51168ms] IDR|sec=46|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=7ms|at=22:15:22
+[ 51886ms] stats fps= 61 kbps= 12315 queue=0 cap=0us enc=0us
+[ 52169ms] IDR|sec=47|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=8ms|at=22:15:23
+[ 52717ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 52717ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 52717ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 52883ms] stats fps= 37 kbps=  6496 queue=0 cap=0us enc=0us
+[ 53170ms] IDR|sec=48|recv=38|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=5ms|at=22:15:24
+[ 53893ms] stats fps= 59 kbps= 15584 queue=0 cap=0us enc=0us
+[ 54172ms] IDR|sec=49|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=6ms|at=22:15:25
+[ 54904ms] stats fps= 60 kbps= 12228 queue=0 cap=0us enc=0us
+[ 55174ms] IDR|sec=50|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=8ms|at=22:15:26
+[ 56035ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 56035ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 56035ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 56103ms] stats fps= 40 kbps=  6169 queue=0 cap=0us enc=0us
+[ 56175ms] IDR|sec=51|recv=36|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=10ms|at=22:15:27
+[ 57115ms] stats fps= 59 kbps= 16618 queue=0 cap=0us enc=0us
+[ 57177ms] IDR|sec=52|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=12ms|at=22:15:28
+[ 58128ms] stats fps= 60 kbps= 12094 queue=0 cap=0us enc=0us
+[ 58178ms] IDR|sec=53|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=13ms|at=22:15:29
+[ 58957ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 58957ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 58958ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 59124ms] stats fps= 37 kbps=  6342 queue=0 cap=0us enc=0us
+[ 59180ms] IDR|sec=54|recv=38|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=7ms|at=22:15:30
+[ 60137ms] stats fps= 60 kbps= 15884 queue=0 cap=0us enc=0us
+[ 60181ms] IDR|sec=55|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=1ms|at=22:15:31
+[ 61149ms] stats fps= 61 kbps= 12328 queue=0 cap=0us enc=0us
+[ 61182ms] IDR|sec=56|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=6ms|at=22:15:32
+[ 61924ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 61924ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 61924ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 62137ms] stats fps= 35 kbps=  7552 queue=0 cap=0us enc=0us
+[ 62184ms] IDR|sec=57|recv=36|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=8ms|at=22:15:33
+[ 63148ms] stats fps= 61 kbps= 14715 queue=0 cap=0us enc=0us
+[ 63186ms] IDR|sec=58|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=12ms|at=22:15:34
+[ 64160ms] stats fps= 60 kbps= 12461 queue=0 cap=0us enc=0us
+[ 64187ms] IDR|sec=59|recv=60|target=60|fpsOk=True|reqs=1|alive=True|lastFrameAge=12ms|at=22:15:35
+[ 64894ms] HelloAck: status=Ok app=1.1.8 codec=H265 fps=60 加密=True 缩放=200%
+[ 64894ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[ 64895ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[ 65188ms] IDR|sec=60|recv=35|target=60|fpsOk=False|reqs=1|alive=True|lastFrameAge=7ms|at=22:15:36
+[ 65190ms] idr 回归结束：最低 35/s、最高 61/s、不达标秒数 20、会话存活

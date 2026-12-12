@@ -41,7 +41,6 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     private int _outWidth;
     private int _outHeight;
     private long _lastStartTicks;
-    private const int KeyframeRestartCooldownMs = 1200;
     private readonly StringBuilder _stderrTail = new();
 
     public H264Encoder(string ffmpegPath)
@@ -152,7 +151,23 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     /// <summary>是否由 ffmpeg 自己抓屏（DXGI Desktop Duplication），此时 PushFrame 无效。</summary>
     public bool IsGrabMode => _grabOutputIndex >= 0;
 
-    public bool IsAlive => _running && _proc is { HasExited: false };
+    public bool IsAlive => _running && ProcAlive(_proc);
+
+    /// <summary>
+    /// 读 Process 的存活状态，但**绝不让句柄异常外泄**。
+    ///
+    /// 为什么要有这层：Process 对象一旦被 Dispose（看门狗点杀、双管道体检、预热切档都会收进程），
+    /// 连 `HasExited` 都会抛 InvalidOperationException("No process is associated with this object.")。
+    /// 这类调用以前散落在 IsAlive/等待/清理三处，任一处抛出去都能顺着 ReceiveLoop 把会话打死
+    /// （2026-12-12 22:09:07 现场就是这条链）。句柄失效一律按"进程已不在"处理——这是安全方向：
+    /// 不会再去碰那个句柄，上层看到"不存活"会走重建。
+    /// </summary>
+    private static bool ProcAlive(Process? p)
+    {
+        if (p == null) return false;
+        try { return !p.HasExited; }
+        catch { return false; }
+    }
 
     /// <summary>当前抓屏方式：true=gdigrab（虚拟屏），false=ddagrab（DXGI）或管道喂帧。</summary>
     public bool IsGdi => _gdi;
@@ -165,6 +180,44 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
     /// <summary>当前生效的编码参数（预热切换时用来判断"参数真的变了"）。</summary>
     public (int Width, int Height, int Fps, int BitrateKbps) Params => (_width, _height, _fps, _bitrateKbps);
+
+    // ── 管道台账：本进程里所有还活着的编码管道（pid → 实例） ──
+    //
+    // 为什么必须有台账：预热切档、关键帧连催重启、切分辨率重建这几条路都可能各自持有
+    // 一个 ffmpeg。以前只在"每条路径都记得 Dispose"上赌，赌输一次就是两条流同时往同一个
+    // 会话里塞——控制端收包≈目标×2、两路参考帧交错，画面成块花屏。有了台账，会话层
+    // 随时能回答"现在到底几条"，并把多余的那条精确点掉（只点自家管道，不碰别的进程）。
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, H264Encoder> LivePipes = new();
+
+    private int _pid;
+
+    /// <summary>本管道当前 ffmpeg 的 pid（0 = 还没有进程）。</summary>
+    public int ProcessId => Volatile.Read(ref _pid);
+
+    /// <summary>本进程里还活着的编码管道有几条、分别是哪些 pid。</summary>
+    public static (int Count, int[] Pids) LivePipelines
+    {
+        get
+        {
+            var pids = LivePipes.Keys.ToArray();
+            return (pids.Length, pids);
+        }
+    }
+
+    /// <summary>收掉所有"不是 <paramref name="keep"/>"的管道，返回被点掉的 pid 集合。</summary>
+    public static int[] KillAllExcept(H264Encoder? keep)
+    {
+        var killed = new List<int>();
+        foreach (var kv in LivePipes)
+        {
+            if (ReferenceEquals(kv.Value, keep) && kv.Value.IsAlive) continue;
+            try { kv.Value.DisposeImmediate(); } catch { /* 忽略 */ }
+            LivePipes.TryRemove(kv.Key, out _);
+            killed.Add(kv.Key);
+        }
+
+        return killed.ToArray();
+    }
 
     private long _packetsOut;
 
@@ -184,7 +237,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         while (Environment.TickCount64 - start < timeoutMs)
         {
             if (Interlocked.Read(ref _packetsOut) >= target) return true;
-            if (_proc is { HasExited: true }) return false;
+            if (!ProcAlive(_proc)) return false;
             Thread.Sleep(20);
         }
 
@@ -279,7 +332,9 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
             _fps = newFps;
             _bitrateKbps = newBitrate;
-            StopProcessLocked();
+            // 这里是顺序切换（预热没成时的兜底）：新旧不能并存，旧的一下就要收掉，
+            // 所以跳过 1.5 秒优雅等待，直接收进程再起新的，少让控制端保帧干等。
+            StopProcessLocked(force: true);
             StartProcessLocked();
             Log.Info($"画质已调整：{_fps}fps / {_bitrateKbps}kbps");
             return true;
@@ -300,21 +355,51 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         {
             if (!_running) return;
 
+            // 已经被静音的管道 = 正在被换下的旧管道（Mute 只发生在预热切流那一刻）。
+            // 这时候再去"重启编码管道"，等于给一条马上要被收掉的流凭空多起一个 ffmpeg：
+            // 双管道就是这么来的。静音管道一律不重启。
+            if (_onPacket == null) return;
+
             long now = Environment.TickCount64;
+
+            // 先看 IDR 到底有没有在流里。GOP 是 1 秒，正常情况下每秒都有一个真 IDR：
+            // 只要 2.5 秒内确实吐过关键帧，控制端这次请求就是**冗余**的（客户端不管有没有都会发），
+            // 直接忽略。以前按"请求次数"判定，结果每被催 3 次就重建一次管道，真机表现为
+            // 每 3 秒掉一次帧（60 → 36），而画面本身根本没坏。
+            if (now - Interlocked.Read(ref _lastKeyframeOutTicks) < 2500) return;
+
             if (now - _lastKeyframeRequestTicks > 6000) _keyframeRequestBurst = 0;
             _lastKeyframeRequestTicks = now;
             _keyframeRequestBurst++;
 
-            // 6 秒内被催到第 3 次，才认为是编码器真的不出 IDR，走重启
+            // 6 秒内被催到第 3 次才算"编码器可能真的不出 IDR"，但也**只留档、不重启**。
+            //
+            // 为什么这条路径必须一进程不发（2026-12-12 22:09:07 现场打断）：
+            // 这里原本是 StopProcessLocked() + StartProcessLocked() 就地重启，而 RequestKeyframe
+            // 是被收包线程直接调用的。旧 Process 对象一旦被别的路径收掉（看门狗点杀 / 双管道体检 /
+            // 预热切档），CleanupProcess 里取 proc.Id 就抛 InvalidOperationException
+            // "No process is associated with this object."，异常顺着 ReceiveLoop 冒到 Run，
+            // 整个会话直接死掉——客户端只剩 5 包/s、解码 0.2fps。
+            // 现在只打一个"饿 IDR"时间戳，由会话层看门狗在管道门外做一次受控重建（失败如实记 FAIL）。
+            // GOP 已经压到 1 秒，自然 IDR 最坏 1 秒就到，绝大多数情况根本不需要重建。
             if (_keyframeRequestBurst < 3) return;
-            if (now - _lastStartTicks < KeyframeRestartCooldownMs) return;
 
             _keyframeRequestBurst = 0;
-            Log.Warn("控制端连续请求关键帧仍无 IDR，重启编码管道");
-            StopProcessLocked();
-            StartProcessLocked();
+            Interlocked.Exchange(ref _keyframeStarvedTicks, now);
+            Log.Warn("控制端连续请求关键帧仍无 IDR：只留档交给看门狗做受控重建（不再在收包线程里重启编码管道）");
         }
     }
+
+    /// <summary>最近一次"连催关键帧仍无 IDR"的时刻（0 = 没有）；会话层看门狗据此决定是否受控重建。</summary>
+    public long KeyframeStarvedTicks => Interlocked.Read(ref _keyframeStarvedTicks);
+
+    /// <summary>看门狗拿走这次重建任务后清标记，避免同一次饿 IDR 被反复重建。</summary>
+    public void ClearKeyframeStarved() => Interlocked.Exchange(ref _keyframeStarvedTicks, 0);
+
+    private long _keyframeStarvedTicks;
+
+    /// <summary>最近一次真关键帧（IDR）交给控制端的时刻（0 = 还没出过）。</summary>
+    private long _lastKeyframeOutTicks;
 
     /// <summary>
     /// 静音：此后这条管道的包不再交给回调（预热切换时用）。
@@ -329,8 +414,15 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     private long _lastKeyframeRequestTicks;
     private int _keyframeRequestBurst;
 
+    /// <summary>
+    /// 最近一次启动失败的原因（成功时清空）。
+    /// 会话层要如实报 FAIL 时直接引用它，不再靠从日志里捞字符串。
+    /// </summary>
+    public string? LastStartError { get; private set; }
+
     private void StartProcessLocked()
     {
+        LastStartError = null;
         if (TryStartCandidates(TrueColor))
         {
             _effectiveTrueColor = TrueColor;
@@ -372,18 +464,28 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 _lastStartTicks = Environment.TickCount64;
                 string family = Hevc ? "H.265" : "H.264";
                 string color = trueColor ? " 4:4:4" : string.Empty;
-                if (_grabOutputIndex >= 0)
+                if (_gdi)
                 {
-                    Log.Ok($"{family}{color} 编码器已启动：{encoder} · DXGI 输出 #{_grabOutputIndex} @ {_fps}fps {_bitrateKbps}kbps");
+                    Log.Ok($"{family}{color} 编码器已启动：{encoder} · gdigrab {_width}×{_height} "
+                           + $"采集{Math.Min(_fps, 60)}Hz → 输出 {_fps}fps {_bitrateKbps}kbps pid={ProcessId}");
+                    if (_fps > 60)
+                    {
+                        Log.Warn($"[帧率] gdigrab 采集上限 60Hz，{_fps}fps 档按目标帧率补帧输出（真实运动信息 60Hz，非静默降级）");
+                    }
+                }
+                else if (_grabOutputIndex >= 0)
+                {
+                    Log.Ok($"{family}{color} 编码器已启动：{encoder} · DXGI 输出 #{_grabOutputIndex} @ {_fps}fps {_bitrateKbps}kbps pid={ProcessId}");
                 }
                 else
                 {
-                    Log.Ok($"{family}{color} 编码器已启动：{encoder} @ {_width}x{_height} {_fps}fps {_bitrateKbps}kbps");
+                    Log.Ok($"{family}{color} 编码器已启动：{encoder} @ {_width}x{_height} {_fps}fps {_bitrateKbps}kbps pid={ProcessId}");
                 }
                 return true;
             }
 
             Log.Warn($"编码器 {encoder} 启动失败：{error}");
+            LastStartError = $"{encoder} 启动失败：{error}";
         }
 
         return false;
@@ -419,6 +521,8 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             }
 
             _proc = proc;
+            Volatile.Write(ref _pid, proc.Id);
+            LivePipes[proc.Id] = this;
 
             // P0-B：子进程一出生就进 Job Object。之后无论是正常 Dispose、服务停止，
             // 还是本进程被强杀（句柄随进程关闭），内核都会把 ffmpeg 一起收掉——
@@ -429,6 +533,10 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             proc.StandardInput.AutoFlush = true;
             _stderrTail.Clear();
             _splitter.Reset();
+            // 新管道不许继承上一条管道的"IDR 还在流"证据：否则新管道假活时，
+            // 冗余请求会被这张旧时间戳骗过去，没人去重建。
+            Interlocked.Exchange(ref _lastKeyframeOutTicks, 0);
+            Interlocked.Exchange(ref _keyframeStarvedTicks, 0);
             _splitter.ClockOffsetMs = ClockOffsetMs;
             _splitter.ClockAligned = ClockAligned;
             _splitter.Clock = ClockSource;
@@ -452,10 +560,18 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             // 给编码器一点时间暴露初始化错误（例如显卡不支持该配置）
             // 原来是 700ms：成功时这 700ms 白等，而"切关闭屏幕 / 切分辨率"每次都要重启编码器，
             // 用户看到的"切一下卡一秒多"里就有这 700ms。失败一般 100ms 内就退出，所以压到 300ms。
-            if (proc.WaitForExit(300))
+            //
+            // 这段等待必须自己吞掉句柄异常：新管道刚注册进台账的 300ms 内，看门狗/双管道体检
+            // 完全可能把它点掉并 Dispose 掉这个 Process 对象，那时候 WaitForExit 抛的就是
+            // "No process is associated with this object."——以前这句会被当成启动失败原因报上去，
+            // 让人以为是建屏坏了。句柄失效 = 这条管道已不归我们管，直接按启动失败收场即可。
+            bool exitedEarly;
+            try { exitedEarly = proc.WaitForExit(300); }
+            catch { exitedEarly = true; }
+            if (exitedEarly)
             {
                 _running = false;
-                error = _stderrTail.Length > 0 ? _stderrTail.ToString() : $"进程退出码 {proc.ExitCode}";
+                error = _stderrTail.Length > 0 ? _stderrTail.ToString() : "进程提前退出（或被其他路径收掉）";
                 CleanupProcess(proc);
                 return false;
             }
@@ -474,6 +590,9 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         int grabIndex = -1, int outWidth = 0, int outHeight = 0, bool gdi = false, int gdiX = 0, int gdiY = 0)
     {
         int gop = Math.Max(8, fps);
+        // gdigrab 采集上限 60：更高档只能"抓 60 + 按目标帧率补帧输出"
+        int grabFps = Math.Min(fps, 60);
+        bool paceToFps = gdi && fps > grabFps;
         // VBV 缓冲给一整秒（kbps）意味着码控可以攒下一秒钟的画面再吐，
         // 静止桌面看不出来，一动就是"画面半天不来"。压到 1/4 秒，队列短、延迟就跟着塌下来。
         int bufsize = Math.Max(96, kbps / 4);
@@ -487,9 +606,11 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
         if (gdi)
         {
-            // 虚拟屏专用：gdigrab 用 GDI BitBlt 拿 DWM 合成好的桌面位图，行跨距由系统保证，
-            // 不会再出现 ddagrab 读 IddCx 合成面时的横向斜切条纹。
-            sb.Append($"-f gdigrab -framerate {fps} -draw_mouse 0 -offset_x {gdiX} -offset_y {gdiY} -video_size {width}x{height} -i desktop ");
+            // gdigrab 的 -framerate 只认 ≤60：给 90/120 它直接以 EINVAL 退出
+            // （"Invalid framerate value"）——这就是以前"选 90/120 档不被采纳、悄悄掉回 60"的原因。
+            // 现在把采集钉在 60，再用 fps 滤镜按目标帧率补齐输出，让整条链路（收包/解码/显示）
+            // 真的跑在目标节拍上；真实运动信息仍然是 60Hz，这一条会写进日志与回执，不静默降级。
+            sb.Append($"-f gdigrab -framerate {grabFps} -draw_mouse 0 -offset_x {gdiX} -offset_y {gdiY} -video_size {width}x{height} -i desktop ");
         }
         else if (grabIndex >= 0)
         {
@@ -524,9 +645,10 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         }
         else
         {
+            string pace = paceToFps ? $"fps={fps}," : string.Empty;
             sb.Append(scaled
-                ? $"-vf scale={outWidth}:{outHeight}:flags=bicubic,format={swPixFmt} "
-                : $"-vf format={swPixFmt} ");
+                ? $"-vf {pace}scale={outWidth}:{outHeight}:flags=bicubic,format={swPixFmt} "
+                : $"-vf {pace}format={swPixFmt} ");
         }
 
         switch (encoder)
@@ -630,6 +752,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
         var packet = new EncodedPacket(buffer, length, keyframe, VideoCodec.H264);
         Interlocked.Increment(ref _packetsOut);
+        if (keyframe) Interlocked.Exchange(ref _lastKeyframeOutTicks, Environment.TickCount64);
         try
         {
             callback(packet);
@@ -701,48 +824,73 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
     private void CleanupProcess(Process proc, bool force = false)
     {
+        // pid 必须在碰任何可能失效的句柄之前先落到 int 上。
+        //
+        // 2026-12-12 22:09:07 现场：RequestKeyframe → StopProcessLocked → CleanupProcess 在
+        // proc.Dispose() 之后又读 proc.Id，System.Diagnostics.Process.get_Id() 抛
+        // InvalidOperationException("No process is associated with this object.")，
+        // 异常一路冒到 ReceiveLoop → 会话异常 → Run 退出，客户端只剩 5 包/s、解码 0.2fps。
+        // 台账键只认这个存下来的 int；句柄失效就拿不到 pid 也无所谓，Job Object 会收尸。
+        int pid = 0;
+        bool mine = ReferenceEquals(_proc, proc);
+        if (mine) pid = Volatile.Read(ref _pid);
+        if (pid == 0)
+        {
+            try { pid = proc.Id; } catch { /* 句柄已失效：当作没有 pid */ }
+        }
+
         try
         {
-            if (!proc.HasExited)
+            try
             {
-                // 1) 先体面：关 stdin，ffmpeg 读到 EOF 会把缓冲刷完自己退出
-                try { proc.StandardInput.BaseStream.Close(); } catch { /* 忽略 */ }
-
-                // 2) 1.5 秒还赖着就强杀；force=true 时跳过这 1.5 秒（见 CleanupProcess 的调用方注释）
-                if (force || !proc.WaitForExit(force ? 150 : 1500))
+                if (!proc.HasExited)
                 {
-                    try { proc.Kill(entireProcessTree: true); } catch { /* 忽略 */ }
+                    // 1) 先体面：关 stdin，ffmpeg 读到 EOF 会把缓冲刷完自己退出
+                    try { proc.StandardInput.BaseStream.Close(); } catch { /* 忽略 */ }
 
-                    // 3) 杀完必须等它真的死透：Kill 只是发信号，DXGI 桌面复制的句柄要等
-                    //    进程对象回收才释放。不等就立刻起下一个抓屏者，新进程会拿不到干净的句柄。
-                    if (!proc.WaitForExit(2500))
+                    // 2) 1.5 秒还赖着就强杀；force=true 时跳过这 1.5 秒（见 CleanupProcess 的调用方注释）
+                    if (force || !proc.WaitForExit(force ? 150 : 1500))
                     {
-                        Log.Warn($"ffmpeg pid={proc.Id} 强杀后 2.5 秒仍未退出，交给 Job Object 收尸");
+                        try { proc.Kill(entireProcessTree: true); } catch { /* 忽略 */ }
+
+                        // 3) 杀完必须等它真的死透：Kill 只是发信号，DXGI 桌面复制的句柄要等
+                        //    进程对象回收才释放。不等就立刻起下一个抓屏者，新进程会拿不到干净的句柄。
+                        if (!proc.WaitForExit(2500))
+                        {
+                            Log.Warn($"ffmpeg pid={pid} 强杀后 2.5 秒仍未退出，交给 Job Object 收尸");
+                        }
                     }
                 }
             }
-        }
-        catch
-        {
-            // 忽略
-        }
-
-        try { proc.Dispose(); } catch { /* 忽略 */ }
-
-        if (ReferenceEquals(_proc, proc))
-        {
-            _proc = null;
-
-            // P0-B 第四道防线：关掉 Job 句柄。上面任何一步失败（权限、句柄、卡死），
-            // 关 Job 都会让内核把这条管道里所有进程一起收掉，不会留下孤儿。
-            if (_job != IntPtr.Zero)
+            catch (Exception ex)
             {
-                ChildProcessJob.Release(_job);
-                _job = IntPtr.Zero;
+                // 收尸过程中的任何异常都不许外泄：会话活着比"这条管道收得漂亮"重要得多。
+                Log.Warn($"收编码管道 pid={pid} 时遇到异常（已忽略，Job Object 兜底）：{ex.GetType().Name}: {ex.Message}");
             }
-        }
 
-        _stdin = null;
+            try { proc.Dispose(); } catch { /* 忽略 */ }
+            if (pid != 0) LivePipes.TryRemove(pid, out _);
+
+            if (mine)
+            {
+                _proc = null;
+                Volatile.Write(ref _pid, 0);
+
+                // P0-B 第四道防线：关掉 Job 句柄。上面任何一步失败（权限、句柄、卡死），
+                // 关 Job 都会让内核把这条管道里所有进程一起收掉，不会留下孤儿。
+                if (_job != IntPtr.Zero)
+                {
+                    ChildProcessJob.Release(_job);
+                    _job = IntPtr.Zero;
+                }
+            }
+
+            _stdin = null;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"收编码管道 pid={pid} 后段异常（已忽略）：{ex.GetType().Name}: {ex.Message}");
+        }
     }
 
     private void StopProcessLocked(bool force = false)

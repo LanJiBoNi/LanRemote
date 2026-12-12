@@ -1,4 +1,4 @@
-﻿using System.Buffers;
+using System.Buffers;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -224,7 +224,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private readonly TextBlock _heroPairedText;
     private readonly TextBlock _heroOnlineText;
     private readonly Button _controlCenterButton;
-    private readonly Grid _outputModeRow;
     private readonly ComboBox _outputModeBox;
     private readonly ComboBox _customResBox;
     private readonly ComboBox _scaleBox;
@@ -286,7 +285,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
     /// <summary>本机侧视频自愈（丢积压+重开解码器）的上次时刻：10 秒内最多一次，别把好画面反复打断。</summary>
     private long _lastLocalHealTicks;
     private long _lastDisplayModeTicks;
-    private DispatcherTimer? _healTimer;
 
     /// <summary>程序化改开关时置位，避免"同步界面状态"又反手给被控端发一条指令。</summary>
     private bool _syncingDisplayOff;
@@ -380,7 +378,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
     /// <summary>收包速率（个/s，平滑）；与解码/显示帧率同口径，不再用窗口内原始包数。</summary>
     private double _packetRate;
     /// <summary>已经排了一次"帧到达即渲染"，同一时刻只允许一个，避免消息队列堆积。</summary>
-    private int _renderScheduled;
     private volatile int _videoLatencyMs = -1;
 
     /// <summary>近期见过的画面延迟最低值：只有"比它高出很多"才算积压，稳定偏高不算。</summary>
@@ -448,7 +445,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private volatile bool _cursorDirty;
     private volatile bool _needRecenter;
     private bool _movePending;
-    private bool _movePendingRelative;
     private int _movePendingX;
     private int _movePendingY;
     private bool _relativeMouse;
@@ -671,7 +667,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _heroPairedText = Find<TextBlock>("HeroPairedText");
         _heroOnlineText = Find<TextBlock>("HeroOnlineText");
         _controlCenterButton = Find<Button>("ControlCenterButton");
-        _outputModeRow = null!;
         _outputModeBox = Find<ComboBox>("OutputModeBox");
         _customResBox = Find<ComboBox>("CustomResBox");
         _scaleBox = Find<ComboBox>("ScaleBox");
@@ -2409,12 +2404,25 @@ public sealed partial class MainWindow : Window, IVideoSurface
         // 渲染尺寸不该超过画面区域的实际像素：窗口只有 1600 宽却画 2000 宽，
         // 每帧白搬 4MB，上屏节拍直接被压到 100 以下，120 档就永远顶不上去。
         // 卡到 1:1 之后既更清楚（不做二次缩放）也更快。
+        // 渲染面必须严格等于"编码帧的宽高比"：装不下就等比缩到能装下的最大尺寸，差出来的那一维
+        // 留黑边（letterbox），绝不允许宽高各自独立夹取。
+        //
+        // 旧写法两行 `renW = Math.Min(renW, vw); renH = Math.Min(renH, vh);` 就是"改分辨率变成拉宽高比"
+        // 的根：16:9 的帧被塞进 16:10 的画面盒（现场实测 编码 2560×1440 / 渲染 1448×904），
+        // 比例当场被改掉。现在渲染面直接取编码帧尺寸（1:1 不缩放，最清楚），只在装不下时按同一个 k 等比收。
+        renW = encW;
+        renH = encH;
         var (vw, vh) = VideoAreaPixels();
-        if (vw >= 320 && vh >= 200)
+        var (fitW, fitH) = LanRemote.Shared.Video.RenderSizePolicy.FitInto(encW, encH, vw, vh);
+        if (fitW > 0 && fitH > 0)
         {
-            renW = Math.Min(renW, vw);
-            renH = Math.Min(renH, vh);
+            renW = fitW;
+            renH = fitH;
         }
+
+        Log.Info($"[渲染面] 编码 {encW}×{encH} → 渲染 {renW}×{renH}"
+                 + $"（比例 {(double)renW / renH:F4} / 编码 {(double)encW / encH:F4}，画面区域 {vw}×{vh}，"
+                 + $"{(renW == encW && renH == encH ? "1:1 不缩放" : "等比缩放 + 黑边")}）");
 
         return (encW, encH, renW, renH);
     }
@@ -2468,42 +2476,39 @@ public sealed partial class MainWindow : Window, IVideoSurface
     }
 
     /// <summary>
-    /// 「改分辨率」的候选档：<b>全部按被控端原生屏的宽高比派生</b>，绝不改比例。
-    /// 以前写死 2560×1440/1920×1080/3840×2160 三档，而这台机器原生是 16:10 的 2560×1600，
-    /// 选任何一档都会把画面从 16:10 拉成 16:9——用户说的"改分辨率把宽高比改了"就是这个。
-    /// 现在按原生尺寸等比缩（100% / 75% / 50%，宽高都取 8 的倍数），比例天然不变。
+    /// 「改分辨率」的候选档：<b>真实分辨率档</b>，不是"在原生比例里等比缩"。
+    ///
+    /// 用户的原话：改分辨率不是拉宽高比，是真实地改动了分辨率。所以这里给的是
+    /// 16:9 / 21:9 / 4K / 5K / 8K 这些真档位加被控端原生档，选中即走真实模式切换
+    /// （原生档 ApplyMode、非原生档建虚拟屏）；驱动没有该模式时由被控端按
+    /// VirtualModeLadder 降级，并把"已降级到 X"连同原因写进回执。
+    ///
+    /// 以前这段用 `差 1.5% 就 continue` 把 16:9/21:9 全筛掉了，只剩原生 16:10 的等比档，
+    /// 于是在原生比例里缩放——用户看到的正是"改分辨率只是把画面缩了一下/比例被拉动"。
     /// </summary>
     private List<(int W, int H)> AvailableResolutions()
     {
         int nw = _nativeWidth > 0 ? _nativeWidth : 2560;
         int nh = _nativeHeight > 0 ? _nativeHeight : 1600;
-        double native = (double)nw / nh;
 
+        // 第一档永远是被控端原生（物理屏直采，不建虚拟屏）
         var list = new List<(int W, int H)> { (nw, nh) };
 
-        // 常用档位（超级屏 / MTT VDD 的 vdd_settings.xml 里都有）：只收"比例跟原生一致"的，
-        // 差 1.5% 以内才算一致，避免把 16:10 的屏列成 16:9 强行拉扁。
-        foreach (var (w, h) in new[] { (1920, 1200), (1680, 1050), (1600, 1000), (1280, 800), (1280, 720), (1920, 1080), (2560, 1440) })
+        // 真实分辨率档（宽高都是偶数，编码器要）
+        foreach (var (w, h) in new[]
+                 {
+                     (1920, 1080), (2560, 1440), (3440, 1440),
+                     (3840, 2160), (5120, 2880), (7680, 4320),
+                 })
         {
-            if (w >= nw) continue;
-            if (Math.Abs((double)w / h - native) / native > 0.015) continue;
             if (!list.Contains((w, h))) list.Add((w, h));
         }
 
-        // 再补两档等比缩小（原生比例严格不变），保证任何屏都有"半分辨率"可选
+        // 原生比例的小档留两档：同一块屏想省带宽时用（比例严格不变）
         foreach (double k in new[] { 0.75, 0.5 })
         {
             int w = Math.Max(640, (int)Math.Round(nw * k / 8.0) * 8);
             int h = Math.Max(400, (int)Math.Round(nh * k / 8.0) * 8);
-            if (!list.Contains((w, h))) list.Add((w, h));
-        }
-
-        // P1-D 放大档：3440×1440 / 3840×2160 / 5120×2880 / 7680×4320（8K 是上限）。
-        // 以前这套档位表里只有"比被控端小"的档，选不出任何放大档——用户要的"超级屏比我这块屏还大"
-        // 根本没入口。现在放开：目标面积可以大于物理屏原生，驱动/编码器真不支持时由被控端
-        // 按 VirtualModeLadder 的降级链退到最近可用档，并把原因写进日志（不许直接失败）。
-        foreach (var (w, h) in LanRemote.Shared.Video.VirtualModeLadder.UpscaleTiers.Reverse())
-        {
             if (!list.Contains((w, h))) list.Add((w, h));
         }
 
@@ -2792,7 +2797,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
         if (!TryMapPoint(position, out int rx, out int ry, clamp: dragging)) return;
 
         // 绝对定位只需要最新那一个：中间位置对最终光标落点没有意义
-        _movePendingRelative = false;
         _movePendingX = rx;
         _movePendingY = ry;
         QueueMove();
@@ -3391,7 +3395,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         var mapped = MapKey(e, down: true);
         if (mapped.HasValue)
         {
-            _session.SendKey(mapped.Value);
+            _session?.SendKey(mapped.Value);
             e.Handled = true;
         }
     }
@@ -3404,7 +3408,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         var mapped = MapKey(e, down: false);
         if (mapped.HasValue)
         {
-            _session.SendKey(mapped.Value);
+            _session?.SendKey(mapped.Value);
             e.Handled = true;
         }
     }
@@ -3983,6 +3987,15 @@ public sealed partial class MainWindow : Window, IVideoSurface
         if (ack.Ok && ack.Action == ControlAction.DisplayMode)
         {
             Log.Info($"改分辨率回执：{ack.Detail}");
+
+            // 档位名和真实生效的模式不一致时不许静默：被控端回执里带了"已降级"，必须弹给用户看。
+            // 用户被"选了某档、实际却是另一档"坑过，这条提示就是他要的"写清降级到 X 的原因"。
+            if (ack.Detail.Contains("降级", StringComparison.Ordinal))
+            {
+                ShowToast($"分辨率{ack.Detail.Substring(ack.Detail.IndexOf("降级", StringComparison.Ordinal))}");
+                Log.Warn($"分辨率降级：{ack.Detail}");
+            }
+
             _lastDisplayModeTicks = Environment.TickCount64;
             _pipelineSlowTicks = 0;
 

@@ -103,5 +103,25 @@ public static class RenderSizePolicy
     }
 
     /// <summary>宽高必须是偶数：H.264/H.265 的 4:2:0 要求，奇数会直接启动失败。</summary>
+    /// <summary>
+    /// 把 W×H 的帧等比装进 areaW×areaH 的画面区域：只缩不放，比例严格不变，差出来的那一维留黑边。
+    ///
+    /// 这是"渲染面比例必须等于编码帧比例"的唯一实现点。旧代码在 MainWindow 里用
+    /// <c>renW = Math.Min(renW, vw); renH = Math.Min(renH, vh);</c> 宽高各自夹，
+    /// 16:9 的帧被塞进 16:10 的画面盒（现场：编码 2560×1440 / 渲染 1448×904），
+    /// 比例当场被改掉——用户说的"改分辨率变成拉宽高比"就是这个。
+    /// </summary>
+    public static (int W, int H) FitInto(int w, int h, int areaW, int areaH)
+    {
+        if (w <= 0 || h <= 0) return (0, 0);
+        if (areaW < 320 || areaH < 200) return (w, h);   // 画面区域还没布局出来：先按 1:1
+        if (w <= areaW && h <= areaH) return (w, h);     // 装得下：1:1 不缩放（最清楚）
+
+        double k = Math.Min(areaW / (double)w, areaH / (double)h);
+        int nw = Even(Math.Max(320, (int)Math.Round(w * k)));
+        int nh = Even(Math.Max(180, (int)Math.Round(h * k)));
+        return (nw, nh);
+    }
+
     private static int Even(int value) => value & ~1;
 }

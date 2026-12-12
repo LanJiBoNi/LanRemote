@@ -27,7 +27,7 @@ public sealed partial class MainWindow
     private sealed class CcGroup
     {
         public string Text = string.Empty;
-        public string? Icon;
+        public string? Icon = null;
         public List<CcItem> Items = new();
     }
 

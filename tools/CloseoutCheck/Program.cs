@@ -371,6 +371,68 @@ void Flush()
 lines.Add($"mode={mode} host={host}:{port} at={DateTime.Now:yyyy-MM-dd HH:mm:ss}");
 Flush();
 
+if (mode == "idr")
+{
+    // 用法：CloseoutCheck idr <host> <port> <token> [seconds=30] [everyMs=1000]
+    // 回归：控制端每 1s 请求一次关键帧，持续 N 秒，会话不许死。
+    // 2026-12-12 22:09:07 现场：连催关键帧触发被控端 RequestKeyframe 就地重启管道，
+    // CleanupProcess 读到已失效的 Process.Id 抛 InvalidOperationException，会话直接死，
+    // 客户端只剩 5 包/s、解码 0.2fps。这里按秒记录收包数，全程不出异常、会话不断。
+    int seconds = args.Length > 4 ? int.Parse(args[4]) : 30;
+    int everyMs = args.Length > 5 ? int.Parse(args[5]) : 1000;
+    const int targetFps = 60;
+
+    long lastPkt = 0;
+    int pktCount = 0;
+    session.VideoHandler = p =>
+    {
+        Interlocked.Increment(ref pktCount);
+        Interlocked.Exchange(ref lastPkt, Ms());
+    };
+
+    bool disconnected = false;
+    session.Disconnected += _ => disconnected = true;
+
+    session.SendQuality(targetFps, 0);
+    Say($"idr 回归：先以 {targetFps}fps 稳态 5s，之后每 {everyMs}ms 请求一次关键帧，共 {seconds}s");
+    Thread.Sleep(5000);
+
+    int bad = 0;
+    int maxRecv = 0, minRecv = int.MaxValue;
+    for (int sec = 1; sec <= seconds; sec++)
+    {
+        int before = Volatile.Read(ref pktCount);
+        long t0 = Ms();
+        int reqs = 0;
+        while (Ms() - t0 < 1000)
+        {
+            session.RequestKeyframe();
+            reqs++;
+            Thread.Sleep(everyMs);
+        }
+
+        int recv = Volatile.Read(ref pktCount) - before;
+        bool fpsOk = Math.Abs(recv - targetFps) <= targetFps * 0.10;
+        if (!fpsOk) bad++;
+        if (recv > maxRecv) maxRecv = recv;
+        if (recv < minRecv) minRecv = recv;
+        string txt = $"IDR|sec={sec}|recv={recv}|target={targetFps}|fpsOk={fpsOk}|reqs={reqs}"
+                     + $"|alive={!disconnected}|lastFrameAge={Ms() - Volatile.Read(ref lastPkt)}ms"
+                     + $"|at={DateTime.Now:HH:mm:ss}";
+        lines.Add(txt);
+        Say(txt);
+        Flush();
+        if (disconnected) break;
+    }
+
+    lines.Add($"IDR-SUMMARY|seconds={seconds}|minRecv={(minRecv == int.MaxValue ? 0 : minRecv)}|maxRecv={maxRecv}"
+              + $"|bad={bad}|disconnected={disconnected}|verdict={(disconnected ? "会话被打死" : bad == 0 ? "通过" : "帧率不达标")}");
+    Say($"idr 回归结束：最低 {minRecv}/s、最高 {maxRecv}/s、不达标秒数 {bad}、会话{(disconnected ? "已断开" : "存活")}");
+    Flush();
+    session.Dispose();
+    return disconnected ? 2 : 0;
+}
+
 if (mode == "fps")
 {
     // 用法：CloseoutCheck fps <host> <port> <token> [settleSec=6] [cycles=1]
@@ -511,9 +573,26 @@ if (mode == "churn")
         Interlocked.Exchange(ref lastPkt, Ms());
     };
 
+    // 生效模式回执：被控端驱动没有该档时会降级，档位名 ≠ 生效模式时必须留证不许静默。
+    // 每一档都原样记进 CHURN2 行，报告里逐项对照。
+    var modeAcks = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    session.ControlAckReceived += a =>
+    {
+        if (a.Action == ControlAction.DisplayMode) modeAcks.Enqueue(a.Detail ?? string.Empty);
+    };
+
     session.SendQuality(60, 0);
     Thread.Sleep(4000);
     Say($"churn：原生 {churnNW}x{churnNH}，cycles={cycles}，hold={holdSec}s，起点 60fps");
+
+    // 渲染验收用的"用户实际画面盒"：MENGYAN 现场是 2560×1600@200% 的窗口内画面区 1448×904。
+    // 验收口径：渲染面比例 = 编码帧比例，误差 <0.5%；装得下必须 1:1 不缩放。
+    const int viewW = 1448;
+    const int viewH = 904;
+
+    int wantFps = 60;
+    int encW = churnNW, encH = churnNH;
+    string lastAck = string.Empty;
 
     var targets = new (string Name, int W, int H, int Fps)[]
     {
@@ -538,8 +617,17 @@ if (mode == "churn")
         long prevFrame = t0;
         long firstDelay = -1, gapMax = 0;
 
-        if (t.W > 0) session.SendDisplayMode(t.W, t.H, follow: 0);
-        else session.SendQuality(t.Fps, 0);
+        if (t.W > 0)
+        {
+            session.SendDisplayMode(t.W, t.H, follow: 0);
+            encW = t.W;
+            encH = t.H;
+        }
+        else
+        {
+            wantFps = t.Fps;
+            session.SendQuality(t.Fps, 0);
+        }
 
         long winEnd = t0 + holdSec * 1000L;
         while (Ms() < winEnd)
@@ -557,8 +645,32 @@ if (mode == "churn")
 
         int during = Volatile.Read(ref pktCount) - before;
         int disc = disconnectCount - discStart;
-        lines.Add($"CHURN|{i + 1}|{t.Name}|firstFrame={firstDelay}ms|maxGapMs={gapMax}|frames={during}|disc={disc}|at={DateTime.Now:HH:mm:ss}");
-        Say($"#{i + 1} {t.Name}：首帧 {firstDelay}ms，最大帧间隔 {gapMax}ms，{holdSec}s 内 {during} 帧，累计断链 {disc}");
+
+        // 回执里报的"真实生效尺寸"优先（降级档会明确写"已切到 A×B"），用它算渲染面比例才对得上真画面。
+        while (modeAcks.TryDequeue(out string? ackTxt)) lastAck = ackTxt ?? string.Empty;
+        var m = System.Text.RegularExpressions.Regex.Match(lastAck, @"已切到\s*(\d+)×(\d+)");
+        if (m.Success
+            && int.TryParse(m.Groups[1].Value, out int ackW)
+            && int.TryParse(m.Groups[2].Value, out int ackH)
+            && ackW > 0 && ackH > 0)
+        {
+            encW = ackW;
+            encH = ackH;
+        }
+
+        var (renW, renH) = LanRemote.Shared.Video.RenderSizePolicy.FitInto(encW, encH, viewW, viewH);
+        double recvFps = holdSec > 0 ? during / (double)holdSec : 0;
+        double ratioSrc = encH > 0 ? (double)encW / encH : 0;
+        double ratioRen = renH > 0 ? (double)renW / renH : 0;
+        double ratioErr = ratioSrc > 0 ? Math.Abs(ratioRen - ratioSrc) / ratioSrc * 100 : 100;
+        bool fpsOk = Math.Abs(recvFps - wantFps) <= wantFps * 0.10;
+
+        lines.Add($"CHURN2|{i + 1}|{t.Name}|target={wantFps}fps|recv={(int)Math.Round(recvFps)}fps|fpsOk={fpsOk}"
+                  + $"|enc={encW}x{encH}|render={renW}x{renH}|ratioErr={ratioErr:F2}%|disc={disc}"
+                  + $"|firstFrame={firstDelay}ms|maxGapMs={gapMax}|ack={lastAck}|at={DateTime.Now:HH:mm:ss}");
+        Say($"#{i + 1} {t.Name}：目标 {wantFps}fps / 收包 {(int)Math.Round(recvFps)}fps（{(fpsOk ? "达标" : "不达标")}），"
+            + $"编码 {encW}×{encH} → 渲染 {renW}×{renH}（比例误差 {ratioErr:F2}%），首帧 {firstDelay}ms，"
+            + $"{(lastAck.Length > 0 ? $"回执：{lastAck}" : "回执：无")}");
         Flush();
     }
 

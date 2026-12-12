@@ -311,7 +311,17 @@ public static class VirtualScreen
                 TryExit(out string _);
             }, null, 25_000, Timeout.Infinite);
 
-            detail = $"桌面已搬到虚拟屏 {vddNow.DeviceName}，物理屏已断信号（{ccdDetail}）";
+            // 回执带"真实生效的模式 + 降级原因"：用户选的档位与驱动实际落下的不一致时，
+            // 界面必须能看到"已降级到 X"，而不是以为自己选的那档生效了。
+            int aw = 0, ah = 0;
+            bool haveActual = TryGetCurrentMode(vddNow.DeviceName, out aw, out ah);
+            string actualTxt = haveActual ? $"{aw}×{ah}" : "尺寸未知";
+            bool degraded = haveActual && width > 0 && (aw != width || ah != height);
+            string degradeTxt = degraded
+                ? $"，{(LastModeNote.Contains($"{aw}×{ah}", StringComparison.Ordinal) ? LastModeNote : $"已降级到 {aw}×{ah}（请求 {width}×{height}@{fps}）")}"
+                : string.Empty;
+
+            detail = $"桌面已搬到虚拟屏 {vddNow.DeviceName} {actualTxt}，物理屏已断信号（{ccdDetail}）{degradeTxt}";
             Log.Ok(detail);
             return true;
         }
@@ -341,8 +351,23 @@ public static class VirtualScreen
             }
 
             bool ok = ApplyMode(dev, width, height, fps);
+
+            // 回执必须报"真实生效的模式"，而不是"请求的档位"：把驱动实际落下的尺寸读回来，
+            // 与请求不一致就把降级原因一起带出去（界面写"已降级到 X"），绝不允许静默。
+            int aw = 0, ah = 0;
+            bool haveActual = ok && TryGetCurrentMode(dev, out aw, out ah);
+            if (!haveActual)
+            {
+                aw = width;
+                ah = height;
+            }
+
+            string actualTxt = $"{aw}×{ah}@{fps}";
+            bool degraded = aw != width || ah != height;
             detail = ok
-                ? $"超级屏 {dev} 已切到 {width}×{height}@{fps}"
+                ? $"超级屏 {dev} 已切到 {actualTxt}"
+                  + (degraded && LastModeNote.Length > 0 ? $"，{LastModeNote}" : string.Empty)
+                  + (degraded && LastModeNote.Length == 0 ? $"（已降级到 {aw}×{ah}，驱动没有 {width}×{height} 这一档）" : string.Empty)
                 : $"超级屏 {dev} 切 {width}×{height}@{fps} 失败";
 
             if (ok)
@@ -846,8 +871,39 @@ public static class VirtualScreen
 
         Log.Info($"虚拟屏模式：{deviceName} → {target.dmPelsWidth}×{target.dmPelsHeight}@{target.dmDisplayFrequency}"
                  + ratioNote + $" rc={rc}");
+
+        // 把"真实落下的模式"与降级说明记下来，供上层（TryEnter / ApplyActiveMode → 回执）
+        // 如实汇报。档位名和生效模式不一致时绝不许静默——用户就是被"选了 3440×1440、实际还是别的"
+        // 坑过一次，所以这条必须一路传到控制端界面上。
+        LastModeWidth = (int)target.dmPelsWidth;
+        LastModeHeight = (int)target.dmPelsHeight;
+        LastModeHz = (int)target.dmDisplayFrequency;
+        if (pick.Degraded)
+        {
+            LastModeNote = $"已降级到 {target.dmPelsWidth}×{target.dmPelsHeight}@{target.dmDisplayFrequency}"
+                           + $"（请求 {wantW}×{wantH}@{wantFps}，{pick.Reason}）";
+        }
+        else if (ratioChanged)
+        {
+            LastModeNote = $"已降级到 {target.dmPelsWidth}×{target.dmPelsHeight}（{ratioNote}）";
+        }
+        else
+        {
+            LastModeNote = string.Empty;
+        }
+
         return rc == 0;
     }
+
+    /// <summary>最近一次 ApplyMode 真正落下的模式与降级说明（0 = 还没套过）。</summary>
+    public static int LastModeWidth { get; private set; }
+
+    public static int LastModeHeight { get; private set; }
+
+    public static int LastModeHz { get; private set; }
+
+    /// <summary>非空表示"请求档位没套上、已降级"，文字直接写进回执给用户看。</summary>
+    public static string LastModeNote { get; private set; } = string.Empty;
 
     /// <summary>读当前模式宽高（只比宽高：频率由 ApplyMode 的阶梯自己兜底）。</summary>
     private static bool TryGetCurrentMode(string deviceName, out int width, out int height)

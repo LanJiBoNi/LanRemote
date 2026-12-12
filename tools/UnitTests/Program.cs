@@ -351,6 +351,37 @@ Check("GameViewer 虚拟显示 → 不是虚拟屏",
 Check("裸 Virtual Display（不是 Driver 命名）→ 不是虚拟屏",
     !VirtualScreenMatcher.IsVirtual(@"\\DISPLAY\VDX01\5&2b1e0d3e&0&UID201", "Virtual Display"));
 
+// ───────────────── 渲染面等比 letterbox（RenderSizePolicy.FitInto） ─────────────────
+// 现场坏法：编码 2560×1440 的帧被宽高各自 Math.Min 夹进 1448×904 的窗口盒，
+// 渲染面变成 1448×904（16:9 → 16:10），用户看到的就是"改分辨率变成拉宽高比"。
+// 下面这些契约锁住"渲染面比例 = 编码帧比例（误差 <0.5%）"和"装得下就 1:1"。
+
+Console.WriteLine("RenderSizePolicy.FitInto");
+
+void CheckFit(string name, int fw, int fh, int aw, int ah, int expectW, int expectH)
+{
+    var (w, h) = RenderSizePolicy.FitInto(fw, fh, aw, ah);
+    double srcRatio = (double)fw / fh;
+    double fitRatio = h > 0 ? (double)w / h : 0;
+    double err = fitRatio > 0 ? Math.Abs(fitRatio - srcRatio) / srcRatio * 100 : 100;
+    bool ok = w == expectW && h == expectH && err < 0.5 && w <= aw && h <= ah;
+    Check($"{name}：{fw}×{fh} → {w}×{h}（比例误差 {err:F2}%）", ok,
+        $"期望 {expectW}×{expectH}，实际 {w}×{h}，误差 {err:F2}%");
+}
+
+// 装不下：按同一个 k 等比缩，装得下的那一维留黑边（不得逐轴夹）
+CheckFit("2560×1440 装进 1448×904 窗口盒", 2560, 1440, 1448, 904, 1448, 814);
+CheckFit("3440×1440 装进 1448×904 窗口盒", 3440, 1440, 1448, 904, 1448, 606);
+CheckFit("3840×2160 装进 1448×904 窗口盒", 3840, 2160, 1448, 904, 1448, 814);
+CheckFit("2560×1600 原生装进 1448×904 窗口盒", 2560, 1600, 1448, 904, 1446, 904);
+
+// 装得下：1:1 不缩放（清晰度靠这一条，二次缩放会把细字糊掉）
+Check("2560×1440 装进 2560×1600 → 1:1", RenderSizePolicy.FitInto(2560, 1440, 2560, 1600) == (2560, 1440));
+Check("1920×1080 装进 2560×1600 → 1:1", RenderSizePolicy.FitInto(1920, 1080, 2560, 1600) == (1920, 1080));
+
+// 画面区域还没布局出来：先按 1:1，别算出 0 宽
+Check("画面区域未就绪（0×0）→ 保持原尺寸", RenderSizePolicy.FitInto(2560, 1440, 0, 0) == (2560, 1440));
+
 Console.WriteLine();
 Console.WriteLine(failed == 0 ? "全部通过" : $"失败 {failed} 项");
 return failed;
