@@ -17,6 +17,7 @@ public sealed class ClientSession : IDisposable
     private Thread? _pingThread;
     private Thread? _videoThread;
     private volatile bool _running;
+    private readonly InputPressTracker _tracker = new();
     private long _latencyMs = -1;
 
     // 最近一次收到被控端任何报文的时刻。用来区分"链路真的断了"和"画面本来就静止"：
@@ -172,6 +173,7 @@ public sealed class ClientSession : IDisposable
             _conn = new FramedConnection(stream, ack.Encrypted && requestEncryption ? sessionKey : null);
             client.ReceiveTimeout = 20_000;
             _running = true;
+            SessionPanicRegistry.Add(this);
             HostName = ack.HostName;
 
             Interlocked.Exchange(ref _latencyMs, -1);
@@ -458,10 +460,19 @@ public sealed class ClientSession : IDisposable
             ClientTicksMs = Environment.TickCount64,
             Normalized = evt.Normalized,
         };
-        _conn?.TryWrite(MessageType.InputMouse, stamped.Serialize());
+        bool sent = _conn?.TryWrite(MessageType.InputMouse, stamped.Serialize()) == true;
+        if (sent && evt.Action is MouseAction.Down or MouseAction.Up)
+        {
+            _tracker.TrackMouse(evt.Button, evt.Action == MouseAction.Down);
+        }
     }
 
-    public void SendKey(KeyEvent evt) => _conn?.TryWrite(MessageType.InputKey, Stamp(evt).Serialize());
+    public void SendKey(KeyEvent evt)
+    {
+        var stamped = Stamp(evt);
+        bool sent = _conn?.TryWrite(MessageType.InputKey, stamped.Serialize()) == true;
+        if (sent) _tracker.TrackKey(evt.ScanCode, evt.Extended, evt.Down);
+    }
 
     /// <summary>给输入事件配上序号和发送时刻，被控端注入后回执，用来自证"每一次都到了、且不慢"。</summary>
     public MouseEvent Stamp(MouseEvent evt) => new()
@@ -593,8 +604,48 @@ public sealed class ClientSession : IDisposable
 
     private int _lastKbps;
 
+    /// <summary>
+    /// panic-release：关连接之前，把本端还按着的键、鼠标三键全部补一条 up 出去。
+    /// 顺序硬规则：必须在 <see cref="Cleanup"/> / 关 socket 之前调用——
+    /// 先关连接等于把释放消息扔进已关闭的管道，远端就会留粘键 / 粘鼠标。
+    /// 键盘快照取走后只补一次；鼠标三键全量补 up（X/Y=-1 不动光标），被控端对冗余 up 幂等。
+    /// </summary>
+    public void PanicReleaseInputs()
+    {
+        var conn = _conn;
+        if (conn == null) return;
+
+        foreach (var (scan, ext) in _tracker.DrainKeys())
+        {
+            try
+            {
+                conn.TryWrite(MessageType.InputKey,
+                    Stamp(new KeyEvent { Down = false, ScanCode = scan, Extended = ext }).Serialize());
+            }
+            catch { /* 释放路径：连接可能正在断，忽略 */ }
+        }
+
+        foreach (var button in new[] { MouseButton.Left, MouseButton.Right, MouseButton.Middle })
+        {
+            try
+            {
+                conn.TryWrite(MessageType.InputMouse, new MouseEvent
+                {
+                    Action = MouseAction.Up,
+                    Button = button,
+                    X = -1,
+                    Y = -1,
+                }.Serialize());
+            }
+            catch { /* 释放路径：连接可能正在断，忽略 */ }
+        }
+
+        _tracker.DrainMouse();
+    }
+
     private void Cleanup()
     {
+        SessionPanicRegistry.Remove(this);
         _running = false;
         try { _conn?.Dispose(); } catch { /* 忽略 */ }
         _conn = null;
@@ -605,6 +656,9 @@ public sealed class ClientSession : IDisposable
 
     public void Dispose()
     {
+        // 先把还按着的输入补 up 出去，再发 Bye、最后才拆连接。
+        try { PanicReleaseInputs(); } catch { /* 忽略 */ }
+
         try
         {
             _conn?.TryWrite(MessageType.Bye, ReadOnlySpan<byte>.Empty);

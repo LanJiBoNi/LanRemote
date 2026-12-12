@@ -150,12 +150,13 @@ public static class AgentEntry
             var monitors = Monitors.Enumerate();
             var ffmpegPath = Ffmpeg.Locate(options.FfmpegPath);
 
-            // P0-B：进程一起来先把上一轮遗留的 ffmpeg 孤儿清掉（只清"父进程 = 自己"的）。
+            // P0-B：进程一起来先把上一轮遗留的 ffmpeg 孤儿清掉。
             // 现场证据：服务名下挂了 9 个 ffmpeg（201MB×4 / 380MB / 45MB / 42MB / 17MB / 16MB，CPU 全 0），
             // 普通权限清不掉，还握着 DXGI 复制会话——不清就轮到新管道起流慢、只剩 10fps。
+            // 两档判定：父==自己（本轮泄漏）＋ 父已消失且 exe 路径==我们的 ffmpeg（历史孤儿）。
             try
             {
-                int swept = ChildProcessJob.SweepOrphans();
+                int swept = ChildProcessJob.SweepOrphans(ffmpegPath);
                 if (swept > 0) Log.Ok($"启动自检：回收 {swept} 个遗留 ffmpeg 子进程");
             }
             catch (Exception ex)

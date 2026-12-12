@@ -209,10 +209,12 @@ public static class AgentService
 
         // P0-B：服务启动这一路径也要清孤儿 ffmpeg。
         // 服务被 Stop/重启时上一轮的 worker 与 ffmpeg 可能还在（强杀不触发任何收尾），
-        // 这里按"父进程 = 自己"扫一遍，不清的话它们会一直握着 DXGI 复制会话。
+        // 不清的话它们会一直握着 DXGI 复制会话。
+        // 服务是 SYSTEM：能读别的进程的 MainModule，所以"父已消失 + exe 是我们的 ffmpeg"这一档在这里才真正生效。
         try
         {
-            int swept = ChildProcessJob.SweepOrphans();
+            string? ffmpeg = FfmpegLocator.Locate(null);
+            int swept = ChildProcessJob.SweepOrphans(ffmpeg);
             if (swept > 0) Log.Ok($"服务启动自检：回收 {swept} 个遗留 ffmpeg");
         }
         catch (Exception ex)

@@ -213,9 +213,12 @@ public static class VirtualScreen
             // 2026-12-12 真机修正：这一步必须排在"挂回桌面"之前——ChangeDisplaySettingsEx 会把该适配器的
             // 源模式登记进 CCD 数据库，摘出桌面的虚拟屏（.DISPLAY123 已连接=False）查回来一条源模式都没有，
             // 后置执行时 ActivateVirtual 只能报"没有可用的源模式条目"；前置后才有条目可补正。
+            bool modeApplied = false;
+            int appliedW = 0, appliedH = 0;
             if (width > 0 && height > 0)
             {
                 ApplyMode(vdd.DeviceName, width, height, fps);
+                modeApplied = TryGetCurrentMode(vdd.DeviceName, out appliedW, out appliedH);
             }
 
             // 虚拟屏必须先挂在桌面上，才谈得上"只留它"。之前执行过 DisplaySwitch /internal
@@ -252,8 +255,15 @@ public static class VirtualScreen
                 all = Enumerate();
                 vdd = FindVirtual(all) ?? vdd;
 
-                // 挂回桌面后系统会给它一个自己的默认模式（实测 2194×1234），必须再套一次用户要的那档。
-                if (width > 0 && height > 0)
+                // 挂回桌面后系统会给它一个自己的默认模式（实测 2194×1234），这时必须再套一次用户要的那档。
+                // 但"挂回"这条分支只有在虚拟屏掉出拓扑时才走；如果挂回后模式没有被系统改掉（还是上面第 216 行
+                // 那次套出来的尺寸），就不用白套第二遍——一次 ApplyMode 实测 200–400ms，白套一次就是
+                // "切一档多三四百毫秒"。注意只比 ApplyMode 实际落下的尺寸（可能已降级），不能拿请求尺寸比，
+                // 否则降级档每次都会被判成"没套上"而再套一次。
+                int curW = 0, curH = 0;
+                bool unchanged = modeApplied && TryGetCurrentMode(vdd.DeviceName, out curW, out curH)
+                                 && curW == appliedW && curH == appliedH;
+                if (width > 0 && height > 0 && !unchanged)
                 {
                     ApplyMode(vdd.DeviceName, width, height, fps);
                 }
@@ -837,6 +847,18 @@ public static class VirtualScreen
         Log.Info($"虚拟屏模式：{deviceName} → {target.dmPelsWidth}×{target.dmPelsHeight}@{target.dmDisplayFrequency}"
                  + ratioNote + $" rc={rc}");
         return rc == 0;
+    }
+
+    /// <summary>读当前模式宽高（只比宽高：频率由 ApplyMode 的阶梯自己兜底）。</summary>
+    private static bool TryGetCurrentMode(string deviceName, out int width, out int height)
+    {
+        width = 0;
+        height = 0;
+        var cur = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
+        if (!EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, ref cur)) return false;
+        width = (int)cur.dmPelsWidth;
+        height = (int)cur.dmPelsHeight;
+        return true;
     }
 
     private static bool IsOnDesktop(List<Display> all, string deviceName)

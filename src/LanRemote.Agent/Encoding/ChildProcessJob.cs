@@ -153,15 +153,31 @@ public static class ChildProcessJob
     }
 
     /// <summary>
-    /// 扫掉"父进程是自己"的遗留 ffmpeg（服务启动 / 会话收尾时调用）。
-    /// 按父 pid 判定，不按进程名猜——别人的 ffmpeg 一根手指都不碰。
+    /// 扫掉遗留的 ffmpeg（服务启动 / 会话收尾时调用）。
+    ///
+    /// 判定分两档，都不靠"进程名叫 ffmpeg"这种猜法：
+    ///   1) 父进程 == 自己：这一轮泄漏的（管道重建时掉队的），直接收；
+    ///   2) 父进程已经不存在（父 pid 不在存活表里）：上一轮服务重启后掉下来的真孤儿。
+    ///      这一档额外要求"可执行文件路径 == 我们自己的 ffmpeg"，别人的 ffmpeg 一根手指都不碰。
+    ///      （2026-12-12 现场：服务名下挂着 9 个 ffmpeg，服务重启后它们的父 pid 早已消失，
+    ///       只按"父进程==自己"扫是扫不到的——这正是上一轮"重启也没清干净"的原因。）
     /// </summary>
+    /// <param name="ffmpegPath">我们自己的 ffmpeg 路径：第二档要拿它做身份校验，null 则第二档不启用</param>
     /// <param name="keepPids">本轮仍在用的 ffmpeg pid（不收）</param>
     /// <param name="waitMs">每个进程等它退出的上限</param>
-    public static int SweepOrphans(IReadOnlyCollection<int>? keepPids = null, int waitMs = 2500)
+    public static int SweepOrphans(string? ffmpegPath = null, IReadOnlyCollection<int>? keepPids = null, int waitMs = 2500)
     {
+        // 没显式给路径就按默认查找规则定位；第二档的"身份校验"必须有路径才开，宁可少清也不误伤
+
         int me = Environment.ProcessId;
         var parents = ParentMap();
+        var live = new HashSet<uint>(parents.Keys);
+        string? selfFfmpeg = null;
+        if (!string.IsNullOrWhiteSpace(ffmpegPath))
+        {
+            try { selfFfmpeg = Path.GetFullPath(ffmpegPath); } catch { selfFfmpeg = null; }
+        }
+
         int killed = 0;
         var details = new List<string>();
 
@@ -172,8 +188,29 @@ public static class ChildProcessJob
                 int pid = proc.Id;
                 if (keepPids != null && keepPids.Contains(pid)) continue;
 
-                int parent = parents.TryGetValue((uint)pid, out uint p) ? (int)p : -1;
-                if (parent != me) continue;
+                uint parent = parents.TryGetValue((uint)pid, out uint p) ? p : 0;
+                bool childOfMine = parent == (uint)me;
+
+                // 第二档：父进程已消失 → 真孤儿；再用 exe 路径确认"这是我们的 ffmpeg"
+                if (!childOfMine)
+                {
+                    if (parent != 0 && live.Contains(parent)) continue;   // 别人名下的活进程，不碰
+                    if (selfFfmpeg == null) continue;
+                    string? exePath = null;
+                    try { exePath = proc.MainModule?.FileName; } catch { exePath = null; }
+                    if (exePath == null) continue;
+                    try
+                    {
+                        if (!string.Equals(Path.GetFullPath(exePath), selfFfmpeg, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    details.Add($"pid={pid} 父进程 {parent} 已消失（孤儿）");
+                }
 
                 proc.Kill(entireProcessTree: true);
                 if (!proc.WaitForExit(waitMs))
@@ -183,7 +220,7 @@ public static class ChildProcessJob
                 }
 
                 killed++;
-                details.Add($"pid={pid}");
+                if (childOfMine) details.Add($"pid={pid}");
             }
             catch (Exception ex)
             {

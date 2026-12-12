@@ -1,0 +1,10 @@
+D:\Program Files\DouBao\yuankong\LanRemote\src\LanRemote.Agent\AgentSession.cs(81,17): warning CS0169: 从不使用字段“AgentSession._stallSeconds” [D:\Program Files\DouBao\yuankong\LanRemote\src\LanRemote.Agent\LanRemote.Agent.csproj]
+D:\Program Files\DouBao\yuankong\LanRemote\src\LanRemote.Agent\AgentSession.cs(82,17): warning CS0169: 从不使用字段“AgentSession._stallHeals” [D:\Program Files\DouBao\yuankong\LanRemote\src\LanRemote.Agent\LanRemote.Agent.csproj]
+[    54ms] HelloAck: status=Ok app=1.1.1 codec=H265 fps=60 加密=True 缩放=200%
+[    57ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[    78ms] 发送 InstallUpdate（被控端从 recv 里挑最新的包原地替换自己）…
+[   512ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[   525ms] ControlAck: action=InstallUpdate ok=True 正在用 LanRemote.Agent.exe（64 MB）替换并重启服务
+[  2097ms] **断链** 被控端已断开连接
+[  4088ms] 等待被控端重启回来…
+[  7960ms] 被控端已回来：app=1.1.1 fps=60 屏数=1

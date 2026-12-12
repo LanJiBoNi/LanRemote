@@ -571,7 +571,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private void ReleaseRemoteKeys()
     {
         var session = _session;
-        if (session is not { IsConnected: true } || _fwdKeys.Count == 0)
+        if (session is not { IsConnected: true })
         {
             _fwdKeys.Clear();
             return;
@@ -583,6 +583,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
             catch { /* 断开路径，忽略 */ }
         }
         _fwdKeys.Clear();
+
+        // 鼠标三键不在 _fwdKeys 里：交给会话记账表统一补 up（含拖拽残留的左/右/中键）。
+        session.PanicReleaseInputs();
     }
 
     /// <summary>
@@ -816,6 +819,12 @@ public sealed partial class MainWindow : Window, IVideoSurface
         };
 
         SourceInitialized += (_, _) => { ApplyBorderlessStyles(); ApplyDarkTitleBar(); InitHotkey(); };
+
+        // 进程级兜底钩子：崩溃 / 正常退出 / Ctrl+C 等窗口事件到不了的路径，
+        // 让还活着的会话把按着的键和鼠标三键补 up。钩子随进程终点回收，不反注册。
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => SessionPanicRegistry.PanicReleaseAll();
+        AppDomain.CurrentDomain.UnhandledException += (_, _) => SessionPanicRegistry.PanicReleaseAll();
+        Console.CancelKeyPress += (_, _) => SessionPanicRegistry.PanicReleaseAll();
 
         // 窗口一失焦就把"按着没抬"的键全部补齐：用户切出去时不会有 key-up 事件，
         // 远端与本机都会留下幽灵按住状态。
@@ -1094,6 +1103,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
     {
         if (_inputReleased) return;
 
+        ReleaseRemoteKeys();
         ReleaseButtons();
         _inputReleased = true;
         _stage.ReleaseMouseCapture();

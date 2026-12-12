@@ -699,7 +699,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         }
     }
 
-    private void CleanupProcess(Process proc)
+    private void CleanupProcess(Process proc, bool force = false)
     {
         try
         {
@@ -708,8 +708,8 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 // 1) 先体面：关 stdin，ffmpeg 读到 EOF 会把缓冲刷完自己退出
                 try { proc.StandardInput.BaseStream.Close(); } catch { /* 忽略 */ }
 
-                // 2) 1.5 秒还赖着就强杀
-                if (!proc.WaitForExit(1500))
+                // 2) 1.5 秒还赖着就强杀；force=true 时跳过这 1.5 秒（见 CleanupProcess 的调用方注释）
+                if (force || !proc.WaitForExit(force ? 150 : 1500))
                 {
                     try { proc.Kill(entireProcessTree: true); } catch { /* 忽略 */ }
 
@@ -745,7 +745,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         _stdin = null;
     }
 
-    private void StopProcessLocked()
+    private void StopProcessLocked(bool force = false)
     {
         _running = false;
         var proc = _proc;
@@ -753,7 +753,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         _stdin = null;
 
         try { stdin?.Close(); } catch { /* 忽略 */ }
-        if (proc != null) CleanupProcess(proc);
+        if (proc != null) CleanupProcess(proc, force);
 
         _stdoutThread?.Join(300);
         _stderrThread?.Join(300);
@@ -761,6 +761,25 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         _stderrThread = null;
 
         DrainStderrIfAny();
+    }
+
+    /// <summary>
+    /// 不等体面退出、直接收掉编码进程。只用在"这条管道马上要被替换掉、最后一帧没人再等"的场景
+    /// （切档拆旧管道、切完收旧管道）：ddagrab 在抓屏时不理会 stdin EOF，默认的 1.5 秒优雅等待
+    /// 每档白等 1.5 秒，凑成了用户看到的"切一下卡三秒"。画面由控制端保帧兜住，丢下的半帧不影响。
+    /// </summary>
+    public void DisposeImmediate()
+    {
+        lock (_gate)
+        {
+            StopProcessLocked(force: true);
+
+            if (_job != IntPtr.Zero)
+            {
+                ChildProcessJob.Release(_job);
+                _job = IntPtr.Zero;
+            }
+        }
     }
 
     public void Dispose()

@@ -491,6 +491,107 @@ if (mode == "follow")
     return 0;
 }
 
+if (mode == "churn")
+{
+    // 用法：CloseoutCheck churn <host> <port> <token> <cycles=10> [holdSec=6]
+    // 连切回归（P0-A 切档不黑屏 + P0-B ffmpeg 不泄漏 + P1-D 超级屏阶梯）：
+    // 单条会话里连切 N 次，分辨率档与帧率档交替；每次记「命令→首帧」耗时与窗口内最大帧间隔。
+    // 每行都带 at=时间戳，另一侧可据此对齐采样 ffmpeg 进程数（验收口径：任何时刻 ≤1）。
+    int cycles = args.Length > 4 ? int.Parse(args[4]) : 10;
+    int holdSec = args.Length > 5 ? int.Parse(args[5]) : 6;
+    if (ack == null || ack.Monitors.Count == 0) { Say("没拿到显示器信息"); return 1; }
+    var churnMon = ack.Monitors[Math.Clamp(ack.ActiveMonitor, 0, ack.Monitors.Count - 1)];
+    int churnNW = churnMon.Width, churnNH = churnMon.Height;
+
+    long lastPkt = 0;
+    int pktCount = 0;
+    session.VideoHandler = p =>
+    {
+        Interlocked.Increment(ref pktCount);
+        Interlocked.Exchange(ref lastPkt, Ms());
+    };
+
+    session.SendQuality(60, 0);
+    Thread.Sleep(4000);
+    Say($"churn：原生 {churnNW}x{churnNH}，cycles={cycles}，hold={holdSec}s，起点 60fps");
+
+    var targets = new (string Name, int W, int H, int Fps)[]
+    {
+        ("超级屏 3440x1440", 3440, 1440, 60),
+        ("帧率 90", 0, 0, 90),
+        ("4K 3840x2160", 3840, 2160, 60),
+        ("帧率 60", 0, 0, 60),
+        ("5K 5120x2880", 5120, 2880, 60),
+        ("超宽 2560x1080", 2560, 1080, 60),
+        ("8K 7680x4320", 7680, 4320, 60),
+        ("1080p 1920x1080", 1920, 1080, 60),
+        ($"原生 {churnNW}x{churnNH}", churnNW, churnNH, 60),
+        ("帧率 120", 0, 0, 120),
+    };
+
+    int discStart = disconnectCount;
+    for (int i = 0; i < cycles; i++)
+    {
+        var t = targets[i % targets.Length];
+        int before = Volatile.Read(ref pktCount);
+        long t0 = Ms();
+        long prevFrame = t0;
+        long firstDelay = -1, gapMax = 0;
+
+        if (t.W > 0) session.SendDisplayMode(t.W, t.H, follow: 0);
+        else session.SendQuality(t.Fps, 0);
+
+        long winEnd = t0 + holdSec * 1000L;
+        while (Ms() < winEnd)
+        {
+            long cur = Volatile.Read(ref lastPkt);
+            if (cur > prevFrame)
+            {
+                if (firstDelay < 0) firstDelay = cur - t0;
+                long gap = cur - prevFrame;
+                if (gap > gapMax) gapMax = gap;
+                prevFrame = cur;
+            }
+            Thread.Sleep(2);
+        }
+
+        int during = Volatile.Read(ref pktCount) - before;
+        int disc = disconnectCount - discStart;
+        lines.Add($"CHURN|{i + 1}|{t.Name}|firstFrame={firstDelay}ms|maxGapMs={gapMax}|frames={during}|disc={disc}|at={DateTime.Now:HH:mm:ss}");
+        Say($"#{i + 1} {t.Name}：首帧 {firstDelay}ms，最大帧间隔 {gapMax}ms，{holdSec}s 内 {during} 帧，累计断链 {disc}");
+        Flush();
+    }
+
+    session.SendDisplayMode(churnNW, churnNH, follow: 0);
+    Thread.Sleep(4000);
+    session.SendQuality(60, 0);
+    Thread.Sleep(1500);
+    session.Dispose();
+    Say("churn 结束（体面断开，未注入任何输入）");
+    return 0;
+}
+
+if (mode == "keys")
+{
+    // 用法：CloseoutCheck keys <host> <port> <token> [holdMs=900]
+    // P0-4 被控端侧看门狗用例：按下 Ctrl+Shift（两个修饰键，不碰游戏里的字母键）之后
+    // 进程直接硬退出——不 Dispose、不发 Bye、不补任何 key-up，等价于"控制端崩了/被任务管理器杀了"。
+    // 期望：被控端 4 秒内发现断链且 PressedInputCount>0 → ReleaseAllInputs，日志打 [WRN] 断链释放。
+    int holdMs = args.Length > 4 ? int.Parse(args[4]) : 900;
+    if (ack == null) { Say("没握手成功"); return 1; }
+
+    session.SendQuality(60, 0);
+    Thread.Sleep(3000);
+
+    session.SendKey(new KeyEvent { Down = true, ScanCode = 0x1D, Extended = false }); // Ctrl
+    session.SendKey(new KeyEvent { Down = true, ScanCode = 0x2A, Extended = false }); // Shift
+    Say($"已按下 Ctrl(0x1D)+Shift(0x2A)，未释放；{holdMs}ms 后硬退出（不发 key-up、不发 Bye）");
+    Thread.Sleep(holdMs);
+    Console.Out.Flush();
+    Environment.Exit(7); // 直接结束进程：socket 走 FIN 关闭，控制端一侧什么"善后"都没跑
+    return 0;
+}
+
 if (mode == "push")
 {
     // 用法：CloseoutCheck push <host> <port> <token> <本地exe路径>
