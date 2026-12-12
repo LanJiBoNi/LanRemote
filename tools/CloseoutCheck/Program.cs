@@ -188,6 +188,178 @@ if (mode == "dump")
     return 0;
 }
 
+if (mode == "cell")
+{
+    // ── 单格矩阵采集（测试工装；产品代码零改动）──
+    // 用法：cell <host> <port> <token> <fps> <resW> <resH> <nativeW> <nativeH> [steadySec] [baseSec]
+    // 流程：连上（Hello.MaxFps=fps）→ 发原生档做 baseline → 发目标档 → 两个记录各按窗口采样 →
+    //       体面断开。全程不注入任何键鼠事件。
+    int fpsTier = args.Length > 4 ? int.Parse(args[4]) : 60;
+    int resW = args.Length > 5 ? int.Parse(args[5]) : 0;
+    int resH = args.Length > 6 ? int.Parse(args[6]) : 0;
+    int steadySec = args.Length > 9 ? int.Parse(args[9]) : 20;
+    int baseSec = args.Length > 10 ? int.Parse(args[10]) : 8;
+
+    string ffmpeg = FfmpegLocator.Locate(null) ?? string.Empty;
+    var surf = new CellSurface();
+    var pl = new VideoPipeline(surf, ffmpeg);
+    pl.NeedKeyframe = () => session.RequestKeyframe();
+    long pktCount = 0, pktTicks = 0;
+    StatsMessage? lastStats = null;
+
+    bool ok = session.Connect(host, port, token, monitorIndex: 0, maxFps: fpsTier, clipboardSync: false, requestEncryption: true);
+    if (!ok) { Say("连接失败"); return 1; }
+    session.VideoHandler = p =>
+    {
+        Interlocked.Increment(ref pktCount);
+        Interlocked.Exchange(ref pktTicks, Environment.TickCount64);
+        pl.Feed(p);
+    };
+    session.StatsUpdated += s => lastStats = s;
+    session.DisplayInfoReceived += d =>
+    {
+        if (d.Monitors.Count == 0) return;
+        var m = d.Monitors[Math.Clamp(d.ActiveMonitor, 0, d.Monitors.Count - 1)];
+        if (m.Width > 0) pl.Start(m.Width, m.Height, ack!.Codec, m.Width, m.Height, false);
+    };
+
+    int nW = args.Length > 7 ? int.Parse(args[7]) : (ack!.Monitors[ack.ActiveMonitor].Width);
+    int nH = args.Length > 8 ? int.Parse(args[8]) : (ack!.Monitors[ack.ActiveMonitor].Height);
+    pl.Start(nW, nH, ack!.Codec, nW, nH, false);
+    Say($"cell fps档={fpsTier} 目标={resW}x{resH} 原生={nW}x{nH} codec={ack.Codec} ffmpeg={(ffmpeg.Length > 0 ? "有" : "缺")}");
+
+    // CPU 口子：本进程 + 本次会话起出来的 ffmpeg 子进程，都按"单核百分比"算
+    // 用 pid→CPU 快照做差：中途退出的 ffmpeg 不会被算成"负占用"
+    HashSet<int> PfxPids() => Process.GetProcessesByName("ffmpeg").Select(p => { int id = p.Id; p.Dispose(); return id; }).ToHashSet();
+    Dictionary<int, double> CpuSnapshot(HashSet<int> pids)
+    {
+        var d = new Dictionary<int, double>();
+        using (var self = Process.GetCurrentProcess()) d[self.Id] = self.TotalProcessorTime.TotalMilliseconds;
+        foreach (int id in pids)
+        {
+            double v = 0;
+            try { using var p = Process.GetProcessById(id); v = p.TotalProcessorTime.TotalMilliseconds; }
+            catch { }
+            d[id] = v;
+        }
+        return d;
+    }
+    double CpuDelta(Dictionary<int, double> snap)
+    {
+        double total = 0;
+        foreach (var kv in snap)
+        {
+            double now = kv.Value;
+            try { using var p = Process.GetProcessById(kv.Key); now = p.TotalProcessorTime.TotalMilliseconds; }
+            catch { now = kv.Value; }   // 已退出：按基线算，增量 0
+            total += Math.Max(0, now - kv.Value);
+        }
+        return total;
+    }
+
+    CellRec Measure(string name, Action? send, int seconds)
+    {
+        session.TakeDroppedOldest(); session.TakeDroppedResync();
+        pl.TakeDroppedLate();
+        long f0 = Interlocked.Read(ref surf.Frames);
+        int disc0 = disconnectCount;
+        long cmdTick = Environment.TickCount64;
+        surf.CmdTick = cmdTick;
+        surf.FirstNewTicks = 0;
+        send?.Invoke();
+
+        // 首帧耗时：命令发出 → 第一帧"新画面"解码出图（用帧的 pts ≥ 命令时刻判，避免把旧尺寸的帧算进来）
+        long firstMs = -1;
+        long deadline = Ms() + 30000;
+        while (Ms() < deadline)
+        {
+            long fn = Interlocked.Read(ref surf.FirstNewTicks);
+            if (fn != 0) { firstMs = fn - cmdTick; break; }
+            if (send == null && Interlocked.Read(ref surf.Frames) > f0) { firstMs = 0; break; }
+            Thread.Sleep(5);
+        }
+        // 稳态窗口从"首帧出图"起算：切档那 1~3 秒是空窗，算进去会把稳态帧率稀释掉
+        long tFirst = Ms();
+        var pids = PfxPids();
+        var cpuSnap = CpuSnapshot(pids);
+        long pBase = Interlocked.Read(ref pktCount), fBase = Interlocked.Read(ref surf.Frames);
+        session.TakeDroppedOldest(); session.TakeDroppedResync(); pl.TakeDroppedLate();
+
+        // 逐秒序列：看得出"一直慢"还是"先慢后恢复"
+        var series = new List<double[]>();
+        long pPrev = pBase, fPrev = fBase, tPrev = tFirst;
+        while (Ms() < tFirst + seconds * 1000L)
+        {
+            Thread.Sleep(1000);
+            long pn = Interlocked.Read(ref pktCount), fn = Interlocked.Read(ref surf.Frames);
+            long tn = Ms();
+            double dt = Math.Max(1, tn - tPrev) / 1000.0;
+            series.Add(new double[] { (fn - fPrev) / dt, (pn - pPrev) / dt });
+            pPrev = pn; fPrev = fn; tPrev = tn;
+        }
+        long p1 = Interlocked.Read(ref pktCount), f1 = Interlocked.Read(ref surf.Frames);
+        double cpu1 = CpuDelta(cpuSnap);
+        long elapsed = Math.Max(1, Ms() - tFirst);
+
+        // 稳态 = 后一半的均值（前一半留给解码器/编码器爬坡）
+        int skip = series.Count / 2;
+        var tail = series.Skip(skip).ToList();
+        double steadyDec = tail.Count > 0 ? tail.Average(s => s[0]) : 0;
+        double steadyPkt = tail.Count > 0 ? tail.Average(s => s[1]) : 0;
+
+        var r = new CellRec
+        {
+            Name = name,
+            FirstFrameMs = (int)firstMs,
+            PktPerSec = steadyPkt,
+            DecFps = steadyDec,
+            PktAvg = (p1 - pBase) * 1000.0 / elapsed,
+            DecAvg = (f1 - fBase) * 1000.0 / elapsed,
+            DropOldest = session.TakeDroppedOldest(),
+            DropResync = session.TakeDroppedResync(),
+            DropLate = pl.TakeDroppedLate(),
+            Disconnects = disconnectCount - disc0,
+            AgentFps = lastStats?.Fps ?? -1,
+            AgentQueue = lastStats?.QueuedFrames ?? -1,
+            AgentKbps = lastStats?.BitrateKbps ?? -1,
+            WindowMs = (int)elapsed,
+            CpuPct = Math.Round(Math.Max(0, cpu1) / elapsed * 100.0, 1),
+            Series = string.Join(",", series.Select(s => $"{(int)Math.Round(s[0])}/{(int)Math.Round(s[1])}")),
+        };
+        var s3 = pl.PerfS3.TakeWindow();
+        var s4 = pl.PerfS4.TakeWindow();
+        r.S3Ms = s3.TextMs;
+        r.S4Ms = s4.TextMs;
+        r.SizeW = surf.SizeW; r.SizeH = surf.SizeH;
+        Console.WriteLine($"CELL|at={DateTime.Now:HH:mm:ss}|" + r.ToLine(fpsTier, resW == 0 ? nW : resW, resH == 0 ? nH : resH));
+        Console.Out.Flush();
+        return r;
+    }
+
+    Measure("base", () => session.SendDisplayMode(nW, nH), baseSec);
+    if (resW > 0 && resH > 0 && (resW != nW || resH != nH))
+    {
+        session.SendQuality(fpsTier, 0);
+        Measure("target", () => session.SendDisplayMode(resW, resH), steadySec);
+    }
+    else
+    {
+        session.SendQuality(fpsTier, 0);
+        Measure("target", null, steadySec);
+    }
+
+    // 体面收尾：先把桌面交回原生，再断开会话（不发任何键鼠）
+    if (resW > 0 && resH > 0 && (resW != nW || resH != nH))
+    {
+        session.SendDisplayMode(nW, nH);
+        Thread.Sleep(3000);
+    }
+    pl.Dispose();
+    session.Dispose();
+    Say("cell 结束（体面断开，未注入任何输入）");
+    return 0;
+}
+
 if (!Connect()) return 1;
 
 var writePath = Path.Combine(AppContext.BaseDirectory, "closeout-result.txt");
@@ -310,4 +482,60 @@ sealed class SwitchResult
     public int Disconnects;
     public List<Sample> Samples = new();
 }
+
+/// <summary>无头测量面：只计数，不画。真解码仍走 H264Decoder（ffmpeg 子进程），只是没有真实上屏。</summary>
+sealed class CellSurface : IVideoSurface
+{
+    public long Frames;
+    public int SizeW;
+    public int SizeH;
+    /// <summary>本次测量发出命令时刻（TickCount64）；只认 pts ≥ 它的帧为"新画面首帧"。</summary>
+    public long CmdTick;
+    public long FirstNewTicks;
+    public void OnVideoSize(int width, int height) { SizeW = width; SizeH = height; }
+    public void OnFrame(byte[] bgra, int length, int x, int y, int width, int height, uint ptsMs)
+    {
+        Interlocked.Increment(ref Frames);
+        if (CmdTick > 0 && Interlocked.Read(ref FirstNewTicks) == 0 && ptsMs != 0
+            && unchecked((uint)ptsMs) >= unchecked((uint)CmdTick))
+        {
+            Interlocked.Exchange(ref FirstNewTicks, Environment.TickCount64);
+        }
+        try { if (bgra != null) System.Buffers.ArrayPool<byte>.Shared.Return(bgra); } catch { }
+    }
+    public void OnVideoLatency(int milliseconds) { }
+}
+
+sealed class CellRec
+{
+    public string Name = string.Empty;
+    public int FirstFrameMs = -1;
+    public double PktPerSec;       // 稳态（窗口后半段均值）
+    public double DecFps;          // 稳态（窗口后半段均值）
+    public double PktAvg;
+    public double DecAvg;
+    public long DropOldest;
+    public long DropResync;
+    public long DropLate;
+    public int Disconnects;
+    public int AgentFps = -1;
+    public int AgentQueue = -1;
+    public int AgentKbps = -1;
+    public int WindowMs;
+    public double CpuPct;
+    public string S3Ms = "n/a";
+    public string S4Ms = "n/a";
+    public int SizeW;
+    public int SizeH;
+    public string Series = string.Empty;
+
+    public string ToLine(int fpsTier, int resW, int resH) =>
+        $"res={resW}x{resH}|fps={fpsTier}|rec={Name}|first={FirstFrameMs}|pkt={PktPerSec:F1}|dec={DecFps:F1}" +
+        $"|pktAvg={PktAvg:F1}|decAvg={DecAvg:F1}" +
+        $"|dropOldest={DropOldest}|dropResync={DropResync}|dropLate={DropLate}|disc={Disconnects}" +
+        $"|agentFps={AgentFps}|agentQueue={AgentQueue}|kbps={AgentKbps}|cpu={CpuPct:F1}|s3={S3Ms}|s4={S4Ms}" +
+        $"|out={SizeW}x{SizeH}|win={WindowMs}|series={Series}";
+}
+
+
 
