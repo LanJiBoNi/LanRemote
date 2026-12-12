@@ -382,6 +382,69 @@ Check("1920×1080 装进 2560×1600 → 1:1", RenderSizePolicy.FitInto(1920, 108
 // 画面区域还没布局出来：先按 1:1，别算出 0 宽
 Check("画面区域未就绪（0×0）→ 保持原尺寸", RenderSizePolicy.FitInto(2560, 1440, 0, 0) == (2560, 1440));
 
+// ───────────────── 「改了分辨率没变化」的第一根因（RenderSizePolicy.ClientScreen） ─────────────────
+// 现场（2026-12-12 22:28 MENGYAN）：被控端原生 2560×1600，控制端本机屏 3440×1440，
+// 选「跟随当前显示屏（3440×1440）」后，旧实现用 contain-fit：min(3440/2560, 1440/1600)=0.9，
+// 于是编码尺寸算成 2560×1600×0.9 = 2304×1440 —— 界面上写着「1440P」，状态栏写
+// 「2560×1600 → 2304×1440」，三处数字互相打架，用户看到的就是"改了没变化、还变糊了"。
+// 现在基线直接取本机屏像素，下面这几条锁死"跟随当前显示屏 = 按本机屏尺寸给像素"。
+Console.WriteLine("RenderSizePolicy.ClientScreen（现场回归）");
+
+var cs3440 = RenderSizePolicy.Resolve(2560, 1600, OutputSizeMode.ClientScreen, 100, 3440, 1440);
+Check("跟随当前显示屏：原生 2560×1600 + 本机屏 3440×1440 → 编码 3440×1440（不再是 2304×1440）",
+    cs3440.EncW == 3440 && cs3440.EncH == 1440, $"{cs3440.EncW}x{cs3440.EncH}");
+Check("跟随当前显示屏：渲染面也按 3440×1440 等比进窗口盒，不失比例",
+    Math.Abs((double)cs3440.RenW / cs3440.RenH - 3440.0 / 1440.0) / (3440.0 / 1440.0) < 0.005,
+    $"{cs3440.RenW}x{cs3440.RenH}");
+
+// 超级屏已经按 3440×1440 建好之后，原生就等于请求尺寸：编码必须 1:1 给足，不许二次重采样。
+var cs3440Native = RenderSizePolicy.Resolve(3440, 1440, OutputSizeMode.ClientScreen, 100, 3440, 1440);
+Check("跟随当前显示屏：原生已是 3440×1440 → 编码 1:1",
+    cs3440Native.EncW == 3440 && cs3440Native.EncH == 1440, $"{cs3440Native.EncW}x{cs3440Native.EncH}");
+
+// 本机屏是 16:10（2560×1600）、被控端原生 16:9：编码跟本机屏走，不许按原生的比例夹回去。
+var cs1610 = RenderSizePolicy.Resolve(1920, 1080, OutputSizeMode.ClientScreen, 100, 2560, 1600);
+Check("跟随当前显示屏：本机屏 2560×1600 → 编码 2560×1600",
+    cs1610.EncW == 2560 && cs1610.EncH == 1600, $"{cs1610.EncW}x{cs1610.EncH}");
+
+// ───────────────── 驱动补档之后：3440×1440 必须精确命中，不再走降级链 ─────────────────
+// 前提：MainAgent 已在 `C:\VirtualDisplayDriver\vdd_settings.xml` 追加
+// 3440×1440 / 3840×1600 / 5120×2880 / 7680×4320 并重载驱动。这里用"补档后的模式表"模拟，
+// 锁死"只要驱动报出该档，梯子就必须精确命中、Degraded 必须为 false"——
+// 否则代码侧会自己把 3440×1440 判成降级，看起来又像"驱动没生效"。
+Console.WriteLine("VirtualModeLadder（补档后）");
+
+var vddModesWithTiers = new List<DisplayModeEntry>(vddModes);
+foreach (var (tw, th) in VirtualModeLadder.UpscaleTiers)
+{
+    foreach (int hz in new[] { 30, 50, 60, 120, 144, 240 })
+    {
+        vddModesWithTiers.Add(new DisplayModeEntry(tw, th, hz));
+    }
+}
+
+Check("补档后模式表含 3440×1440", vddModesWithTiers.Any(m => m.Width == 3440 && m.Height == 1440));
+Check("补档后模式表档数 ≥ 26+16", vddModesWithTiers.Count >= vddModes.Count + 16, vddModesWithTiers.Count.ToString());
+
+var exact3440 = VirtualModeLadder.Pick(3440, 1440, 60, vddModesWithTiers);
+Check("补档后 3440×1440@60 精确命中（不降级）",
+    !exact3440.Degraded && exact3440.Width == 3440 && exact3440.Height == 1440 && exact3440.Hz == 60,
+    $"{exact3440.Width}x{exact3440.Height}@{exact3440.Hz} degraded={exact3440.Degraded}");
+
+var exact8k = VirtualModeLadder.Pick(7680, 4320, 60, vddModesWithTiers);
+Check("补档后 7680×4320@60 精确命中（不降级）",
+    !exact8k.Degraded && exact8k.Width == 7680 && exact8k.Height == 4320,
+    $"{exact8k.Width}x{exact8k.Height} degraded={exact8k.Degraded}");
+
+// 驱动确实没有该档时，Reason 必须能一眼看出"不支持"，这是 [切档] FAIL 日志里带出去的那句话。
+var stillMissing = VirtualModeLadder.Pick(5120, 2880, 60, vddModes);
+Check("缺档时 Reason 写明是哪一档没支撑",
+    stillMissing.Degraded && !string.IsNullOrWhiteSpace(stillMissing.Reason)
+    && stillMissing.Reason.Contains("5120×2880", StringComparison.Ordinal), stillMissing.Reason);
+Check("缺档时绝不放大到比请求更大的档",
+    stillMissing.Degraded && (long)stillMissing.Width * stillMissing.Height <= 5120L * 2880,
+    $"{stillMissing.Width}x{stillMissing.Height}");
+
 Console.WriteLine();
 Console.WriteLine(failed == 0 ? "全部通过" : $"失败 {failed} 项");
 return failed;

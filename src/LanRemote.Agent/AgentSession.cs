@@ -48,6 +48,15 @@ public sealed class AgentSession
     private volatile bool _rebuildRequested;
     private int _outputWidth;
     private int _outputHeight;
+
+    // ── 编码尺寸锁定（P1-E 现场修正） ──
+    // 用户显式选定分辨率档并真的落到超级屏上以后，编码尺寸必须等于超级屏的真实模式。
+    // 否则客户端在过渡期算出来的小尺寸（现场 2560×1600 × 0.9 = 2304×1440）会被采纳，
+    // 结果是"界面写 3440×1440、状态栏写 2560×1600 → 2304×1440、实际传 2304×1440"三头不对，
+    // 用户看到的就是"选了 3440×1440 画面没变、还糊了"。
+    private bool _encodeLocked;
+    private int _encodeLockW;
+    private int _encodeLockH;
     private long _lastGeometryCheck;
     /// <summary>已按哪个桌面版本建过管线：Default ↔ 安全桌面切换时要重建。</summary>
     private long _desktopVersion = -1;
@@ -180,6 +189,14 @@ public sealed class AgentSession
 
             _client.ReceiveTimeout = 15_000;
             _running = true;
+
+            // ★ 单会话铁律：握手一过就接管。以前两台控制端（或控制端断链重连没走干净）
+            // 会在同一个被控端进程里各起一条 ffmpeg，而"管道体检"用的是共享台账
+            // H264Encoder.LivePipes，A 会话的体检会按自己那份 _encoder 认为 B 的管道是
+            // "多余的点掉"——两条管道互相点杀，每 2 秒死一条，ddagrab 的 DXGI 输出 #0 被
+            // 两个进程抢帧，于是控制端"收包 60/s、解码 0.0fps、画面全黑"（22:24 现场同签名）。
+            // 现在新连接到达即收掉旧会话，任一瞬间只有一条编码管道。
+            TakeoverPreviousSession();
 
             // 退出软件的收尾兜底：进程被强杀 / 服务被 Stop 时不会走 Teardown，
             // 这里挂一次 ProcessExit，把"虚拟屏摘掉 + 物理屏点亮 + 缩放还原"做完。
@@ -337,11 +354,73 @@ public sealed class AgentSession
         {
             PowerControl.EndSession();
             Teardown();
+            ReleaseActiveSlot();
             Log.Info($"连接结束：{_remote}");
         }
     }
 
     // ─────────────────────────────── 握手 ───────────────────────────────
+
+    // 单会话铁律：同一被控端进程内，同一时刻只许有一条会话/一条编码管道。
+    // 历史坑：控制端断链重连时上一条会话没走干净，两条会话各起一条 ffmpeg，而"管道体检"
+    // 走的是共享台账 H264Encoder.LivePipes，各自按自己的 _encoder 判定"多余的点掉"，
+    // 于是互相点杀、每 2 秒死一条，ddagrab 抢 DXGI 输出 #0 抢到 0 帧 —— 现场表现就是
+    // "收包 60/s、解码 0.0fps、画面全黑"。
+    private static AgentSession? _active;
+    private static readonly object _activeLock = new();
+
+    /// <summary>新连接接管：先收干净上一条会话，再登记自己。</summary>
+    private void TakeoverPreviousSession()
+    {
+        AgentSession? old;
+        lock (_activeLock)
+        {
+            old = _active;
+            _active = this;
+        }
+
+        // 新会话从常规 GOP（1 秒）起跑：应急档是"本次会话被催到要 IDR 却没有"才升级的，
+        // 不能把上一条会话的应急状态带过来，否则新会话白白多花 3 倍码率。
+        H264Encoder.EmergencyGop = false;
+
+        if (old == null || ReferenceEquals(old, this)) return;
+
+        Log.Warn($"[会话] 新连接接管：收掉旧会话（{old._remote}），保证同一时刻只有一条编码管道");
+        try
+        {
+            old._running = false;
+            // 关连接即可：ReceiveLoop 立刻抛错 → Run 的 finally → Teardown 抬按键、收 ffmpeg、
+            // 恢复虚拟屏与缩放。直接杀进程会跳过这些收尾步骤。
+            old._conn?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[会话] 接管旧会话异常：{ex.Message}");
+        }
+
+        // 给旧会话最多 1 秒收尾；它没干净，也不许新会话带着两条管道出生。
+        for (int i = 0; i < 20; i++)
+        {
+            if (H264Encoder.LivePipelines.Count <= 0) break;
+            Thread.Sleep(50);
+        }
+
+        if (H264Encoder.LivePipelines.Count > 0)
+        {
+            int[] killed = H264Encoder.KillAllExcept(null);
+            Log.Warn($"[会话] 旧会话 1s 内没收干净，已强收 ffmpeg pids={string.Join(",", killed)}"
+                     + $"（剩 {H264Encoder.LivePipelines.Count} 条）");
+        }
+    }
+
+    /// <summary>会话结束：从"当前会话"登记里摘掉自己（不动后来接管的那一条）。</summary>
+    private void ReleaseActiveSlot()
+    {
+        lock (_activeLock)
+        {
+            if (ReferenceEquals(_active, this)) _active = null;
+        }
+    }
 
     private bool PerformHandshake()
     {
@@ -569,6 +648,12 @@ public sealed class AgentSession
         int bitrate = ComputeBitrate(monitor.Width, monitor.Height, fps);
         int outWidth = _outputWidth > 0 ? _outputWidth : monitor.Width;
         int outHeight = _outputHeight > 0 ? _outputHeight : monitor.Height;
+
+        // 这一行是"端到端到底传了多少像素"的唯一事实源：
+        // 客户端界面的「编码尺寸」、状态栏的「原生 → 编码」、网络占用行都必须与它同源。
+        // 出现"界面标 3440×1440、实际传 2304×1440"时，先 grep 这一行。
+        Log.Info($"[编码尺寸] 屏={monitor.Width}×{monitor.Height} → 编码={outWidth}×{outHeight}"
+                 + $"（锁定={_encodeLocked}，请求={_outputWidth}×{_outputHeight}）");
 
         // 输入通道和视频管线是两条独立的路：这里只在"换显示器"时才重建注入器。
         // 之前把它挂在视频管线里，重建视频（看门狗、切桌面、改画质）就顺手拆了键鼠。
@@ -2077,6 +2162,30 @@ public sealed class AgentSession
                     var size = SetOutputSizeMessage.Parse(buffer.Span);
                     int w = size.Width & ~1;
                     int h = size.Height & ~1;
+
+                    // 0×0 = "跟随真实屏"：这是唯一合法的解锁信号（客户端选「跟随被控端」时发）。
+                    if (w <= 0 || h <= 0)
+                    {
+                        if (_encodeLocked || _outputWidth != 0 || _outputHeight != 0)
+                        {
+                            _encodeLocked = false;
+                            _outputWidth = 0;
+                            _outputHeight = 0;
+                            _rebuildRequested = true;
+                            Log.Info("[尺寸] 编码解锁：跟随显示器真实尺寸（收到 SetOutputSize 0×0）");
+                        }
+                        break;
+                    }
+
+                    // 锁定期内不许把编码缩小：这就是"自适应画质在用户显式选档后又缩编码尺寸"的入口。
+                    // 用户的原话是"改了之后没变化"，而现场真实原因是"改了但被客户端偷偷缩成 0.9"。
+                    if (_encodeLocked && (w < _encodeLockW || h < _encodeLockH))
+                    {
+                        Log.Warn($"[尺寸] 忽略 SetOutputSize {w}×{h}：已锁定 {_encodeLockW}×{_encodeLockH}"
+                                 + "（用户显式选定分辨率档后不许再缩编码，避免界面标 A 实际传 B）");
+                        break;
+                    }
+
                     if (w != _outputWidth || h != _outputHeight)
                     {
                         _outputWidth = w;
@@ -2146,6 +2255,9 @@ public sealed class AgentSession
     {
         bool wantSuper = req.Width > 0 && req.Height > 0;
         bool ok;
+        // exact = "请求的档位真的落下了"。ok 只表示"模式/拓扑提交成功"。
+        // 两者分开以后，驱动没有该档（退成 2560×1440）这种情况就不会再被打成"成功"。
+        bool exact = true;
         string detail;
         var switchSw = Stopwatch.StartNew();
 
@@ -2266,6 +2378,10 @@ public sealed class AgentSession
                 }
             }
 
+            // 模式提交成功 ≠ 请求的档位生效：驱动没有那一档时梯子会退到别的档，
+            // 这里把"实测落下的尺寸"与请求比一下，不一致就整条链路按 FAIL 上报（拓扑不动、画面照常）。
+            if (ok) exact = !VirtualScreen.LastModeDegraded;
+
             gateSw.Stop();
             var snap = _nativeSnapshot;
             string nativeTxt = snap is null ? "unknown" : $"{snap.NativeW}×{snap.NativeH}";
@@ -2304,7 +2420,17 @@ public sealed class AgentSession
             detail = "已经跟随被控端分辨率（物理屏）";
         }
 
-        Log.Info($"改分辨率 {req.Width}×{req.Height} → {(ok ? "成功" : "失败")}：{detail}");
+        // 驱动确实没有这一档时，日志里必须是"FAIL + 请求/实际/原因"三件套，
+        // 绝不能再出现 `[降级] … 实际 2560×1440` 紧跟 `改分辨率 3440×1440 → 成功` 这种自相矛盾的写法
+        // （现场 22:28 就是这么被误判成"已生效"的，用户看到的是"改了没变化"）。
+        if (ok && !exact)
+        {
+            Log.Error($"[切档] FAIL：请求 {req.Width}×{req.Height}，实际 {VirtualScreen.LastModeWidth}×{VirtualScreen.LastModeHeight}"
+                      + $" —— {VirtualScreen.LastModeNote}（驱动模式表不支持该档；拓扑保持不动，画面按实际档继续传）");
+            detail = $"请求 {req.Width}×{req.Height} 未生效：{VirtualScreen.LastModeNote}";
+        }
+
+        Log.Info($"改分辨率 {req.Width}×{req.Height} → {(ok && exact ? "成功" : "失败")}：{detail}");
 
         // 只等桌面重排完成，不再等 DXGI：gdigrab 的 BitBlt 拿的是 DWM 位图，不需要复制会话预热。
         // 原来那 2500ms 是给 ddagrab 的 ACCESS_LOST 准备的，那条路现在只在物理屏上用。
@@ -2336,6 +2462,36 @@ public sealed class AgentSession
         catch
         {
             // 枚举失败交给 CaptureLoop 的几何检查兜底
+        }
+
+        // ── 编码尺寸锁定 ──
+        // 用户显式选定分辨率档、超级屏真的生效之后，编码尺寸钉死成"超级屏实际模式"：
+        // 之后客户端发来的更小 SetOutputSize（过渡期算出的 2304×1440、自适应画质的 downscale）一律忽略，
+        // 把"界面标 X、实际传 Y"的错位从源头掐掉。回到"跟随被控端"时解锁。
+        if (wantSuper && VirtualScreen.Active)
+        {
+            int lockW = VirtualScreen.LastModeWidth;
+            int lockH = VirtualScreen.LastModeHeight;
+            if ((lockW <= 0 || lockH <= 0) && _monitors.Count > 0)
+            {
+                var cur = _monitors[Math.Clamp(_monitorIndex, 0, _monitors.Count - 1)];
+                lockW = cur.Width;
+                lockH = cur.Height;
+            }
+
+            if (lockW > 0 && lockH > 0)
+            {
+                _encodeLocked = true;
+                _encodeLockW = lockW;
+                _encodeLockH = lockH;
+                Log.Info($"[尺寸] 编码锁定 = 超级屏实际模式 {lockW}×{lockH}"
+                         + "（用户显式选档，后续更小的 SetOutputSize 会被忽略）");
+            }
+        }
+        else
+        {
+            if (_encodeLocked) Log.Info("[尺寸] 编码解锁（回到跟随被控端物理屏）");
+            _encodeLocked = false;
         }
 
         // 输出集合变了（物理屏进出拓扑），DXGI 输出序号必须重新探测
@@ -2406,10 +2562,14 @@ public sealed class AgentSession
             AuditPipelines("切档收旧管道");
         }
 
+        // 对外口径只有一处：ok && exact。降级（驱动没有该档）一律按失败回给控制端，
+        // 让界面上"已降级到 X（请求 Y）"能被用户看到，而不是显示成一档成功切换。
+        bool reportedOk = ok && exact;
         Log.Ok($"[切档] 分辨率 {req.Width}×{req.Height} → 用时 {switchSw.ElapsedMilliseconds}ms "
-               + $"（保帧={keepOldAlive}，切换前管道={oldEncoder?.Name ?? "无"}，结果={(ok ? "成功" : "失败")}）");
+               + $"（保帧={keepOldAlive}，切换前管道={oldEncoder?.Name ?? "无"}，结果={(reportedOk ? "成功" : "失败")}"
+               + $"{(exact ? string.Empty : $"，实际 {VirtualScreen.LastModeWidth}×{VirtualScreen.LastModeHeight}")}）");
 
-        SendControlAck(ControlAction.DisplayMode, ok, detail);
+        SendControlAck(ControlAction.DisplayMode, reportedOk, detail);
         ReplyDisplayInfo();
         }
         finally

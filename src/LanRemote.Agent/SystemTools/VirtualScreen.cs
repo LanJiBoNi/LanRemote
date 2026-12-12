@@ -317,6 +317,18 @@ public static class VirtualScreen
             bool haveActual = TryGetCurrentMode(vddNow.DeviceName, out aw, out ah);
             string actualTxt = haveActual ? $"{aw}×{ah}" : "尺寸未知";
             bool degraded = haveActual && width > 0 && (aw != width || ah != height);
+            if (haveActual)
+            {
+                // 挂回拓扑、提交 CCD 之后系统可能又改过一次模式，所以这里以实测为准重置三项事实：
+                // 编码尺寸锁定、回执、[切档] 日志都只读这三项，绝不再各自算一遍。
+                LastModeWidth = aw;
+                LastModeHeight = ah;
+                LastModeDegraded = degraded;
+                if (degraded && LastModeNote.Length == 0)
+                {
+                    LastModeNote = $"已降级到 {aw}×{ah}（请求 {width}×{height}@{fps}，驱动模式表没有该档）";
+                }
+            }
             string degradeTxt = degraded
                 ? $"，{(LastModeNote.Contains($"{aw}×{ah}", StringComparison.Ordinal) ? LastModeNote : $"已降级到 {aw}×{ah}（请求 {width}×{height}@{fps}）")}"
                 : string.Empty;
@@ -364,6 +376,14 @@ public static class VirtualScreen
 
             string actualTxt = $"{aw}×{ah}@{fps}";
             bool degraded = aw != width || ah != height;
+            if (haveActual)
+            {
+                // 以"实测落下的模式"为唯一事实源：上层（编码尺寸锁定 / 回执 / 日志）全部读这三项，
+                // 不再各自算一遍，避免出现"界面标 A、日志写 B、实际传 C"。
+                LastModeWidth = aw;
+                LastModeHeight = ah;
+                LastModeDegraded = degraded;
+            }
             detail = ok
                 ? $"超级屏 {dev} 已切到 {actualTxt}"
                   + (degraded && LastModeNote.Length > 0 ? $"，{LastModeNote}" : string.Empty)
@@ -804,6 +824,13 @@ public static class VirtualScreen
         if (current.dmPelsWidth == wantW && current.dmPelsHeight == wantH
             && (fps <= 0 || current.dmDisplayFrequency == wantFps))
         {
+            // 已经在目标档上：这一档是精确命中，必须把"降级"标记清掉，
+            // 否则上一档留下的 已降级 说明会挂到这一档的回执上（用户会看到"已降级到 3440×1440"）。
+            LastModeWidth = (int)current.dmPelsWidth;
+            LastModeHeight = (int)current.dmPelsHeight;
+            LastModeHz = (int)current.dmDisplayFrequency;
+            LastModeDegraded = false;
+            LastModeNote = string.Empty;
             return true;
         }
 
@@ -824,7 +851,36 @@ public static class VirtualScreen
             devModes.Add(dm);
         }
 
-        Log.Info($"[模式表] {deviceName} 共 {modeTable.Count} 档：{string.Join(", ", modeTable)}");
+        // 这一行是"驱动到底吃没吃到 vdd_settings.xml"的唯一判据：
+        // 档数 + 目标档在不在 + 放大档命中情况，缺一项都看不出现场到底卡在驱动还是卡在代码。
+        bool hasTarget = false;
+        foreach (var e in entries)
+        {
+            if (e.Width == (int)wantW && e.Height == (int)wantH) { hasTarget = true; break; }
+        }
+
+        Log.Info($"[模式表] {deviceName} 共 {modeTable.Count} 档，含目标档 {wantW}×{wantH}={(hasTarget ? "是" : "否")}："
+                 + $"{string.Join(", ", modeTable)}");
+
+        if (!hasTarget)
+        {
+            // 缺档时把"放大档有没有"一次列清楚：3440×1440 / 4K / 5K / 8K 逐档标有/无。
+            // 加了 vdd_settings.xml 却还是"否"，就是驱动没重载（要 Disable/Enable 或重装 INF）。
+            var tierTxt = new System.Text.StringBuilder();
+            foreach (var (tw, th) in VirtualModeLadder.UpscaleTiers)
+            {
+                bool hit = false;
+                foreach (var e in entries)
+                {
+                    if (e.Width == tw && e.Height == th) { hit = true; break; }
+                }
+
+                if (tierTxt.Length > 0) tierTxt.Append('，');
+                tierTxt.Append($"{tw}×{th}={(hit ? "有" : "无")}");
+            }
+
+            Log.Warn($"[模式表] 缺档 {wantW}×{wantH}：表内放大档 {tierTxt}");
+        }
 
         var pick = VirtualModeLadder.Pick((int)wantW, (int)wantH, (int)wantFps, entries);
         if (pick.Degraded)
@@ -878,6 +934,15 @@ public static class VirtualScreen
         LastModeWidth = (int)target.dmPelsWidth;
         LastModeHeight = (int)target.dmPelsHeight;
         LastModeHz = (int)target.dmDisplayFrequency;
+
+        // "提交成功"和"请求的档位真的落下"是两件事，以前混成了一个 true：
+        // 驱动没有 3440×1440 时梯子退到 2560×1440，ChangeDisplaySettingsEx 返回 0，
+        // 于是 Callsite 把这一档当成功上报，现场日志就是
+        //   `[降级] … 实际 2560×1440：驱动模式表不支持 3440×1440` 紧跟 `改分辨率 3440×1440 → 成功`。
+        // 用户看到"选了 3440×1440、画面没变"的第一根因就在这。现在只有 rc==0 且落下的宽高
+        // 正好等于请求宽高，才算精确命中；否则 LastModeDegraded 为真，由上层如实报 FAIL。
+        bool exactNow = target.dmPelsWidth == wantW && target.dmPelsHeight == wantH;
+        LastModeDegraded = rc == 0 && (!exactNow || pick.Degraded);
         if (pick.Degraded)
         {
             LastModeNote = $"已降级到 {target.dmPelsWidth}×{target.dmPelsHeight}@{target.dmDisplayFrequency}"
@@ -904,6 +969,12 @@ public static class VirtualScreen
 
     /// <summary>非空表示"请求档位没套上、已降级"，文字直接写进回执给用户看。</summary>
     public static string LastModeNote { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// true = 最近一次 <see cref="ApplyMode"/> 提交成功（rc=0），但落下的宽高不是请求的宽高
+    /// （驱动模式表里没有那一档，梯子退到了别的档）。上层必须据此报 FAIL，不许打"成功"。
+    /// </summary>
+    public static bool LastModeDegraded { get; private set; }
 
     /// <summary>读当前模式宽高（只比宽高：频率由 ApplyMode 的阶梯自己兜底）。</summary>
     private static bool TryGetCurrentMode(string deviceName, out int width, out int height)

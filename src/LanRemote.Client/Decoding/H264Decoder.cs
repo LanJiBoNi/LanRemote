@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using LanRemote.Shared;
 
 namespace LanRemote.Client.Decoding;
@@ -19,9 +20,33 @@ public sealed class H264Decoder : IDisposable
     private Process? _proc;
     private Stream? _stdin;
     private Thread? _thread;
+    private Thread? _monitorThread;
     private volatile bool _running;
     /// <summary>启动期就被 ffmpeg 判死的配置错误（滤镜/像素格式配不上），进程还活着但永远不出帧。</summary>
     private volatile bool _configFailed;
+    /// <summary>
+    /// 这条解码器已经"不可救"（滤镜链起不来 / 进程退出）。以前只有 Start 的头 1.5 秒会看这个标记，
+    /// 一旦错误是在"第一帧到达"时才暴露（像素格式配不上就是这样），解码器就变成一个
+    /// 吃码流但一帧不吐的僵尸：控制端表现为 收包 60/s、解码 0.0fps、在途积压、无任何 ffmpeg 报错，
+    /// 而且永远不会自己恢复（2026-12-12 22:24 黑屏现场）。
+    /// </summary>
+    private volatile bool _broken;
+
+    /// <summary>ffmpeg 解出来的硬件帧格式（yuv444p / nv12 …），只用于日志取证。</summary>
+    public string Chroma { get; private set; } = "none";
+
+    /// <summary>这条解码器是否还能出帧。false = 僵尸/已死，管线必须换档重建。</summary>
+    public bool Healthy => _running && !_configFailed && !_broken;
+
+    /// <summary>因为"配置失败"而失活（决定换下一档色度：同一档重试没有意义）。</summary>
+    public bool ConfigFailed => _configFailed;
+
+    /// <summary>已送进 ffmpeg 的访问单元数。</summary>
+    public long Pushed => Interlocked.Read(ref _pushedFrames);
+
+    /// <summary>ffmpeg 已经吐出来的帧数。</summary>
+    public long Decoded => Interlocked.Read(ref _decodedFrames);
+
     /// <summary>待写入解码器的码流队列（收包线程只入队，写管道交给独立线程）。</summary>
     private readonly Queue<(byte[] Buffer, int Length)> _sendQueue = new();
     private readonly object _sendLock = new();
@@ -33,6 +58,9 @@ public sealed class H264Decoder : IDisposable
 
     /// <summary>码流是真彩 4:4:4。GPU 缩放后 hwdownload 的格式必须与它一致，否则滤镜配置失败、一帧都不出。</summary>
     public bool FullChroma { get; init; }
+
+    /// <summary>优先尝试的 hwdownload 色度（管线把"上一档失败"的教训传进来，避免每次从错档重来）。</summary>
+    public string? PreferredChroma { get; init; }
 
     public H264Decoder(int width, int height, Action<byte[], int> onFrame)
         : this(width, height, width, height, onFrame)
@@ -70,6 +98,16 @@ public sealed class H264Decoder : IDisposable
             string[] chromas = FullChroma
                 ? new[] { "yuv444p", "nv12", "yuv420p" }
                 : new[] { "nv12", "yuv420p", "yuv444p" };
+            // 管线可以把"上一档配置失败"的教训传进来：优先试的新档排到最前面，
+            // 否则每次重建都从同一个错档开始，等于原地打转。
+            if (PreferredChroma is { Length: > 0 } preferred)
+            {
+                int at = Array.IndexOf(chromas, preferred);
+                if (at > 0)
+                {
+                    chromas = chromas.Skip(at).Concat(chromas.Take(at)).ToArray();
+                }
+            }
             foreach (var chroma in chromas)
             {
                 if (StartCore(ffmpegPath, "cuda", gpuScale: true, chroma)) return true;
@@ -106,6 +144,7 @@ public sealed class H264Decoder : IDisposable
         sb.Append("-fps_mode passthrough -f rawvideo -pix_fmt bgra pipe:1");
 
         string args = sb.ToString();
+        Chroma = hwChroma ?? (useGpuScale ? "cuda" : "none");
 
         try
         {
@@ -120,6 +159,7 @@ public sealed class H264Decoder : IDisposable
 
             _proc = Process.Start(psi);
             if (_proc == null) return false;
+            _pid = _proc.Id;
 
             _stdin = _proc.StandardInput.BaseStream;
             _proc.StandardInput.AutoFlush = true;
@@ -181,12 +221,60 @@ public sealed class H264Decoder : IDisposable
             };
             _writeThread.Start();
 
+            // 失活监视：Start 返回之后错误还可能到（滤镜链要等第一帧才配置），
+            // 这里一直盯着，出问题立刻标 broken 并通知上层换档重建，绝不静默僵尸。
+            Interlocked.Exchange(ref _startTicks, Environment.TickCount64);
+            _monitorThread = new Thread(MonitorLoop)
+            {
+                IsBackground = true,
+                Name = "h264-monitor",
+            };
+            _monitorThread.Start();
+
+            Log.Info($"[解码] 解码器已启动 chroma={Chroma} out={_outWidth}×{_outHeight} pid={SafePid()} args={args}");
             return true;
         }
         catch (Exception ex)
         {
             Log.Error($"启动解码器失败：{ex.Message}");
             return false;
+        }
+    }
+
+    private long _startTicks;
+    private int _pid;
+    private bool _firstFrameLogged;
+
+    /// <summary>启动时存下来的 pid：清理路径绝不回读 Process.Id（对象失效后会抛 InvalidOperationException）。</summary>
+    private string SafePid() => _pid > 0 ? _pid.ToString() : "?";
+
+    /// <summary>解码器失活（僵尸/退出），上层据此换档重建。</summary>
+    public event Action<H264Decoder>? Broken;
+
+    private void MonitorLoop()
+    {
+        while (_running)
+        {
+            Thread.Sleep(100);
+            if (!_running) break;
+
+            string why = string.Empty;
+            if (_configFailed) why = "滤镜/像素格式配置失败（一帧不出）";
+            else
+            {
+                bool exited;
+                try { exited = _proc?.HasExited ?? true; }
+                catch { exited = true; }      // 句柄已失效 → 按已退出处理
+                if (exited) why = "ffmpeg 已退出";
+            }
+
+            if (why.Length == 0) continue;
+
+            _broken = true;
+            _running = false;
+            Log.Error($"[解码] 解码器失活（chroma={Chroma} out={_outWidth}×{_outHeight} pid={SafePid()} 原因：{why}）→ 交给管线换档重建");
+            try { Broken?.Invoke(this); } catch { /* 上层可能正在关会话 */ }
+            break;
         }
     }
 
@@ -241,6 +329,11 @@ public sealed class H264Decoder : IDisposable
             }
 
             Interlocked.Increment(ref _decodedFrames);
+            if (!_firstFrameLogged)
+            {
+                _firstFrameLogged = true;
+                Log.Info($"[解码] 首帧到达 {Environment.TickCount64 - Interlocked.Read(ref _startTicks)}ms（chroma={Chroma} {_outWidth}×{_outHeight} pid={SafePid()}）");
+            }
         }
 
         _running = false;

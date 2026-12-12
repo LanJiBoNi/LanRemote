@@ -56,18 +56,18 @@ public static class RenderSizePolicy
         {
             case OutputSizeMode.ClientScreen:
                 {
-                    // 按本机这块屏的像素传。P1-E 起允许放大（fit > 1）：
-                    // 「跟随当前显示屏（3440×1440）」的语义是"按我这个尺寸建超级屏"，
-                    // 被控端原生更小时（2560×1600），这里该给 3440×1440 去建屏，
-                    // 而不是先缩到 2560 再让窗口放大回来（那等于两次重采样，文字必然发虚）。
-                    // 上限仍由 MaxEncodeWidth（3840）兜住，超出就等比收到上限。
-                    double fit = Math.Min(
-                        clientScreenW / (double)Math.Max(1, nativeW),
-                        clientScreenH / (double)Math.Max(1, nativeH));
-                    if (fit <= 0) fit = 1;
-
-                    baseW = Even(Math.Max(320, (int)Math.Round(nativeW * fit)));
-                    baseH = Even(Math.Max(180, (int)Math.Round(nativeH * fit)));
+                    // 「跟随当前显示屏（3440×1440）」的语义是"按我本机这块屏的尺寸建超级屏"，
+                    // 所以编码基线就是本机屏像素本身。
+                    //
+                    // 旧实现用的是 contain-fit：fit = min(本机屏/原生)，再乘以原生尺寸。
+                    // 现场就是被这条坑掉的——被控端原生 2560×1600、本机屏 3440×1440：
+                    //   fit = min(3440/2560, 1440/1600) = 0.9 → 编码 2304×1440（= 2560×1600 × 0.9）。
+                    // 于是界面下拉写着「跟随当前显示屏 3440×1440」、状态栏写「2560×1600 → 2304×1440」、
+                    // 被控端真实传 2304×1440，三处数字互相打架，用户看到的就是"选了 3440×1440 画面没变化"。
+                    // 现在基线直接取本机屏；上限仍由 MaxEncodeWidth（3840）兜住，超上限才等比收，
+                    // 且收下来的结果会由被控端以「端侧缩放编码」如实写进日志，不静默。
+                    baseW = clientScreenW > 0 ? clientScreenW : nativeW;
+                    baseH = clientScreenH > 0 ? clientScreenH : nativeH;
                     break;
                 }
 

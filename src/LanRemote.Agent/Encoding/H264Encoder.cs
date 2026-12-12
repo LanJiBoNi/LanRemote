@@ -361,12 +361,34 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             if (_onPacket == null) return;
 
             long now = Environment.TickCount64;
+            long last = Interlocked.Read(ref _lastKeyframeOutTicks);
+
+            // 每一次请求都记下"想要 IDR 的时刻"：真 IDR 落流时由 EmitPacket 打一条
+            // [关键帧] 请求→IDR 已下发（t=…ms）。以前这条完全没有证据，
+            // 22:24 黑屏现场只能靠客户端"解码 0.0"反推"码流里没有 IDR"，谁也坐实不了。
+            Interlocked.Exchange(ref _idrWantTicks, now);
 
             // 先看 IDR 到底有没有在流里。GOP 是 1 秒，正常情况下每秒都有一个真 IDR：
             // 只要 2.5 秒内确实吐过关键帧，控制端这次请求就是**冗余**的（客户端不管有没有都会发），
             // 直接忽略。以前按"请求次数"判定，结果每被催 3 次就重建一次管道，真机表现为
             // 每 3 秒掉一次帧（60 → 36），而画面本身根本没坏。
-            if (now - Interlocked.Read(ref _lastKeyframeOutTicks) < 2500) return;
+            if (last != 0 && now - last < 2500)
+            {
+                Log.Info($"[关键帧] 请求已收到（距上次真IDR {now - last}ms，gop={CurrentGop}，自然 IDR 会覆盖这次请求）");
+                return;
+            }
+
+            // 真催到了（上次 IDR 已经过去 ≥200ms 或压根没出过）：这时候 gop=1s 最坏要等 1 秒，
+            // 兑现不了"≤200ms 出 IDR"。切应急 GOP（fps/5，60fps→12），下次重建生效；
+            // 之后每次请求都落在 200ms 内的自然 IDR 上，不需要再重建一次。
+            if (!_fastGop)
+            {
+                _fastGop = true; EmergencyGop = true;
+                Log.Warn($"[关键帧] 应急 GOP {Math.Max(8, _fps / 5)} 已生效（gop={CurrentGop}，目标：请求 ≤200ms 出 IDR；下次重建应用）");
+                Interlocked.Exchange(ref _keyframeStarvedTicks, now);   // 交给看门狗做一次受控重建
+                _keyframeRequestBurst = 0;
+                return;
+            }
 
             if (now - _lastKeyframeRequestTicks > 6000) _keyframeRequestBurst = 0;
             _lastKeyframeRequestTicks = now;
@@ -382,7 +404,11 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             // 整个会话直接死掉——客户端只剩 5 包/s、解码 0.2fps。
             // 现在只打一个"饿 IDR"时间戳，由会话层看门狗在管道门外做一次受控重建（失败如实记 FAIL）。
             // GOP 已经压到 1 秒，自然 IDR 最坏 1 秒就到，绝大多数情况根本不需要重建。
-            if (_keyframeRequestBurst < 3) return;
+            if (_keyframeRequestBurst < 3)
+            {
+                Log.Warn($"[关键帧] 2.5s 内无真 IDR，已催 {_keyframeRequestBurst}/3（gop={CurrentGop}）");
+                return;
+            }
 
             _keyframeRequestBurst = 0;
             Interlocked.Exchange(ref _keyframeStarvedTicks, now);
@@ -400,6 +426,29 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
     /// <summary>最近一次真关键帧（IDR）交给控制端的时刻（0 = 还没出过）。</summary>
     private long _lastKeyframeOutTicks;
+
+    /// <summary>这条编码管道被拉起的时刻（日志里算"启动后多久出 IDR"）。</summary>
+    private long _pipeStartTicks;
+
+    /// <summary>这条管道第一个出包的时刻（用来判"首个出包不是 IDR"）。</summary>
+    private long _firstPacketTicks;
+
+    /// <summary>控制端最近一次要 IDR 的时刻（EmitPacket 用它算"请求 → 真 IDR"的实测延迟）。</summary>
+    private long _idrWantTicks;
+
+    /// <summary>应急 GOP：被真催到"要 IDR 却没有"之后切到 200ms/IDR，兑现"请求 ≤200ms 出 IDR"。</summary>
+    private bool _fastGop;
+
+    /// <summary>
+    /// 会话级应急 GOP 开关：切档/重建会 new 一条 H264Encoder，实例字段会丢，
+    /// 所以"本次会话已经判定需要 200ms/IDR"这件事必须记在会话级（单会话铁律下安全）。
+    /// </summary>
+    public static bool EmergencyGop { get; set; }
+
+    private bool FastGopActive => _fastGop || EmergencyGop;
+
+    /// <summary>当前生效的 GOP（帧）：常规 1 秒；应急档 fps/5（200ms 一个 IDR）。与 BuildArguments 同口径。</summary>
+    private int CurrentGop => Math.Max(8, FastGopActive ? _fps / 5 : _fps);
 
     /// <summary>
     /// 静音：此后这条管道的包不再交给回调（预热切换时用）。
@@ -495,7 +544,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     {
         error = string.Empty;
         var args = BuildArguments(encoder, Hevc, trueColor, _width, _height, _fps, _bitrateKbps, _grabOutputIndex, _outWidth, _outHeight,
-            _gdi, _gdiX, _gdiY);
+            _gdi, _gdiX, _gdiY, FastGopActive);
 
         var psi = new ProcessStartInfo(_ffmpegPath, args)
         {
@@ -542,6 +591,12 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             _splitter.Clock = ClockSource;
             _splitter.Hevc = Hevc;
             _running = true;
+            // 证据行：编码命令行完整落在日志里。ffmpeg 由服务宿主（SYSTEM）拉起时
+            // Win32_Process 读不到 CommandLine，现场只能靠这行证明 GOP/forced-idr 到底在不在。
+            Interlocked.Exchange(ref _pipeStartTicks, Environment.TickCount64);
+            Interlocked.Exchange(ref _firstPacketTicks, 0);
+            Interlocked.Exchange(ref _idrWantTicks, 0);
+            Log.Info($"[编码] argv：{args}");
 
             _stderrThread = new Thread(() => DrainStderr(proc))
             {
@@ -587,9 +642,15 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     }
 
     private static string BuildArguments(string encoder, bool hevc, bool trueColor, int width, int height, int fps, int kbps,
-        int grabIndex = -1, int outWidth = 0, int outHeight = 0, bool gdi = false, int gdiX = 0, int gdiY = 0)
+        int grabIndex = -1, int outWidth = 0, int outHeight = 0, bool gdi = false, int gdiX = 0, int gdiY = 0,
+        bool fastGop = false)
     {
-        int gop = Math.Max(8, fps);
+        // 常规 GOP = 1 秒（省码率，静止桌面基本不涨流量）。
+        // 应急 GOP = 200ms（fps/5，60fps → 12）：控制端一旦"要 IDR 但要不到"，就切到这一档，
+        // 这样后续任何一次请求最坏 200ms 就能等到真 IDR。ffmpeg 的 nvenc 没有运行时"立刻塞一个
+        // IDR"的接口（-forced-idr 只在管道启动那一帧生效），把 GOP 压到 200ms 是唯一能确定兑现
+        // "≤200ms 出 IDR"的做法；代价是码率上抬（离线实测 3s 样本 3.17MB → 6.52MB）。
+        int gop = Math.Max(8, fastGop ? fps / 5 : fps);
         // gdigrab 采集上限 60：更高档只能"抓 60 + 按目标帧率补帧输出"
         int grabFps = Math.Min(fps, 60);
         bool paceToFps = gdi && fps > grabFps;
@@ -750,9 +811,45 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             return;
         }
 
+        long now = Environment.TickCount64;
+        bool isFirstPacket = Interlocked.CompareExchange(ref _firstPacketTicks, now, 0) == 0;
+
         var packet = new EncodedPacket(buffer, length, keyframe, VideoCodec.H264);
         Interlocked.Increment(ref _packetsOut);
-        if (keyframe) Interlocked.Exchange(ref _lastKeyframeOutTicks, Environment.TickCount64);
+        if (keyframe)
+        {
+            long previousKeyframe = Interlocked.Exchange(ref _lastKeyframeOutTicks, now);
+            long pipeStart = Interlocked.Read(ref _pipeStartTicks);
+            long want = Interlocked.Exchange(ref _idrWantTicks, 0);
+            int gop = CurrentGop;
+
+            // 证据行 1：每条管道的第一帧必须是 IDR。以前这里全程静默，现场只能靠"客户端解码 0"
+            // 反推"码流里没有 IDR"，而真正的问题在两处（被控端参数 / 控制端解码器），谁也坐实不了。
+            if (previousKeyframe == 0)
+            {
+                Log.Ok($"[关键帧] 首帧=IDR（gop={gop} 管道启动后 {now - pipeStart}ms pid={ProcessId}）");
+            }
+
+            // 证据行 2：控制端请求 → 真 IDR 落流的实测延迟。
+            if (want != 0)
+            {
+                long t = now - want;
+                string way = pipeStart != 0 && want - pipeStart < 800 ? "重建" : "自然GOP";
+                if (t <= 200)
+                {
+                    Log.Ok($"[关键帧] 请求→IDR 已下发（gop={gop} t={t}ms 方式={way}）");
+                }
+                else
+                {
+                    // GOP=1s 的自然 IDR 最坏 1s 才到，这条如实记慢，不再谎报"已下发"。
+                    Log.Warn($"[关键帧] 请求→IDR 慢（gop={gop} t={t}ms > 200ms 方式={way}）");
+                }
+            }
+        }
+        else if (isFirstPacket)
+        {
+            Log.Error($"[关键帧] FAIL：管道首个出包不是 IDR（gop={CurrentGop} 首包 {length}B）");
+        }
         try
         {
             callback(packet);

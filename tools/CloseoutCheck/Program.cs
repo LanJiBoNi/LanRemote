@@ -433,6 +433,135 @@ if (mode == "idr")
     return disconnected ? 2 : 0;
 }
 
+if (mode == "idrdec")
+{
+    // 用法：CloseoutCheck idrdec <host> <port> <token> [seconds=12] [everyMs=1000] [fps=60] [outW=1446] [outH=904] [reqW=0] [reqH=0]
+    //
+    // 黑屏黑箱的端到端验收：只认控制端解码侧的证据。
+    //  1) 新会话 3 秒内出首帧（0.0fps 变正数）
+    //  2) 之后每 everyMs 请求一次关键帧，每秒的"解码 fps"必须落在 目标 ±10%
+    //  3) 本次会话起出来的 ffmpeg 解码器个数必须恒 = 1
+    // 以前只量"收包 fps"是量不出黑屏的：收包 60/s、解码 0.0fps 的会话在收包口径下完全达标。
+    int seconds = args.Length > 4 ? int.Parse(args[4]) : 12;
+    int everyMs = args.Length > 5 ? int.Parse(args[5]) : 1000;
+    int targetFps = args.Length > 6 ? int.Parse(args[6]) : 60;
+    // 渲染尺寸要跟真实窗口一致（1446×904 那条 GPU 缩放路径），否则 4K 原尺寸下载会把
+    // 解码吞吐压到个位数帧，量出来的不是"黑屏修没修好"，而是"PCIe 带宽不够"。
+    int outW = args.Length > 7 ? int.Parse(args[7]) : 1446;
+    int outH = args.Length > 8 ? int.Parse(args[8]) : 904;
+    int reqW = args.Length > 9 ? int.Parse(args[9]) : 0;
+    int reqH = args.Length > 10 ? int.Parse(args[10]) : 0;
+
+    string ffmpeg = FfmpegLocator.Locate(null) ?? string.Empty;
+    var surf = new CellSurface();
+    var pl = new VideoPipeline(surf, ffmpeg);
+    pl.NeedKeyframe = () => session.RequestKeyframe();
+
+    long pktCount = 0;
+    long firstFrameTick = 0;
+    bool disconnected = false;
+    session.Disconnected += _ => disconnected = true;
+
+    bool okc = session.Connect(host, port, token, monitorIndex: 0, maxFps: targetFps, clipboardSync: false, requestEncryption: true);
+    if (!okc) { Say("连接失败"); return 1; }
+
+    session.VideoHandler = p =>
+    {
+        Interlocked.Increment(ref pktCount);
+        Interlocked.CompareExchange(ref firstFrameTick, Environment.TickCount64, 0);
+        pl.Feed(p);
+    };
+    session.DisplayInfoReceived += d =>
+    {
+        if (d.Monitors.Count == 0) return;
+        var m = d.Monitors[Math.Clamp(d.ActiveMonitor, 0, d.Monitors.Count - 1)];
+        if (m.Width > 0) pl.Start(m.Width, m.Height, ack!.Codec, outW, outH, false);
+    };
+    int nW = ack!.Monitors[ack.ActiveMonitor].Width;
+    int nH = ack.Monitors[ack.ActiveMonitor].Height;
+    if (reqW > 0 && reqH > 0) { session.SendOutputSize(reqW, reqH); Thread.Sleep(300); }
+    session.SendQuality(targetFps, 0);
+    pl.Start(nW, nH, ack.Codec, outW, outH, false);
+    long startTick = Environment.TickCount64;
+    Say($"idrdec：目标 {targetFps}fps，原生 {nW}x{nH}，渲染 {outW}x{outH}，codec={ack.Codec}，ffmpeg={(ffmpeg.Length > 0 ? "有" : "缺")}");
+
+    // 只数"本次会话起出来的" ffmpeg：机器上可能还有别人（另一条控制端）的解码器，
+    // 按名字数总数会把它们算进来，那样"ffmpeg 恒=1"就永远不过。
+    DateTime runStart = DateTime.Now;
+    int OwnFfmpeg()
+    {
+        int n = 0;
+        foreach (var p in Process.GetProcessesByName("ffmpeg"))
+        {
+            try { if (p.StartTime >= runStart.AddSeconds(-2)) n++; }
+            catch { /* 进程刚退，拿不到启动时间 */ }
+            finally { p.Dispose(); }
+        }
+        return n;
+    }
+
+    // 首帧：只认管线自己的口径（解码器建起→第一帧出图），不再用"启动时刻"近似
+    int firstFrameMs = -1;
+    while (Environment.TickCount64 - startTick < 6000)
+    {
+        int v = pl.FirstFrameLatencyMs;
+        if (v >= 0) { firstFrameMs = v; break; }
+        Thread.Sleep(20);
+    }
+    Say($"idrdec：首帧 {firstFrameMs}ms（判据 ≤3000ms）");
+
+    // 给编码器/解码器 3 秒爬坡，之后才按秒催关键帧；基线取"不催关键帧"的 1 秒真实解码帧数
+    Thread.Sleep(3000);
+    disconnected = false;
+    long fSettle = Interlocked.Read(ref surf.Frames);
+    Thread.Sleep(1000);
+    Say($"idrdec：爬坡后不催关键帧的 1 秒解码 {(int)(Interlocked.Read(ref surf.Frames) - fSettle)} 帧（基线）");
+
+    int bad = 0;
+    int minDec = int.MaxValue, maxDec = 0;
+    int maxFf = 0;
+    for (int sec = 1; sec <= seconds; sec++)
+    {
+        long f0 = Interlocked.Read(ref surf.Frames);
+        int p0 = (int)Interlocked.Read(ref pktCount);
+        long t0 = Ms();
+        int reqs = 0;
+        while (Ms() - t0 < 1000)
+        {
+            session.RequestKeyframe();
+            reqs++;
+            Thread.Sleep(everyMs);
+        }
+
+        int dec = (int)(Interlocked.Read(ref surf.Frames) - f0);
+        int recv = (int)Interlocked.Read(ref pktCount) - p0;
+        int ff = OwnFfmpeg();
+        bool decOk = dec > 0 && Math.Abs(dec - targetFps) <= targetFps * 0.10;
+        bool ffOk = ff == 1;
+        if (!decOk || !ffOk) bad++;
+        if (dec > maxDec) maxDec = dec;
+        if (dec < minDec) minDec = dec;
+        if (ff > maxFf) maxFf = ff;
+
+        string txt = $"IDRDEC|sec={sec}|dec={dec}|recv={recv}|target={targetFps}|decOk={decOk}|ffmpeg={ff}|ffOk={ffOk}"
+                     + $"|reqs={reqs}|alive={!disconnected}|at={DateTime.Now:HH:mm:ss}";
+        lines.Add(txt);
+        Say(txt);
+        Flush();
+        if (disconnected) break;
+    }
+
+    bool pass = !disconnected && firstFrameMs >= 0 && firstFrameMs <= 3000 && bad == 0 && maxFf <= 1;
+    lines.Add($"IDRDEC-SUMMARY|first={firstFrameMs}|minDec={(minDec == int.MaxValue ? 0 : minDec)}|maxDec={maxDec}"
+              + $"|bad={bad}|maxFfmpeg={maxFf}|disconnected={disconnected}|verdict={(pass ? "通过" : "未通过")}");
+    Say($"idrdec 结束：首帧 {firstFrameMs}ms、解码最低 {minDec}/s 最高 {maxDec}/s、不达标秒数 {bad}、"
+        + $"本次会话 ffmpeg 峰值 {maxFf}、会话{(disconnected ? "已断开" : "存活")}、判定={(pass ? "通过" : "未通过")}");
+    Flush();
+    pl.Dispose();
+    session.Dispose();
+    return pass ? 0 : 2;
+}
+
 if (mode == "fps")
 {
     // 用法：CloseoutCheck fps <host> <port> <token> [settleSec=6] [cycles=1]
