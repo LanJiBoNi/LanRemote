@@ -66,7 +66,13 @@ public static class ResolutionGate
             return ResolutionGateResult.DirectPhysical;
         }
 
-        reason = $"target!=native({targetW}x{targetH}≠{native.NativeW}x{native.NativeH})";
+        // P1-D：放大档（目标面积大于物理屏原生）同样是 VirtualRequired——
+        // 但必须在 reason 里显式标出来，否则日志里"缩小档"和"放大档"混在一起，
+        // 排查时分不清这次是"把桌面缩小"还是"给超级屏撑大"。
+        bool upscale = (long)targetW * targetH > (long)native.NativeW * native.NativeH;
+        reason = $"target!=native({targetW}x{targetH}≠{native.NativeW}x{native.NativeH}"
+                 + (upscale ? "，放大档" : "，缩小档")
+                 + ")";
         return ResolutionGateResult.VirtualRequired;
     }
 }

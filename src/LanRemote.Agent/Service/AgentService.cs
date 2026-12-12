@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using LanRemote.Agent.Encoding;
 using LanRemote.Shared;
 
 namespace LanRemote.Agent.Service;
@@ -205,6 +206,19 @@ public static class AgentService
         ReportStatus(SERVICE_RUNNING, 0);
 
         Log.Ok($"服务已启动（SYSTEM，pid {Environment.ProcessId}），准备拉起会话内 worker");
+
+        // P0-B：服务启动这一路径也要清孤儿 ffmpeg。
+        // 服务被 Stop/重启时上一轮的 worker 与 ffmpeg 可能还在（强杀不触发任何收尾），
+        // 这里按"父进程 = 自己"扫一遍，不清的话它们会一直握着 DXGI 复制会话。
+        try
+        {
+            int swept = ChildProcessJob.SweepOrphans();
+            if (swept > 0) Log.Ok($"服务启动自检：回收 {swept} 个遗留 ffmpeg");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("服务启动清理 ffmpeg 孤儿异常：" + ex.Message);
+        }
 
         var supervisor = new Thread(SupervisorLoop)
         {

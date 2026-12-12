@@ -283,6 +283,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private int _trueColorSlowTicks;
     private int _pipelineSlowTicks;
     private long _lastPipelineHealTicks;
+    /// <summary>本机侧视频自愈（丢积压+重开解码器）的上次时刻：10 秒内最多一次，别把好画面反复打断。</summary>
+    private long _lastLocalHealTicks;
     private long _lastDisplayModeTicks;
     private DispatcherTimer? _healTimer;
 
@@ -2486,6 +2488,15 @@ public sealed partial class MainWindow : Window, IVideoSurface
             if (!list.Contains((w, h))) list.Add((w, h));
         }
 
+        // P1-D 放大档：3440×1440 / 3840×2160 / 5120×2880 / 7680×4320（8K 是上限）。
+        // 以前这套档位表里只有"比被控端小"的档，选不出任何放大档——用户要的"超级屏比我这块屏还大"
+        // 根本没入口。现在放开：目标面积可以大于物理屏原生，驱动/编码器真不支持时由被控端
+        // 按 VirtualModeLadder 的降级链退到最近可用档，并把原因写进日志（不许直接失败）。
+        foreach (var (w, h) in LanRemote.Shared.Video.VirtualModeLadder.UpscaleTiers.Reverse())
+        {
+            if (!list.Contains((w, h))) list.Add((w, h));
+        }
+
         return list;
     }
 
@@ -2508,11 +2519,30 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _videoWidth = width;
         _videoHeight = height;
 
-        // WPF 的合成面就是 Pbgra32，声明成 Bgra32 的话每帧 WritePixels 都会在 UI 线程上
-        // 做一次逐像素"直通→预乘"转换（3440×1440 实测 16 ms，一帧就吃光 60Hz 的 16.6 ms 预算）。
-        // 我们的帧 alpha 恒为 255，此时预乘与直通字节完全一致，直接按 Pbgra32 写就是 memcpy。
-        _bitmap = new WriteableBitmap(width, height, 96, 96, PixelFormats.Pbgra32, null);
-        _image.Source = _bitmap;
+        // P0-A 保帧：这里**不再**立刻换一张空白 WriteableBitmap。
+        // 以前的做法是"尺寸一变就换图"——用户在新管道吐出第一帧之前，看到的就是一张纯黑的图，
+        // 看起来和断链一模一样。现在只记下目标尺寸，真正的换图放到 RenderPending 里
+        // （"换图 + 写帧"在同一个 UI 节拍内完成，中间没有空白期，旧画面一直挂到新尺寸的第一帧到达）。
+    }
+
+    /// <summary>
+    /// 按需换渲染面。只有在"真的收到新尺寸的帧"时才调用，保证换图那一刻就有内容写进去。
+    /// WPF 的合成面就是 Pbgra32，声明成 Bgra32 的话每帧 WritePixels 都会在 UI 线程上
+    /// 做一次逐像素"直通→预乘"转换（3440×1440 实测 16 ms，一帧就吃光 60Hz 的 16.6 ms 预算）。
+    /// 我们的帧 alpha 恒为 255，此时预乘与直通字节完全一致，直接按 Pbgra32 写就是 memcpy。
+    /// </summary>
+    private WriteableBitmap EnsureBitmap(int width, int height)
+    {
+        if (_bitmap != null && _bitmap.PixelWidth == width && _bitmap.PixelHeight == height)
+        {
+            return _bitmap;
+        }
+
+        var bitmap = new WriteableBitmap(width, height, 96, 96, PixelFormats.Pbgra32, null);
+        _bitmap = bitmap;
+        _image.Source = bitmap;
+        Log.Info($"渲染面切到 {width}×{height}（旧画面保留到这一帧才换，切换期不黑屏）");
+        return bitmap;
     }
 
     public void OnVideoLatency(int milliseconds) => _netLatencyMs = milliseconds;
@@ -2597,7 +2627,16 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
         try
         {
+            // P0-A 保帧：尺寸变了才换图，而且换图与写帧在同一个 UI 节拍里完成。
+            int needW = _videoWidth > 0 ? _videoWidth : w;
+            int needH = _videoHeight > 0 ? _videoHeight : h;
             var bitmap = _bitmap;
+            if (needW > 0 && needH > 0
+                && (bitmap == null || bitmap.PixelWidth != needW || bitmap.PixelHeight != needH))
+            {
+                bitmap = EnsureBitmap(needW, needH);
+            }
+
             if (buffer != null && bitmap != null && w > 0 && h > 0 &&
                 x >= 0 && y >= 0 && x + w <= bitmap.PixelWidth && y + h <= bitmap.PixelHeight)
             {
@@ -3610,14 +3649,33 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _currentFps = _targetFps;
         _session?.SendQuality(_targetFps, 0, forceKeyframe: true, trueColor: EffectiveTrueColor());
 
-        // 关键：只有 Custom 是真的去改被控端显示器模式。从 Custom 切走时才需要发还原，
-        // 跟随被控端 ↔ 跟随当前显示屏之间来回切不用碰被控端的显示器（碰了就会白重建一次管线）。
-        bool wasCustom = _prevOutputMode == OutputMode.Custom;
+        // 关键（P1-E）：三条路径必须真的落到被控端，而不是只在本机缩放。
+        // 以前"跟随被控端 ↔ 跟随当前显示屏"之间来回切根本不发指令，于是选了「跟随当前显示屏（3440×1440）」
+        // 被控端什么也没发生——既没建超级屏、也没断物理屏，用户看到的只是画面被缩了一下。
+        // 现在：
+        //   跟随被控端（W×H）      → 发 0×0，退出超级屏、物理屏接回；
+        //   跟随当前显示屏（W×H）   → 发本机屏尺寸，让被控端按这个尺寸建超级屏（可大于被控端原生）；
+        //   其他分辨率（W×H）       → 发档位表里的尺寸。
         _prevOutputMode = mode;
-        if (_session is { IsConnected: true } && !_syncingOutputMode
-            && (mode == OutputMode.Custom || wasCustom))
+        if (_session is { IsConnected: true } && !_syncingOutputMode)
         {
-            SendDisplayMode(mode == OutputMode.Custom ? _customResW : 0, mode == OutputMode.Custom ? _customResH : 0);
+            if (mode == OutputMode.Custom)
+            {
+                Log.Info($"[跟随] 其他分辨率（{_customResW}×{_customResH}）→ 请求超级屏（物理屏保持无信号）");
+                SendDisplayMode(_customResW, _customResH, follow: 2);
+            }
+            else if (mode == OutputMode.ClientScreen)
+            {
+                var (cw, ch) = ClientScreenSize();
+                Log.Info($"[跟随] 跟随当前显示屏（{cw}×{ch}）→ 按本机屏尺寸建超级屏"
+                         + $"（被控端原生 {_nativeWidth}×{_nativeHeight}，允许放大）");
+                SendDisplayMode(cw, ch, follow: 1);
+            }
+            else
+            {
+                Log.Info($"[跟随] 跟随被控端（{_nativeWidth}×{_nativeHeight}）→ 退出超级屏，物理屏接回");
+                SendDisplayMode(0, 0, follow: 0);
+            }
         }
 
         UpdateOutputModeText();
@@ -3626,13 +3684,14 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
     /// <summary>
     /// 发"改被控端分辨率"指令。0×0 = 还原成连接前的模式。
+    /// follow 只是让被控端把"跟随被控端 / 跟随当前显示屏 / 其他分辨率"三条路径分开记日志。
     /// 同时记一笔时间：切换后十几秒内画面会抖，这段时间不参与管线自愈判定。
     /// </summary>
-    private void SendDisplayMode(int width, int height)
+    private void SendDisplayMode(int width, int height, byte follow = 0)
     {
         _lastDisplayModeTicks = Environment.TickCount64;
         _pipelineSlowTicks = 0;
-        _session?.SendDisplayMode(width, height);
+        _session?.SendDisplayMode(width, height, follow);
     }
 
     /// <summary>真正会生效的真彩状态：本机开了、且被控端这一版支持。</summary>
@@ -4013,10 +4072,25 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
         if (linkIdleMs < 4000)
         {
-            // 链路活着，只是这一帧没变化：不重建、不重连，只把看门狗归零。
+            // 链路活着，只是这一帧没变化：不重建、不重连。
             if (idleMs >= 5000 && _stallStage != 0)
             {
                 Log.Info($"画面静止 {idleMs} ms（被控端仍在回包），按静止处理，不重建");
+            }
+
+            // P0-C 本机这半边：链路活着但画面超过 2.5s 一帧都没动，
+            // 先只动本机（丢积压 + 重开解码器），绝不碰被控端的编码器、不断连接——
+            // 用户看到的"有连接、点击有效、就是画面不动"，十次里有九次是本机解码端卡住了。
+            if (idleMs >= 2500 && Environment.TickCount64 - _lastLocalHealTicks > 10_000)
+            {
+                _lastLocalHealTicks = Environment.TickCount64;
+                bool healed = _pipeline?.RestartDecoder() == true;
+                if (healed)
+                {
+                    session.FlushVideoQueue();
+                    session.RequestKeyframe();
+                    Log.Warn($"[视频自愈] 本机：{idleMs}ms 无新帧（链路仍在线），已丢弃积压并重开解码器");
+                }
             }
 
             _stallStage = 0;
@@ -4024,8 +4098,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
         }
 
         // 弹 UAC 时被控端要切换桌面、重建抓屏和编码，画面会停两三秒，这是正常过渡；
-        // 这期间它也顾不上回包，所以门槛放宽到 5 秒，不要在它正忙着恢复的时候再去添乱。
-        if (idleMs < 5000)
+        // 这期间它也顾不上回包，所以门槛放宽到 3 秒，不要在它正忙着恢复的时候再去添乱。
+        if (idleMs < 3000)
         {
             _stallStage = 0;
             return;
@@ -4058,7 +4132,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
             string name = _connectedName;
             int fps = _targetFps;
 
-            Disconnect("画面断流，正在重连");
+            Disconnect("画面中断，正在重连");
             Dispatcher.BeginInvoke(new Action(() =>
             {
                 _connecting = false;

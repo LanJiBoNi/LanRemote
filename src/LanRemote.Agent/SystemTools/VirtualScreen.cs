@@ -772,16 +772,12 @@ public static class VirtualScreen
             return true;
         }
 
-        // 虚拟屏只报有限几档（1080p / 1440p / 2160p），用户要的尺寸未必存在：
-        // 先找同尺寸同帧率，再找同尺寸，最后按像素面积取最接近的一档，绝不硬塞一个不存在的模式。
-        DEVMODE? exact = null;
-        DEVMODE? sameSize = null;
-        DEVMODE? nearest = null;
-        long wantArea = (long)wantW * wantH;
-        long bestDelta = long.MaxValue;
-
-        // P1-1：把这块输出的全模式表（W×H@Hz）留档一条 Info，作为真机判断 VDD 支不支持目标档位的证据。
+        // 虚拟屏只报有限几档，用户要的尺寸未必存在。P1-D 改成"放大档梯子 + 明确降级链"：
+        // 规则全部收在 VirtualModeLadder（纯函数、有单测）里，这里只负责把驱动模式表喂进去、
+        // 再把选中的那一档套上去。允许 target 大于物理屏原生（放大档），驱动不支持时降级并写明原因。
         var modeTable = new List<string>();
+        var entries = new List<DisplayModeEntry>();
+        var devModes = new List<DEVMODE>();
 
         for (int i = 0; i < 400; i++)
         {
@@ -789,30 +785,33 @@ public static class VirtualScreen
             if (!EnumDisplaySettings(deviceName, i, ref dm)) break;
 
             modeTable.Add($"{dm.dmPelsWidth}×{dm.dmPelsHeight}@{dm.dmDisplayFrequency}");
-
-            if (dm.dmPelsWidth == wantW && dm.dmPelsHeight == wantH)
-            {
-                if (fps <= 0 || dm.dmDisplayFrequency == wantFps)
-                {
-                    exact = dm;
-                    break;
-                }
-
-                sameSize ??= dm;
-                continue;
-            }
-
-            long delta = Math.Abs((long)dm.dmPelsWidth * dm.dmPelsHeight - wantArea);
-            if (delta < bestDelta)
-            {
-                bestDelta = delta;
-                nearest = dm;
-            }
+            entries.Add(new DisplayModeEntry((int)dm.dmPelsWidth, (int)dm.dmPelsHeight, (int)dm.dmDisplayFrequency));
+            devModes.Add(dm);
         }
 
         Log.Info($"[模式表] {deviceName} 共 {modeTable.Count} 档：{string.Join(", ", modeTable)}");
 
-        var target = exact ?? sameSize ?? nearest ?? current;
+        var pick = VirtualModeLadder.Pick((int)wantW, (int)wantH, (int)wantFps, entries);
+        if (pick.Degraded)
+        {
+            Log.Warn($"[降级] {deviceName} 请求 {wantW}×{wantH}@{wantFps} → 降级链 {pick.Chain}，"
+                     + $"实际 {pick.Width}×{pick.Height}@{pick.Hz}：{pick.Reason}");
+        }
+
+        DEVMODE? chosen = null;
+        foreach (var dm in devModes)
+        {
+            if (dm.dmPelsWidth != (uint)pick.Width || dm.dmPelsHeight != (uint)pick.Height) continue;
+            if (pick.Hz > 0 && dm.dmDisplayFrequency == (uint)pick.Hz)
+            {
+                chosen = dm;
+                break;
+            }
+
+            chosen ??= dm;
+        }
+
+        var target = chosen ?? current;
         target.dmPositionX = 0;
         target.dmPositionY = 0;
         target.dmFields |= DM_POSITION;

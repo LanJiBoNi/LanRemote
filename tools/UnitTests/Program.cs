@@ -83,9 +83,15 @@ Check("原生：编码宽 = 3440", native.EncW == 3440, native.EncW.ToString());
 Check("原生：渲染宽被压到 2560", native.RenW == 2560, native.RenW.ToString());
 Check("原生：渲染等比不失真", Math.Abs(native.RenH - 1072) <= 2, native.RenH.ToString());
 
-// 契约 2：绝不放大。被控端比本机屏小的时候，ClientScreen 模式不能放大去凑像素。
-var noUpscale = RenderSizePolicy.Resolve(1280, 720, OutputSizeMode.ClientScreen, 100, 3840, 2160);
-Check("小分辨率不被放大", noUpscale.EncW == 1280, noUpscale.EncW.ToString());
+// 契约 2（P1-E 改写）：允许放大。「跟随当前显示屏（W×H）」的语义是"按我这个尺寸建超级屏"，
+// 被控端原生更小时必须给足像素，否则就是"先缩再放大"两次重采样，文字必然发虚。
+var upscaleCase = RenderSizePolicy.Resolve(1280, 720, OutputSizeMode.ClientScreen, 100, 3840, 2160);
+Check("跟随当前显示屏允许放大（1280→3840）", upscaleCase.EncW == 3840 && upscaleCase.EncH == 2160,
+    $"{upscaleCase.EncW}x{upscaleCase.EncH}");
+
+// 契约 2b：放大也不许突破编码上限（3840），5K/8K 档只能收到上限，靠被控端降级链兜底。
+var upscaleCap = RenderSizePolicy.Resolve(2560, 1440, OutputSizeMode.ClientScreen, 100, 5120, 2880);
+Check("放大档封顶 MaxEncodeWidth", upscaleCap.EncW == RenderSizePolicy.MaxEncodeWidth, upscaleCap.EncW.ToString());
 
 // 契约 3：本机屏比被控端小时按屏走（3440 宽 → 2560 视觉上限内的等比结果）。
 var fitScreen = RenderSizePolicy.Resolve(3840, 2160, OutputSizeMode.ClientScreen, 100, 2560, 1440);
@@ -258,6 +264,74 @@ Check("宽等高不等 → VirtualRequired",
     ResolutionGate.Classify(2560, 1080, nativeSnap, false, out _) == ResolutionGateResult.VirtualRequired);
 Check("高等宽不等 → VirtualRequired",
     ResolutionGate.Classify(1920, 1600, nativeSnap, false, out _) == ResolutionGateResult.VirtualRequired);
+
+// 契约 5（P1-D）：放大档同样是 VirtualRequired，但 reason 必须标出"放大档"，
+// 否则日志里"缩小档"和"放大档"混在一起，事后分不清这次到底是缩还是撑。
+string upReason = string.Empty;
+var upGate = ResolutionGate.Classify(3840, 2160, nativeSnap, false, out upReason);
+Check("放大档 → VirtualRequired", upGate == ResolutionGateResult.VirtualRequired, upGate.ToString());
+Check("放大档 reason 标注", upReason.Contains("放大档", StringComparison.Ordinal), upReason);
+string downReason = string.Empty;
+ResolutionGate.Classify(1920, 1200, nativeSnap, false, out downReason);
+Check("缩小档 reason 标注", downReason.Contains("缩小档", StringComparison.Ordinal), downReason);
+
+// ───────────────── 超级屏模式梯子（VirtualModeLadder，P1-D） ─────────────────
+
+Console.WriteLine("VirtualModeLadder");
+
+// MENGYAN 上 MTT VDD 的实测模式表（\\.\DISPLAY46，25 档，最大 3840×2160）。
+// 放大档 3440×1440 / 5120×2880 / 7680×4320 都不在里面——这是降级链要覆盖的真实场景。
+var vddModes = new List<DisplayModeEntry>
+{
+    new(1920, 1080, 60), new(1920, 1080, 120), new(1920, 1200, 60),
+    new(2560, 1440, 60), new(2560, 1440, 120), new(2560, 1600, 60),
+    new(3840, 2160, 60), new(3840, 2160, 120),
+};
+
+// 契约 1：驱动里有目标档 → 直接用，不算降级（防"明明支持却退档"）。
+var exact4k = VirtualModeLadder.Pick(3840, 2160, 60, vddModes);
+Check("4K 档精确命中", !exact4k.Degraded && exact4k.Width == 3840 && exact4k.Height == 2160,
+    $"{exact4k.Width}x{exact4k.Height} degraded={exact4k.Degraded}");
+
+// 契约 2：3440×1440 驱动没有 → 退到 2560×1440（同高度，面积不大于请求），并给出链路与原因。
+var pick3440 = VirtualModeLadder.Pick(3440, 1440, 60, vddModes);
+Check("3440×1440 降级到 2560×1440", pick3440.Degraded && pick3440.Width == 2560 && pick3440.Height == 1440,
+    $"{pick3440.Width}x{pick3440.Height}");
+Check("3440 降级链含请求档", pick3440.Chain.Contains("3440×1440", StringComparison.Ordinal), pick3440.Chain);
+Check("3440 降级给原因", !string.IsNullOrWhiteSpace(pick3440.Reason), pick3440.Reason);
+
+// 契约 3：8K 请求必须走完整降级链，且绝不"偷偷放大"到比请求更大的一档。
+var pick8k = VirtualModeLadder.Pick(7680, 4320, 60, vddModes);
+Check("8K 降级不超请求面积", pick8k.Degraded && (long)pick8k.Width * pick8k.Height <= 7680L * 4320,
+    $"{pick8k.Width}x{pick8k.Height}");
+Check("8K 降级链依次经过 5K/4K", pick8k.Chain.Contains("5120×2880", StringComparison.Ordinal)
+                                   && pick8k.Chain.Contains("3840×2160", StringComparison.Ordinal), pick8k.Chain);
+
+// 契约 4：同尺寸不同帧率 → 用同尺寸（帧率降级要写进 Reason，不能静默改刷新率）。
+var hzFallback = VirtualModeLadder.Pick(1920, 1080, 90, vddModes);
+Check("90Hz 无档 → 同尺寸 1920×1080", !hzFallback.Degraded && hzFallback.Width == 1920 && hzFallback.Height == 1080,
+    $"{hzFallback.Width}x{hzFallback.Height}@{hzFallback.Hz}");
+Check("帧率降级有说明", hzFallback.Reason.Contains("Hz", StringComparison.Ordinal), hzFallback.Reason);
+
+// 契约 5：放大档判定（面积比较，不做比例容差）。
+Check("4K 相对 2560×1600 是放大档", VirtualModeLadder.IsUpscale(3840, 2160, 2560, 1600));
+Check("1920×1200 相对 2560×1600 不是放大档", !VirtualModeLadder.IsUpscale(1920, 1200, 2560, 1600));
+
+// ───────────────── 改分辨率指令的 follow 字段（P1-E） ─────────────────
+
+Console.WriteLine("DisplayModeMessage.Follow");
+
+// 契约 1：控制端选「跟随当前显示屏」时，follow=1 必须往返保住（被控端靠它把两条路径分开记）。
+var dmClient = DisplayModeMessage.Parse(new DisplayModeMessage { Width = 3440, Height = 1440, Follow = 1 }.Serialize());
+Check("follow=1 往返", dmClient.Follow == 1 && dmClient.Width == 3440 && dmClient.Height == 1440,
+    $"follow={dmClient.Follow} {dmClient.Width}x{dmClient.Height}");
+
+// 契约 2：旧控制端只发 4 字节（没有 follow）时必须按 0 解析，不能抛异常。
+var legacyW = new SpanWriter(8);
+legacyW.U16(0);
+legacyW.U16(0);
+var dmLegacy = DisplayModeMessage.Parse(legacyW.ToArray());
+Check("老格式（无 follow）按 0 处理", dmLegacy.Follow == 0 && dmLegacy.Width == 0);
 
 // ───────────────── 虚拟屏识别（VirtualScreenMatcher） ─────────────────
 

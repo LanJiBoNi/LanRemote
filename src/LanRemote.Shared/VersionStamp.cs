@@ -13,7 +13,7 @@ public static class VersionStamp
     /// 当前版本。**动了协议、界面行为或者要两端一起换的时候，一定要改这里**，
     /// 两端重新发布后才会重新对齐。
     /// </summary>
-    public const string Version = "1.1.0";
+    public const string Version = "1.1.1";
 
     /// <summary>给人看的版本串：v1.1.0。</summary>
     public static string Display => "v" + Version;

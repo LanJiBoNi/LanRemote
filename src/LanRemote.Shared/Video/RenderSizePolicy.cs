@@ -6,7 +6,7 @@ public enum OutputSizeMode
     /// <summary>跟随被控端：被控端多少分辨率就传多少。</summary>
     Native = 0,
 
-    /// <summary>跟随当前显示屏：按主控端这块屏能显示的大小传，绝不放大。</summary>
+    /// <summary>跟随当前显示屏：按主控端这块屏的像素传（P1-E 起允许放大，被控端会按这个尺寸建超级屏）。</summary>
     ClientScreen = 1,
 
     /// <summary>自定义缩放百分比（在 Native 基础上乘百分比）。</summary>
@@ -56,12 +56,14 @@ public static class RenderSizePolicy
         {
             case OutputSizeMode.ClientScreen:
                 {
-                    // 按本机这块屏能显示的大小传，等比缩、绝不放大：
-                    // 文字刚好 1:1 落到本机像素，既清楚又不白传像素。
+                    // 按本机这块屏的像素传。P1-E 起允许放大（fit > 1）：
+                    // 「跟随当前显示屏（3440×1440）」的语义是"按我这个尺寸建超级屏"，
+                    // 被控端原生更小时（2560×1600），这里该给 3440×1440 去建屏，
+                    // 而不是先缩到 2560 再让窗口放大回来（那等于两次重采样，文字必然发虚）。
+                    // 上限仍由 MaxEncodeWidth（3840）兜住，超出就等比收到上限。
                     double fit = Math.Min(
                         clientScreenW / (double)Math.Max(1, nativeW),
                         clientScreenH / (double)Math.Max(1, nativeH));
-                    if (fit > 1) fit = 1;
                     if (fit <= 0) fit = 1;
 
                     baseW = Even(Math.Max(320, (int)Math.Round(nativeW * fit)));

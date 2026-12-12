@@ -909,7 +909,7 @@ internal static class MainLayout
                 <!-- ── 分辨率（改的是超级屏的模式，不动物理屏） ── -->
                 <TextBlock Text="分辨率" Foreground="{StaticResource CaptionBrush}" FontSize="10.5" Margin="2,2,0,5"/>
                 <ComboBox x:Name="OutputModeBox" Style="{StaticResource Combo}"/>
-                <TextBlock Text="调整分辨率会使用超级屏（虚拟显示器）：物理屏不变，退出时自动还原；档位按被控端原生比例列出，不会改变宽高比"
+                <TextBlock Text="调整分辨率会使用超级屏（虚拟显示器）：物理屏断信号，退出时自动还原；「跟随当前显示屏」按本机屏尺寸建超级屏（可大于被控端原生），驱动没有该档位时自动降级并写明原因"
                            Foreground="{StaticResource CaptionBrush}" FontSize="10.5" TextWrapping="Wrap"
                            Margin="2,6,0,0"/>
                 <ComboBox x:Name="CustomResBox" Style="{StaticResource Combo}" Visibility="Collapsed"

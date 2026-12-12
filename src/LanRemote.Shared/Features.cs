@@ -510,18 +510,29 @@ public sealed class DisplayModeMessage
     public int Width { get; init; }
     public int Height { get; init; }
 
+    /// <summary>
+    /// 跟随语义（P1-E）：控制端到底选的是哪一档。只用于日志判定与回执，不参与套模式逻辑。
+    /// 0=跟随被控端，1=跟随当前显示屏，2=其他分辨率（自定义）。旧控制端不带这个字段，按 0 处理。
+    /// </summary>
+    public byte Follow { get; init; }
+
     public byte[] Serialize()
     {
+        // 字段只做尾部追加：老被控端按 4 字节读，多的这个字节它不读也不会崩（SpanReader 只读自己需要的）。
         var w = new SpanWriter(8);
         w.U16((ushort)Math.Clamp(Width, 0, 16384));
         w.U16((ushort)Math.Clamp(Height, 0, 16384));
+        w.U8(Follow);
         return w.ToArray();
     }
 
     public static DisplayModeMessage Parse(ReadOnlySpan<byte> payload)
     {
         var r = new SpanReader(payload);
-        return new DisplayModeMessage { Width = r.U16(), Height = r.U16() };
+        int width = r.U16();
+        int height = r.U16();
+        byte follow = payload.Length >= 5 ? r.U8() : (byte)0;
+        return new DisplayModeMessage { Width = width, Height = height, Follow = follow };
     }
 }
 

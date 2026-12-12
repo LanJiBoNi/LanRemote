@@ -13,7 +13,7 @@ string mode = args.Length > 0 ? args[0].ToLowerInvariant() : "ready";
 string host = args.Length > 1 ? args[1] : "192.168.31.8";
 int port = args.Length > 2 ? int.Parse(args[2]) : 8765;
 string token = args.Length > 3 ? args[3] : "LAN2026";
-int recoverFps = args.Length > 4 ? int.Parse(args[4]) : 50;
+int recoverFps = args.Length > 4 && int.TryParse(args[4], out int rf) ? rf : 50;
 
 var clock = Stopwatch.StartNew();
 long Ms() => clock.ElapsedMilliseconds;
@@ -370,6 +370,189 @@ void Flush()
 }
 lines.Add($"mode={mode} host={host}:{port} at={DateTime.Now:yyyy-MM-dd HH:mm:ss}");
 Flush();
+
+if (mode == "fps")
+{
+    // 用法：CloseoutCheck fps <host> <port> <token> [settleSec=6] [cycles=1]
+    // 帧率切换回归：60 → 90 → 120 → 60。主指标是"发出切换请求到客户端拿到下一帧"的耗时，
+    // 副指标是切换窗口内的最大帧间隔（≈客户端画面停住的时间）。全程不注入任何键鼠。
+    int settleSec = args.Length > 4 ? int.Parse(args[4]) : 6;
+    int cycles = args.Length > 5 ? int.Parse(args[5]) : 1;
+
+    long lastPkt = 0;
+    int pktCount = 0;
+    session.VideoHandler = p =>
+    {
+        Interlocked.Increment(ref pktCount);
+        Interlocked.Exchange(ref lastPkt, Ms());
+    };
+
+    session.SendQuality(60, 0);
+    Say($"fps 回归：起点 60，settle={settleSec}s，cycles={cycles}");
+    long warmEnd = Ms() + settleSec * 1000L;
+    while (Ms() < warmEnd) Thread.Sleep(250);
+
+    void Step(int tier)
+    {
+        int before = Volatile.Read(ref pktCount);
+        long t0 = Ms();
+        long prevFrame = t0;
+        long firstDelay = -1, gapMax = 0;
+        session.SendQuality(tier, 0);
+        long winEnd = t0 + 3000;
+        while (Ms() < winEnd)
+        {
+            long cur = Volatile.Read(ref lastPkt);
+            if (cur > prevFrame)
+            {
+                if (firstDelay < 0) firstDelay = cur - t0;
+                long gap = cur - prevFrame;
+                if (gap > gapMax) gapMax = gap;
+                prevFrame = cur;
+            }
+            Thread.Sleep(2);
+        }
+        int during = Volatile.Read(ref pktCount) - before;
+        lines.Add($"FPS|tier={tier}|elapsedFirstFrame={firstDelay}ms|maxGapMs={gapMax}|framesIn3s={during}|at={DateTime.Now:HH:mm:ss}");
+        Say($"切帧率→{tier}fps：首帧 {firstDelay}ms，窗口最大帧间隔 {gapMax}ms，3s 内 {during} 帧");
+        Flush();
+        Thread.Sleep(settleSec * 1000);
+    }
+
+    int[] tiers = { 90, 120, 60 };
+    for (int c = 0; c < cycles; c++)
+    {
+        Say($"—— 第 {c + 1} 轮切档 ——");
+        foreach (int t in tiers) Step(t);
+    }
+
+    session.SendQuality(60, 0);
+    Thread.Sleep(2000);
+    session.Dispose();
+    Say("fps 回归结束（体面断开，未注入任何输入）");
+    return 0;
+}
+
+if (mode == "follow")
+{
+    // 用法：CloseoutCheck follow <host> <port> <token> <W> <H> [nativeW] [nativeH] [holdSec=6]
+    // 走"跟随当前显示屏"这条路径（DisplayModeMessage.Follow=1）：按请求尺寸建超级屏，
+    // 允许大于物理屏原生。被控端日志里应当出现 gate=VirtualRequired path=TryEnter 与 物理屏已断信号。
+    int w = args.Length > 4 ? int.Parse(args[4]) : 3440;
+    int h = args.Length > 5 ? int.Parse(args[5]) : 1440;
+    int holdSec = args.Length > 8 ? int.Parse(args[8]) : 6;
+    if (ack == null || ack.Monitors.Count == 0) { Say("没拿到显示器信息"); return 1; }
+    var mon = ack.Monitors[Math.Clamp(ack.ActiveMonitor, 0, ack.Monitors.Count - 1)];
+    int nW = args.Length > 6 ? int.Parse(args[6]) : mon.Width;
+    int nH = args.Length > 7 ? int.Parse(args[7]) : mon.Height;
+
+    long lastPkt = 0;
+    int pktCount = 0;
+    session.VideoHandler = p =>
+    {
+        Interlocked.Increment(ref pktCount);
+        Interlocked.Exchange(ref lastPkt, Ms());
+    };
+
+    session.SendQuality(60, 0);
+    Thread.Sleep(3000);
+
+    int before = Volatile.Read(ref pktCount);
+    long t0 = Ms();
+    long prevFrame = t0;
+    long firstDelay = -1, gapMax = 0;
+    session.SendDisplayMode(w, h, follow: 1);
+    Say($"跟随当前显示屏 →{w}x{h}（原生 {nW}x{nH}）已发出");
+    long winEnd = t0 + holdSec * 1000L;
+    while (Ms() < winEnd)
+    {
+        long cur = Volatile.Read(ref lastPkt);
+        if (cur > prevFrame)
+        {
+            if (firstDelay < 0) firstDelay = cur - t0;
+            long gap = cur - prevFrame;
+            if (gap > gapMax) gapMax = gap;
+            prevFrame = cur;
+        }
+        Thread.Sleep(2);
+    }
+    lines.Add($"FOLLOW|request={w}x{h}|native={nW}x{nH}|firstFrame={firstDelay}ms|maxGapMs={gapMax}|frames={Volatile.Read(ref pktCount) - before}|at={DateTime.Now:HH:mm:ss}");
+    Say($"跟随结果：首帧 {firstDelay}ms，最大帧间隔 {gapMax}ms，{holdSec}s 内 {Volatile.Read(ref pktCount) - before} 帧");
+    Flush();
+
+    // 收尾：发"跟随被控端"=退出超级屏，物理屏接回；然后断开
+    Say($"还原：请求回到原生 {nW}x{nH}（跟随被控端）");
+    session.SendDisplayMode(nW, nH, follow: 0);
+    Thread.Sleep(5000);
+    session.SendQuality(60, 0);
+    Thread.Sleep(1500);
+    session.Dispose();
+    Say("follow 结束（体面断开，未注入任何输入）");
+    return 0;
+}
+
+if (mode == "push")
+{
+    // 用法：CloseoutCheck push <host> <port> <token> <本地exe路径>
+    // 先用产品自己的文件通道把新包传到被控端 recv，再发 InstallUpdate 让它原地替换。
+    string localExe = args.Length > 4 ? args[4] : @"dist\AgentSingle\LanRemote.Agent.exe";
+    if (!File.Exists(localExe)) { Say($"包不存在：{localExe}"); return 1; }
+
+    long size = new FileInfo(localExe).Length;
+    Say($"上传 {Path.GetFileName(localExe)}（{size / 1024 / 1024} MB）→ 被控端 recv 目录");
+
+    var fc = new FileClient(p => { session.SendFilePayload(p); return true; }, Path.GetTempPath());
+    bool done = false, failed = false;
+    fc.Progress += pr =>
+    {
+        if (pr.Direction != FileDirection.Upload) return;
+        if (pr.Failed) { failed = true; Say($"上传失败：{pr.Message}"); }
+        if (pr.Finished && !pr.Failed) done = true;
+    };
+    session.FileXferReceived += p => fc.Handle(p);
+    Thread.Sleep(500);
+    fc.Upload(localExe);
+
+    long upDeadline = Ms() + Math.Max(60_000, size / 1024 / 1024 * 4000);
+    while (Ms() < upDeadline && !done && !failed) Thread.Sleep(500);
+    lines.Add($"push upload done={done} failed={failed}");
+    Flush();
+    if (!done)
+    {
+        Say("上传没完成，放弃本次更新");
+        session.Dispose();
+        return 1;
+    }
+
+    Say("上传完成，发送 InstallUpdate…");
+    session.SendControl(ControlAction.InstallUpdate);
+    Thread.Sleep(6000);
+    session.Dispose();
+
+    long deadline = Ms() + 120_000;
+    while (Ms() < deadline)
+    {
+        Thread.Sleep(3000);
+        var probe = new ClientSession();
+        HelloAckMessage? back = null;
+        probe.HandshakeCompleted += a => back = a;
+        bool ok = probe.Connect(host, port, token, monitorIndex: 0, maxFps: 60, clipboardSync: false, requestEncryption: true);
+        probe.Dispose();
+        if (ok && back != null)
+        {
+            Say($"被控端已回来：app={back.AppVersion} fps={back.Fps} 屏数={back.Monitors.Count}");
+            lines.Add($"push ok app={back.AppVersion}");
+            Flush();
+            return 0;
+        }
+        Say("还没回来，继续等…");
+    }
+
+    lines.Add("push timeout");
+    Flush();
+    Say("120 秒内没回来");
+    return 1;
+}
 
 if (mode == "ready")
 {

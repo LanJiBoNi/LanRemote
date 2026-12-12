@@ -58,6 +58,10 @@ public sealed class AgentSession
     private long _framesAtRebuild;
     /// <summary>最后一个视频包发出的时刻；看门狗用它判断编码器是否真在出流。</summary>
     private long _lastPacketTicks;
+    /// <summary>最后一个关键帧（IDR）发出的时刻：P0-A 预热切换靠它判"新管道真的出图了"。</summary>
+    private long _lastIdrTicks;
+    /// <summary>正在做有意的切档（改分辨率/改帧率/重建）：这段时间看门狗不许插手。</summary>
+    private volatile bool _switchInFlight;
     /// <summary>当前编码器起来（或重建）的时刻，看门狗只统计这之后的包。</summary>
     private long _encoderStartedTicks;
     /// <summary>已经上报过多少次"输入被系统拦下"，避免重复刷提示。</summary>
@@ -293,6 +297,9 @@ public sealed class AgentSession
 
             var codecWatch = new Thread(CodecWatchdog) { IsBackground = true, Name = "codec-watch" };
             codecWatch.Start();
+
+            var videoWatch = new Thread(VideoWatchdogLoop) { IsBackground = true, Name = "video-watch" };
+            videoWatch.Start();
 
             var keyWatch = new Thread(StuckKeyWatch) { IsBackground = true, Name = "stuck-key" };
             keyWatch.Start();
@@ -610,8 +617,8 @@ public sealed class AgentSession
 
                 bool vFlowing = false;
                 // 1.5 秒就够判定了：gdigrab 是同步 BitBlt，正常 200ms 内就出帧。
-                // 以前等 3 秒，切换窗口里白等的那 3 秒就是用户看到的"切完卡住不动"。
-                while (Environment.TickCount64 - vTicks < 1500)
+                // 现在压到 800ms：P0-A 要的是"切档别像断链"，这段白等的时间直接算在用户体验里。
+                while (Environment.TickCount64 - vTicks < 800)
                 {
                     if (Interlocked.Read(ref _framesSent) - vBefore >= 3) { vFlowing = true; break; }
                     if (!vgrab.IsAlive) break;
@@ -686,6 +693,14 @@ public sealed class AgentSession
                         while (Environment.TickCount64 - beforeTicks < 2500)
                         {
                             if (Interlocked.Read(ref _framesSent) - beforeFrames >= 3) { flowing = true; break; }
+                            // P0-A：静止桌面上 DXGI 本来就不爱出帧，等满 2.5 秒纯属浪费切档时间。
+                            // 只要已经出过帧、且撑过了 900ms（证明不是"起得来但立刻死"），就按起流处理。
+                            if (Environment.TickCount64 - beforeTicks > 900
+                                && Interlocked.Read(ref _framesSent) - beforeFrames >= 1)
+                            {
+                                flowing = true;
+                                break;
+                            }
                             if (!grab.IsAlive) break;
                             Thread.Sleep(40);
                         }
@@ -861,7 +876,202 @@ public sealed class AgentSession
         Interlocked.Exchange(ref _perfS2Lost, 0);
     }
 
-    private void RebuildPipeline(int monitorIndex)
+    /// <summary>
+    /// P0-A 预热式帧率切换：新管道先起、拿到"它自己"的第一帧 IDR 后再停旧管道切流。
+    ///
+    /// 原来的做法是 StopProcessLocked → StartProcessLocked：旧 ffmpeg 停掉到新 ffmpeg 吐出 IDR
+    /// 之间有一个几百毫秒到一秒多的"没有任何帧"的窗口，控制端在这段里只能对着上一帧不动或被清空，
+    /// 用户看到的就是"切一下帧率像断了一次链"。
+    ///
+    /// 上一轮半成品有两个会让它白干的问题，这里一并修掉：
+    ///   1) 判定用的是全局 _lastIdrTicks——旧管道自己在出 IDR（GOP≈1 秒），随便一帧就被当成
+    ///      "新管道出 IDR 了"，于是新管道还没吐任何东西就被切上来，正好又变成黑屏。现在只认新管道
+    ///      自己的回调（Sink 里闭包记账），与旧管道彻底隔离。
+    ///   2) 两路管道并存期间新旧包交替进通路，控制端的解码器会在 A 流的参考帧上解 B 流的 P 帧，
+    ///      花屏/冻结到下一个 IDR。现在新管道切流前**只缓存不发送**（流的首包就是 IDR，缓存起点
+    ///      天然可解码），切流时先静音旧管道（H264Encoder.Mute），再把缓存按序一次补发，之后转直通。
+    /// </summary>
+    /// <param name="newFps">目标帧率</param>
+    /// <param name="newBitrate">目标码率</param>
+    /// <param name="detail">结果说明（写日志用）</param>
+    private bool ApplyQualityWarm(int newFps, int newBitrate, out string detail)
+    {
+        detail = string.Empty;
+        var old = _encoder as H264Encoder;
+        if (old == null || !old.IsGrabMode || _ffmpegPath == null || _monitorOff)
+        {
+            detail = "不是抓屏管道/关屏中，走整条重建";
+            return false;
+        }
+
+        var sw = Stopwatch.StartNew();
+
+        // 首帧 IDR 的等待预算：像素越多，gdigrab 第一帧越慢（4K 实测 200~700ms）
+        var p = old.Params;
+        long px = (long)p.Width * p.Height;
+        int waitMs = (int)Math.Clamp(700 + px / 12_000, 700, 2000);
+
+        // 新管道的"首包起缓存"：流的首包一定 IDR，所以缓存起点就是可解码起点。
+        // 上限按包数而不是字节数——切流发生在 IDR 之后 10~30ms，正常只缓存 1~3 包；
+        // 24 包只是防止极端情况下把内存吃满，真溢出就丢掉多出的尾部（最多多花屏一帧）。
+        const int pendingCap = 24;
+        var pending = new List<(byte[] Data, bool Key)>(pendingCap);
+        bool overflow = false;
+
+        // 0=缓存（切流前） 1=直通（已切流） 2=丢弃（预热失败/已收尾，此时旧管道是唯一的合法来源）
+        int mode = 0;
+        long firstIdrTicks = 0;
+
+        void Sink(EncodedPacket packet)
+        {
+            lock (pending)
+            {
+                if (mode == 2) return;
+
+                if (mode == 1)
+                {
+                    WriteVideoPacket(packet.Span, packet.Keyframe);
+                    return;
+                }
+
+                if (packet.Keyframe) Interlocked.Exchange(ref firstIdrTicks, Environment.TickCount64);
+
+                if (pending.Count >= pendingCap)
+                {
+                    overflow = true;
+                    return;
+                }
+
+                var copy = new byte[packet.Length];
+                packet.Span.CopyTo(copy);
+                pending.Add((copy, packet.Keyframe));
+            }
+        }
+
+        _switchInFlight = true;
+        H264Encoder? fresh = null;
+        try
+        {
+            fresh = StartGrabEncoderLike(old, newFps, newBitrate, Sink, out string how);
+            if (fresh == null)
+            {
+                detail = $"预热起管道失败（{how}）";
+                return false;
+            }
+
+            bool sawIdr = false;
+            while (sw.ElapsedMilliseconds < waitMs)
+            {
+                if (Interlocked.Read(ref firstIdrTicks) != 0) { sawIdr = true; break; }
+                if (!fresh.IsAlive) break;
+                Thread.Sleep(10);
+            }
+
+            if (!sawIdr)
+            {
+                // 新管道没拿到 IDR：不切流，把旧的留着。退回顺序切换（TryUpdateQuality 内部会拆旧再建）
+                lock (pending) { mode = 2; pending.Clear(); }
+                fresh.Dispose();
+                detail = $"预热 {sw.ElapsedMilliseconds}ms 未拿到首帧 IDR（{how}），退回顺序切换";
+                return false;
+            }
+
+            // 切流：先静音旧管道（防混流），再把新管道缓存按序补发，最后转直通。
+            old.Mute();
+            long flipTicks;
+            lock (pending)
+            {
+                foreach (var (data, key) in pending) WriteVideoPacket(data, key);
+                pending.Clear();
+                mode = 1;
+                flipTicks = Environment.TickCount64;
+            }
+
+            _encoder = fresh;
+            _encoderStartedTicks = flipTicks;
+            _maxFps = newFps;
+
+            // 收旧管道：它已经在静音前一直出帧，所以"没有帧"的空窗只有静音→补发的那几微秒
+            try { old.Dispose(); } catch { /* 忽略 */ }
+
+            detail = $"预热成功 {how} @ {newFps}fps {newBitrate}kbps，切流用时 {sw.ElapsedMilliseconds}ms"
+                     + (overflow ? "（缓存曾溢出，尾部有丢包）" : string.Empty);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            lock (pending) { mode = 2; pending.Clear(); }
+            try { fresh?.Dispose(); } catch { /* 忽略 */ }
+            detail = $"预热异常：{ex.Message}";
+            return false;
+        }
+        finally
+        {
+            // 失败路径上从这里起新管道的包一律丢弃：此时旧管道才是控制端正在解的那条，
+            // 让失败的新管道继续往通路里塞包，等于把两路流混在一起。
+            lock (pending)
+            {
+                if (mode == 0) mode = 2;
+                pending.Clear();
+            }
+
+            _switchInFlight = false;
+        }
+    }
+
+    /// <summary>按"和模板同一种抓屏方式"起一条新管道（预热切换专用），包一律交给 <paramref name="sink"/>。</summary>
+    private H264Encoder? StartGrabEncoderLike(H264Encoder template, int fps, int bitrate,
+        Action<EncodedPacket> sink, out string how)
+    {
+        how = "unknown";
+        if (_ffmpegPath == null) return null;
+        var monitor = _monitors[Math.Clamp(_monitorIndex, 0, _monitors.Count - 1)];
+        var fresh = new H264Encoder(_ffmpegPath)
+        {
+            ClockOffsetMs = _clockOffsetMs,
+            ClockAligned = _clockAligned,
+            ClockSource = () => (_clockOffsetMs, _clockAligned),
+            Hevc = PlanCodec() == VideoCodec.H265,
+            TrueColor = _trueColor,
+        };
+
+        try
+        {
+            if (template.IsGdi)
+            {
+                var (gx, gy) = template.GdiOrigin;
+                fresh.StartGdi(gx, gy, monitor.Width, monitor.Height, fps, bitrate, sink, _outputWidth, _outputHeight);
+                how = $"gdigrab {monitor.Width}×{monitor.Height}";
+            }
+            else
+            {
+                fresh.StartGrab(template.GrabOutputIndex, monitor.Width, monitor.Height, fps, bitrate, sink,
+                    _outputWidth, _outputHeight);
+                how = $"ddagrab #{template.GrabOutputIndex}";
+            }
+
+            return fresh;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[切档] 预热起管道失败：{ex.Message}");
+            try { fresh.Dispose(); } catch { /* 忽略 */ }
+            return null;
+        }
+    }
+
+    /// <summary>管线重建的互斥：切档线程、捕获线程、视频看门狗都可能要求重建，串起来别互相拆。</summary>
+    private readonly object _pipelineGate = new();
+
+    private void RebuildPipeline(int monitorIndex, int flowWaitMs = 1500)
+    {
+        lock (_pipelineGate)
+        {
+            RebuildPipelineLocked(monitorIndex, flowWaitMs);
+        }
+    }
+
+    private void RebuildPipelineLocked(int monitorIndex, int flowWaitMs = 1500)
     {
         _encoder?.Dispose();
         _encoder = null;
@@ -902,8 +1112,14 @@ public sealed class AgentSession
         // 否则兜底到点会把物理屏点亮，用户至少不会对着一块永远黑的屏。
         if (VirtualScreen.Active)
         {
-            // O2：首段出帧判定已达 3 帧就不再等第二个 1.5s；否则再走一次 WaitFrames 兜底。
-            bool flowing = Interlocked.Read(ref _framesSent) - _framesAtRebuild >= 3 || WaitFrames(1500, 3);
+            // O2：首段出帧判定已达 3 帧就不再等第二个 1.5s；否则再走一次兜底。
+            // P0-A：判定必须落到"**这条**新管道"上——切档时旧管道还在出帧，
+            // 用会话级 _framesSent 差值会被旧帧直接骗过去（上一版就是这样在新管道还没吐包时
+            // 就宣布"已确认"）。所以优先问新编码器自己要包数。
+            var freshEncoder = _encoder as H264Encoder;
+            bool flowing = freshEncoder != null
+                ? freshEncoder.WaitPackets(freshEncoder.PacketsOut + 3, flowWaitMs)
+                : WaitFrames(flowWaitMs, 3);
             if (flowing)
             {
                 VirtualScreen.Confirm();
@@ -1018,16 +1234,23 @@ public sealed class AgentSession
         _perfS2.Add(PerfTrace.Us(Stopwatch.GetTimestamp() - start));
     }
 
-    private void OnPacket(EncodedPacket packet)
+    private void OnPacket(EncodedPacket packet) => WriteVideoPacket(packet.Span, packet.Keyframe);
+
+    /// <summary>
+    /// 真正把一包视频写进通路。单独拆出来是为了让"预热切换的补发"能直接复用同一套记账，
+    /// 不用为了补发去伪造 EncodedPacket（那个类的缓冲区是 ArrayPool 借来的，伪造成本高且容易还错池）。
+    /// </summary>
+    private void WriteVideoPacket(ReadOnlySpan<byte> payload, bool keyframe)
     {
         var conn = _conn;
         if (conn == null || !_running) return;
 
-        if (conn.TryWrite(MessageType.Video, packet.Span))
+        if (conn.TryWrite(MessageType.Video, payload))
         {
             if (PerfTrace.Enabled) PerfMarkPacketOut();
             Interlocked.Increment(ref _framesSent);
             Interlocked.Exchange(ref _lastPacketTicks, Environment.TickCount64);
+            if (keyframe) Interlocked.Exchange(ref _lastIdrTicks, Environment.TickCount64);
             WarnIfInputBlocked(conn);
         }
     }
@@ -1101,6 +1324,97 @@ public sealed class AgentSession
         }
     }
 
+    // ─────────────────────────── 视频看门狗（P0-C） ───────────────────────────
+
+    /// <summary>
+    /// "有连接、点击有效、但画面不显示"的自愈看门狗。
+    ///
+    /// 现场症状就是这个典型的"假活"：输入通道（键鼠）还在工作，视频通道已经不出帧，
+    /// 用户的感受是"点了有反应，就是看不见画面"。以前没有任何一方主动发现这件事：
+    /// 控制端看到的是"画面静止"（和真正静止的桌面分不开），被控端则认为"会话还在"。
+    ///
+    /// 判定与动作：
+    ///   会话在线 + 出过帧 + 连续 &gt; 2s 没有新的视频包 → 立刻重建采集/编码管道，日志打 [视频自愈]（含耗时与原因）；
+    ///   重建期间最后一帧不撤（控制端本地保帧），连续 3 次自愈都失败才断会话，并明确告诉控制端"画面中断，正在重连"。
+    /// 有意切档（改分辨率/改帧率/重建）期间 _switchInFlight 为真，看门狗不插手，避免和切档互相拆管道。
+    /// </summary>
+    private void VideoWatchdogLoop()
+    {
+        const int idleThresholdMs = 2000;
+        const int maxConsecutiveFailures = 3;
+        int failures = 0;
+
+        while (_running)
+        {
+            Thread.Sleep(400);
+            if (!_running) break;
+
+            try
+            {
+                if (_switchInFlight || _monitorOff) continue;
+                if (_encoder == null) continue;
+
+                long last = Interlocked.Read(ref _lastPacketTicks);
+                if (last == 0) continue;   // 还没出过第一帧：交给握手/起流的正常等待
+
+                long idle = Environment.TickCount64 - last;
+                if (idle < idleThresholdMs)
+                {
+                    if (failures != 0) failures = 0;
+                    continue;
+                }
+
+                long t0 = Environment.TickCount64;
+                Log.Warn($"[视频自愈] 触发：{idle}ms 无新帧（会话仍在线、编码器进程 "
+                         + $"{(_encoder is H264Encoder { IsAlive: var alive } && alive ? "在" : "已退出")}, 原因=视频通道不出帧），开始重建采集/编码管道");
+
+                bool recovered;
+                long cost;
+                _switchInFlight = true;
+                try
+                {
+                    RebuildPipeline(_monitorIndex);
+                    recovered = WaitFrames(2500, 3);
+                    cost = Environment.TickCount64 - t0;
+                }
+                finally
+                {
+                    _switchInFlight = false;
+                }
+
+                if (recovered)
+                {
+                    failures = 0;
+                    Log.Ok($"[视频自愈] 完成：重建用时 {cost}ms，管道已恢复出帧（画面继续，保帧未清）");
+                    Interlocked.Exchange(ref _lastPacketTicks, Environment.TickCount64);
+                    continue;
+                }
+
+                failures++;
+                Log.Error($"[视频自愈] 失败 {failures}/{maxConsecutiveFailures}：重建后 {cost}ms 内仍无新帧");
+
+                if (failures >= maxConsecutiveFailures)
+                {
+                    // 3 次都不成：不再静默黑屏，明确告诉控制端这次是真的断了，让它重连
+                    Log.Error($"[视频自愈] 连续 {failures} 次失败，判定视频通道不可恢复，断开会话让控制端重连");
+                    try
+                    {
+                        SendControlAck(ControlAction.RestartVideo, false, "画面中断，正在重连");
+                    }
+                    catch { /* 忽略 */ }
+                    RequestStop();
+                    break;
+                }
+
+                Interlocked.Exchange(ref _lastPacketTicks, Environment.TickCount64);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[视频自愈] 看门狗异常：{ex.Message}");
+            }
+        }
+    }
+
     // ─────────────────────────────── 捕获循环 ───────────────────────────────
 
     private void CaptureLoop()
@@ -1146,15 +1460,35 @@ public sealed class AgentSession
                     ? requestedBitrate
                     : ComputeBitrate(monitorNow.Width, monitorNow.Height, newFps);
 
+                int oldFps = _maxFps;
                 if (newFps != _maxFps)
                 {
                     _maxFps = newFps;
                     Log.Info($"控制端请求帧率 {newFps}fps");
                 }
 
-                if (_encoder is H264Encoder h264)
+                if (_encoder is H264Encoder h264 && h264.IsGrabMode)
                 {
-                    h264.TryUpdateQuality(newFps, newBitrate);
+                    // P0-A：预热式切档。新管道先起、拿到 IDR 再停旧的，中间没有"没有帧"的窗口。
+                    var swSwitch = Stopwatch.StartNew();
+                    bool warm = ApplyQualityWarm(newFps, newBitrate, out string warmDetail);
+                    if (warm)
+                    {
+                        Log.Ok($"[切档] 帧率 {oldFps}→{newFps}fps 预热式切换完成：{warmDetail}"
+                               + $"（请求到切流 {swSwitch.ElapsedMilliseconds}ms，切换期无黑屏）");
+                    }
+                    else
+                    {
+                        Log.Warn($"[切档] 帧率 {oldFps}→{newFps}fps 预热未成：{warmDetail}，退回顺序切换");
+                        _switchInFlight = true;
+                        try { h264.TryUpdateQuality(newFps, newBitrate); }
+                        finally { _switchInFlight = false; }
+                        Log.Info($"[切档] 帧率 {newFps}fps 顺序切换已提交（总耗时 {swSwitch.ElapsedMilliseconds}ms）");
+                    }
+                }
+                else if (_encoder is H264Encoder h264Plain)
+                {
+                    h264Plain.TryUpdateQuality(newFps, newBitrate);
                 }
                 else
                 {
@@ -1626,11 +1960,42 @@ public sealed class AgentSession
         bool wantSuper = req.Width > 0 && req.Height > 0;
         bool ok;
         string detail;
+        var switchSw = Stopwatch.StartNew();
 
-        // 切模式之前必须先停抓屏：旧会话的句柄不放开，新起的抓屏会拿到"能出帧但只有 10fps"的假活状态。
-        StopPipelineForModeSwitch();
+        // P0-A：不再"先全拆、再全建"。
+        // 走虚拟屏（gdigrab）时旧管道能和新管道并存（两路 BitBlt 互不干扰），所以这里先不拆旧管道：
+        // 拓扑提交 → 新管道起来并出帧 → 才收掉旧管道。切换全程控制端一直有画面（客户端那边还有保帧）。
+        // 但只有"旧管道本来就是 gdigrab（说明已经在虚拟屏上）"才敢这么办：
+        // 旧管道如果是 ddagrab，它握着物理输出的 DXGI 复制会话，而这一档恰好要断物理屏的信号，
+        // 句柄不放开会把拓扑提交顶住（上一版"切模式前必须先停抓屏"那条现场结论就是这么来的）。
+        var oldEncoder = _encoder as H264Encoder;
+        var oldCapture = _capture;
+        bool oldIsGdi = oldEncoder is { IsGdi: true };
+        bool keepOldAlive = wantSuper && oldIsGdi;
+        if (wantSuper && oldEncoder != null && !oldIsGdi)
+        {
+            Log.Info($"[切档] 旧管道是 {oldEncoder.Name}（DXGI 抓屏），进超级屏这一档要先拆它："
+                     + "复制会话不放开会顶住物理屏断信号的拓扑提交，这一档按顺序切换，切换期靠控制端保帧");
+        }
 
-        if (wantSuper)
+        _switchInFlight = true;
+        try
+        {
+            if (keepOldAlive)
+            {
+                // 只清字段、不 Dispose：让旧管道继续出帧，等新管道拿到帧再收
+                _encoder = null;
+                _capture = null;
+                ResetStatsCounters();
+                _gdiHealAttempts = 0;
+                Interlocked.Exchange(ref _lastGdiHealTicks, 0);
+            }
+            else
+            {
+                StopPipelineForModeSwitch();
+            }
+
+            if (wantSuper)
         {
             int w = req.Width & ~1;
             int h = req.Height & ~1;
@@ -1685,12 +2050,31 @@ public sealed class AgentSession
             gateSw.Stop();
             var snap = _nativeSnapshot;
             string nativeTxt = snap is null ? "unknown" : $"{snap.NativeW}×{snap.NativeH}";
+            // P1-E：把"跟随当前显示屏"和"跟随被控端"两条路径的判定分开记，
+            // 否则日志里两条都是"改分辨率 3440×1440"，事后分不清是用户选了哪一档。
+            string followTxt = req.Follow switch
+            {
+                1 => "clientscreen",
+                2 => "custom",
+                _ => "native",
+            };
+            bool upscale = VirtualModeLadder.IsUpscale(w, h, snap?.NativeW ?? 0, snap?.NativeH ?? 0);
+            if (req.Follow == 1)
+            {
+                Log.Info($"[跟随] 跟随当前显示屏（{w}×{h}）→ 按请求尺寸建超级屏"
+                         + $"（被控端原生 {nativeTxt}，{(upscale ? "放大档" : "缩小档")}，物理屏将断信号）");
+            }
+
             Log.Info($"[门控] native={nativeTxt} target={w}×{h} virtualActive={VirtualScreen.Active} "
                      + $"gate={gate} path={gatePath} device={(snap?.DeviceName ?? "unknown")} "
-                     + $"refresh={(snap?.NativeRefreshHz ?? 0)} elapsedMs={gateSw.ElapsedMilliseconds} reason={gateReason}");
+                     + $"refresh={(snap?.NativeRefreshHz ?? 0)} elapsedMs={gateSw.ElapsedMilliseconds} "
+                     + $"reason={gateReason} follow={followTxt} upscale={upscale}");
         }
         else if (VirtualScreen.Active)
         {
+            // P1-E：这是"跟随被控端"那一条，和上面的"跟随当前显示屏"分开记
+            Log.Info($"[跟随] 跟随被控端（{(_nativeSnapshot is null ? "unknown" : $"{_nativeSnapshot.NativeW}×{_nativeSnapshot.NativeH}")}）"
+                     + "→ 退出超级屏，物理屏接回");
             ok = VirtualScreen.TryExit(out detail);
             if (ok) PowerControl.SetScreenOff(false);
             _monitorOff = false;
@@ -1737,10 +2121,45 @@ public sealed class AgentSession
 
         // 输出集合变了（物理屏进出拓扑），DXGI 输出序号必须重新探测
         DxgiOutputs.Reset();
-        _rebuildRequested = true;
+
+        if (ok)
+        {
+            // P0-A：新管道的建立放到这里同步做完（不再等 CaptureLoop 下一轮），
+            // 这样"一次切档"只有一个入口，改前/改后都能用同一个数字对比。
+            _rebuildRequested = false;
+            try
+            {
+                RebuildPipeline(_monitorIndex);
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"切档后重建管线失败：{ex.Message}");
+                _rebuildRequested = true;
+            }
+        }
+        else
+        {
+            _rebuildRequested = true;
+        }
+
+        // 新管道已经在出帧（RebuildPipeline 内部等过首段帧），此刻才收旧管道：
+        // 用户在这段时间里看的是旧管道的最后一帧 + 新管道的第一帧，中间没有"没有管道"的空窗。
+        if (keepOldAlive)
+        {
+            try { oldEncoder?.Dispose(); } catch { /* 忽略 */ }
+            try { oldCapture?.Dispose(); } catch { /* 忽略 */ }
+        }
+
+        Log.Ok($"[切档] 分辨率 {req.Width}×{req.Height} → 用时 {switchSw.ElapsedMilliseconds}ms "
+               + $"（保帧={keepOldAlive}，切换前管道={oldEncoder?.Name ?? "无"}，结果={(ok ? "成功" : "失败")}）");
 
         SendControlAck(ControlAction.DisplayMode, ok, detail);
         ReplyDisplayInfo();
+        }
+        finally
+        {
+            _switchInFlight = false;
+        }
     }
 
     private void HandleControl(ControlMessage message)
@@ -2331,6 +2750,18 @@ public sealed class AgentSession
         _encoder = null;
         _capture?.Dispose();
         _capture = null;
+
+        // P0-B：会话收尾的最后一道——把本进程名下的 ffmpeg 全清一遍。
+        // Dispose 已经把当前管道收掉了，这里兜"重建过程中被换掉、句柄丢了"的那种漏网进程。
+        try
+        {
+            int swept = ChildProcessJob.SweepOrphans();
+            if (swept > 0) Log.Ok($"会话收尾：回收 {swept} 个残留 ffmpeg");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"会话收尾清理 ffmpeg 异常：{ex.Message}");
+        }
 
         _captureThread?.Join(500);
         _clipboardThread?.Join(500);

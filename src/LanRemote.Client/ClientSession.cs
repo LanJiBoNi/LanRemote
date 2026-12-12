@@ -542,10 +542,14 @@ public sealed class ClientSession : IDisposable
         _conn?.TryWrite(MessageType.QueryDisplay, ReadOnlySpan<byte>.Empty);
     }
 
-    /// <summary>改被控端真实分辨率（0×0 = 还原成连接前的模式）。</summary>
-    public void SendDisplayMode(int width, int height)
+    /// <summary>
+    /// 改被控端真实分辨率（0×0 = 还原成连接前的模式）。
+    /// follow 只表示"控制端选的是哪一档"（0 跟随被控端 / 1 跟随当前显示屏 / 2 其他分辨率），
+    /// 供被控端把两条跟随路径的判定分开记日志。
+    /// </summary>
+    public void SendDisplayMode(int width, int height, byte follow = 0)
     {
-        var message = new DisplayModeMessage { Width = width, Height = height };
+        var message = new DisplayModeMessage { Width = width, Height = height, Follow = follow };
         _conn?.TryWrite(MessageType.SetDisplayMode, message.Serialize());
     }
 

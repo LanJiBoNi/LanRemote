@@ -20,6 +20,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     private readonly AnnexBSplitter _splitter = new();
     private Action<EncodedPacket>? _onPacket;
     private Process? _proc;
+    private IntPtr _job;
     private Stream? _stdin;
     private Thread? _stdoutThread;
     private Thread? _stderrThread;
@@ -153,6 +154,43 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
     public bool IsAlive => _running && _proc is { HasExited: false };
 
+    /// <summary>当前抓屏方式：true=gdigrab（虚拟屏），false=ddagrab（DXGI）或管道喂帧。</summary>
+    public bool IsGdi => _gdi;
+
+    /// <summary>DXGI 输出序号（-1 表示不是抓屏模式）。</summary>
+    public int GrabOutputIndex => _grabOutputIndex;
+
+    /// <summary>gdigrab 的抓屏原点（预热切换时新管道要用同一个位置）。</summary>
+    public (int X, int Y) GdiOrigin => (_gdiX, _gdiY);
+
+    /// <summary>当前生效的编码参数（预热切换时用来判断"参数真的变了"）。</summary>
+    public (int Width, int Height, int Fps, int BitrateKbps) Params => (_width, _height, _fps, _bitrateKbps);
+
+    private long _packetsOut;
+
+    /// <summary>
+    /// 本管道（且只是本管道）已经吐出多少包。
+    ///
+    /// 为什么要有这个计数：切档期间新旧两条管道并存，会话层的 `_framesSent` 是两边合计的，
+    /// 拿它判断"新管道出帧了没有"会被旧管道自己的帧骗过去（上一版就是这么误判的）。
+    /// 出帧判定必须落到具体那条管道上。
+    /// </summary>
+    public long PacketsOut => Interlocked.Read(ref _packetsOut);
+
+    /// <summary>等本管道吐出到 <paramref name="target"/> 包为止；管道死了立刻返回 false。</summary>
+    public bool WaitPackets(long target, int timeoutMs)
+    {
+        long start = Environment.TickCount64;
+        while (Environment.TickCount64 - start < timeoutMs)
+        {
+            if (Interlocked.Read(ref _packetsOut) >= target) return true;
+            if (_proc is { HasExited: true }) return false;
+            Thread.Sleep(20);
+        }
+
+        return Interlocked.Read(ref _packetsOut) >= target;
+    }
+
     /// <summary>
     /// ffmpeg 子进程会继承"调用线程"所在的窗口站桌面。
     /// 安全桌面（UAC / 登录）期间先把这个线程切到 Winlogon，再 Start，
@@ -278,6 +316,16 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         }
     }
 
+    /// <summary>
+    /// 静音：此后这条管道的包不再交给回调（预热切换时用）。
+    ///
+    /// 为什么必须静音：预热式切档期间新旧两条管道并存，两条流的 SPS/PPS、GOP 序号、
+    /// 参考帧链各算各的。要是把两边的包交替喂给控制端，解码器会在 A 流的参考帧上解 B 流的 P 帧，
+    /// 结果就是花屏/卡住到下一个 IDR——比"黑一下"更糟。所以切流那一刻先把旧的静音，
+    /// 再把新管道从首包（IDR）起的缓存按序补发。
+    /// </summary>
+    public void Mute() => _onPacket = null;
+
     private long _lastKeyframeRequestTicks;
     private int _keyframeRequestBurst;
 
@@ -371,6 +419,12 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             }
 
             _proc = proc;
+
+            // P0-B：子进程一出生就进 Job Object。之后无论是正常 Dispose、服务停止，
+            // 还是本进程被强杀（句柄随进程关闭），内核都会把 ffmpeg 一起收掉——
+            // 不再依赖"每条退出路径都记得 Kill"。
+            _job = ChildProcessJob.Attach(proc);
+
             _stdin = proc.StandardInput.BaseStream;
             proc.StandardInput.AutoFlush = true;
             _stderrTail.Clear();
@@ -575,6 +629,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         }
 
         var packet = new EncodedPacket(buffer, length, keyframe, VideoCodec.H264);
+        Interlocked.Increment(ref _packetsOut);
         try
         {
             callback(packet);
@@ -648,12 +703,23 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     {
         try
         {
-            if (!proc.HasExited) proc.Kill(true);
-            // 一定要等进程真的死透：Kill 只是发信号，DXGI 桌面复制的句柄要等进程对象回收才释放。
-            // 不等就立刻起下一个抓屏者，新进程会拿不到干净的句柄、出帧极慢（实测 11fps / 延迟 2 秒）。
-            if (!proc.WaitForExit(3000))
+            if (!proc.HasExited)
             {
-                Log.Warn("ffmpeg 进程 3 秒内没退出，强制继续");
+                // 1) 先体面：关 stdin，ffmpeg 读到 EOF 会把缓冲刷完自己退出
+                try { proc.StandardInput.BaseStream.Close(); } catch { /* 忽略 */ }
+
+                // 2) 1.5 秒还赖着就强杀
+                if (!proc.WaitForExit(1500))
+                {
+                    try { proc.Kill(entireProcessTree: true); } catch { /* 忽略 */ }
+
+                    // 3) 杀完必须等它真的死透：Kill 只是发信号，DXGI 桌面复制的句柄要等
+                    //    进程对象回收才释放。不等就立刻起下一个抓屏者，新进程会拿不到干净的句柄。
+                    if (!proc.WaitForExit(2500))
+                    {
+                        Log.Warn($"ffmpeg pid={proc.Id} 强杀后 2.5 秒仍未退出，交给 Job Object 收尸");
+                    }
+                }
             }
         }
         catch
@@ -663,7 +729,19 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
         try { proc.Dispose(); } catch { /* 忽略 */ }
 
-        if (ReferenceEquals(_proc, proc)) _proc = null;
+        if (ReferenceEquals(_proc, proc))
+        {
+            _proc = null;
+
+            // P0-B 第四道防线：关掉 Job 句柄。上面任何一步失败（权限、句柄、卡死），
+            // 关 Job 都会让内核把这条管道里所有进程一起收掉，不会留下孤儿。
+            if (_job != IntPtr.Zero)
+            {
+                ChildProcessJob.Release(_job);
+                _job = IntPtr.Zero;
+            }
+        }
+
         _stdin = null;
     }
 
@@ -690,6 +768,14 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         lock (_gate)
         {
             StopProcessLocked();
+
+            // 兜底：StopProcessLocked 没走成（例如 _proc 已被别处换掉）时，
+            // 只要 Job 句柄还在就关掉它，子进程一定跟着死。
+            if (_job != IntPtr.Zero)
+            {
+                ChildProcessJob.Release(_job);
+                _job = IntPtr.Zero;
+            }
         }
     }
 }
