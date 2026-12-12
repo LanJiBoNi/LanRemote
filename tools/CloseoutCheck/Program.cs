@@ -592,6 +592,99 @@ if (mode == "keys")
     return 0;
 }
 
+if (mode == "heal")
+{
+    // 用法：CloseoutCheck heal <host> <port> <token> [seconds=120]
+    // P0-C（有连接、点击有效但画面不显示）取证：会话在线、持续出图，另一侧杀掉当前 ffmpeg，
+    // 本侧按毫秒记录：①杀前 3s 出帧数 ②断流时长（对齐被控端 [视频自愈] 日志） ③恢复后 3s 出帧数。
+    // 断流判定 gap>800ms（60fps 正常帧间隔 ~17ms），恢复判定见到下一帧。
+    int seconds = args.Length > 4 ? int.Parse(args[4]) : 120;
+    if (ack == null) { Say("没握手成功"); return 1; }
+
+    long lastPkt = 0; int pktCount = 0;
+    session.VideoHandler = p =>
+    {
+        Interlocked.Increment(ref pktCount);
+        Interlocked.Exchange(ref lastPkt, Ms());
+    };
+
+    session.SendQuality(60, 0);
+    Thread.Sleep(4000);
+
+    int c0 = Volatile.Read(ref pktCount);
+    Thread.Sleep(3000);
+    int base3s = Volatile.Read(ref pktCount) - c0;
+    Say($"BASELINE|frames3s={base3s}|total={Volatile.Read(ref pktCount)}|at={DateTime.Now:HH:mm:ss.fff}");
+    lines.Add($"BASELINE|frames3s={base3s}|at={DateTime.Now:HH:mm:ss.fff}");
+    Flush();
+
+    long prevPkt = Volatile.Read(ref lastPkt);
+    long t0 = Ms();
+    long secTick = Ms();
+    int secFrames = 0;
+    bool inStall = false;
+    long stallStart = 0;
+    long maxGap = 0;
+    int stallCount = 0;
+    long end = Ms() + seconds * 1000L;
+
+    while (Ms() < end && session.IsConnected)
+    {
+        Thread.Sleep(100);
+        long cur = Volatile.Read(ref lastPkt);
+        if (cur > prevPkt)
+        {
+            long gap = cur - prevPkt;
+            if (gap > maxGap) maxGap = gap;
+            if (inStall)
+            {
+                inStall = false;
+                long stallMs = cur - stallStart;
+                Say($"RESUME|stallMs={stallMs}|at={DateTime.Now:HH:mm:ss.fff}");
+                lines.Add($"RESUME|stallMs={stallMs}|at={DateTime.Now:HH:mm:ss.fff}");
+                int rc = Volatile.Read(ref pktCount);
+                Thread.Sleep(3000);
+                Say($"AFTER3S|frames3s={Volatile.Read(ref pktCount) - rc}|at={DateTime.Now:HH:mm:ss.fff}");
+                lines.Add($"AFTER3S|frames3s={Volatile.Read(ref pktCount) - rc}|at={DateTime.Now:HH:mm:ss.fff}");
+                Flush();
+                secTick = Ms(); secFrames = 0;
+                cur = Volatile.Read(ref lastPkt);
+            }
+            prevPkt = cur;
+            secFrames++;
+        }
+        else if (!inStall)
+        {
+            long gapNow = Ms() - prevPkt;
+            if (gapNow > 800)
+            {
+                inStall = true;
+                stallStart = prevPkt;
+                stallCount++;
+                Say($"STALL|#{stallCount}|gapSoFar={gapNow}ms|lastFrameAt={DateTime.Now.AddMilliseconds(-gapNow):HH:mm:ss.fff}|at={DateTime.Now:HH:mm:ss.fff}");
+                lines.Add($"STALL|#{stallCount}|gapSoFar={gapNow}ms|at={DateTime.Now:HH:mm:ss.fff}");
+                Flush();
+            }
+        }
+
+        if (Ms() - secTick >= 1000)
+        {
+            long gapNow2 = Ms() - Volatile.Read(ref lastPkt);
+            Say($"TICK|t={(Ms() - t0) / 1000}s|frames1s={secFrames}|total={Volatile.Read(ref pktCount)}|gapNow={gapNow2}ms|maxGap={maxGap}ms|at={DateTime.Now:HH:mm:ss.fff}");
+            lines.Add($"TICK|t={(Ms() - t0) / 1000}s|frames1s={secFrames}|gapNow={gapNow2}ms|at={DateTime.Now:HH:mm:ss.fff}");
+            secTick = Ms();
+            secFrames = 0;
+        }
+    }
+
+    lines.Add($"HEALSUM|baseline3s={base3s}|maxGapMs={maxGap}|stalls={stallCount}|disc={disconnectCount}|conn={session.IsConnected}");
+    Say($"HEALSUM|baseline3s={base3s}|maxGapMs={maxGap}|stalls={stallCount}|disc={disconnectCount}|conn={session.IsConnected}");
+    Flush();
+    session.Dispose();
+    Say("heal 结束（体面断开，未注入任何输入）");
+    return 0;
+}
+
 if (mode == "push")
 {
     // 用法：CloseoutCheck push <host> <port> <token> <本地exe路径>
