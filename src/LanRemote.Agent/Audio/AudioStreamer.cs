@@ -28,6 +28,13 @@ public sealed class AudioStreamer : IDisposable
     /// <summary>被控端本地回放：把同一份 PCM 渲染回切换前的物理端点，本机也能听见。</summary>
     private LocalAudioMonitor? _monitor;
 
+    /// <summary>
+    /// 本地回放闸门：用户主动静音/音量归零时本地不出声，但上行采集照旧。
+    /// 每 250ms 读一次默认端点的静音与音量，避免每帧都打 COM。
+    /// </summary>
+    private long _localGateNextTicks;
+    private volatile bool _localSilenced;
+
     /// <summary>发送环形缓冲：最多 12 帧（240ms），满了丢最旧。</summary>
     private readonly JitterBuffer _ring = new(12);
     private uint _seq;
@@ -203,9 +210,40 @@ public sealed class AudioStreamer : IDisposable
                     Pcm = pcm,
                 };
                 _ring.Enqueue(frame);
-                _monitor?.Enqueue(pcm);
+                if (_monitor != null && !LocalPlaybackSilenced()) _monitor.Enqueue(pcm);
             }
         }
+    }
+
+    /// <summary>
+    /// 本地回放是否应该静音：用户在系统里按了静音 / 把音量拖到 0 就算静音。
+    /// 注意这里只影响"被控端本机放不放声"，上行采集不受影响——用户要求静音后控制端照常听到。
+    /// 状态每 250ms 采样一次，只在跳变时打日志，不在采集循环里刷屏。
+    /// </summary>
+    private bool LocalPlaybackSilenced()
+    {
+        long now = Environment.TickCount64;
+        if (now < _localGateNextTicks) return _localSilenced;
+        _localGateNextTicks = now + 250;
+
+        bool silenced = false;
+        if (LanRemote.Agent.SystemTools.AudioControl.TryGetMuteAndVolume(out bool mute, out float vol))
+        {
+            silenced = mute || vol <= 0.005f;
+        }
+        else
+        {
+            // 读不到状态就按"不静音"走，宁可本机响，也不要无故把声音吞掉
+            silenced = false;
+        }
+
+        if (silenced != _localSilenced)
+        {
+            _localSilenced = silenced;
+            if (silenced) Log.Info("音频：被控端已静音，本地回放暂停（控制端照常收到声音）");
+            else Log.Info("音频：被控端已取消静音，本地回放恢复");
+        }
+        return silenced;
     }
 
     private void SendLoop()

@@ -146,15 +146,25 @@ public static class AudioControl
     }
 
     public static bool TryGetMute(out bool mute)
+        => TryGetMuteAndVolume(out mute, out _);
+
+    /// <summary>
+    /// 一次读回"默认播放端点"的静音与主音量。被控端本地回放要靠它判断
+    /// "用户是不是主动按了静音/把音量拖到 0"——是的话本地不出声，但采集照旧上行。
+    /// </summary>
+    public static bool TryGetMuteAndVolume(out bool mute, out float volumeScalar)
     {
         mute = false;
+        volumeScalar = 1f;
         var volume = OpenEndpoint(out _);
         if (volume == null) return false;
 
         try
         {
             int hr = volume.GetMute(out mute);
-            return hr == 0;
+            if (hr != 0) return false;
+            int hr2 = volume.GetMasterVolumeLevelScalar(out volumeScalar);
+            return hr2 == 0;
         }
         catch
         {
