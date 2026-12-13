@@ -1878,13 +1878,23 @@ public sealed class AgentSession
 
                 // ── 帧率要"真切"，不是把数字改掉就完事 ──────────────────────────
                 // 抓屏只能抓到"屏幕真实刷新的次数"：屏是 60Hz，请求 120fps 也只能拿到 60 张。
-                // 以前这条链路上完全没碰刷新率，于是"60→120"永远静默停在 60（用户：切了没反应）。
-                // 现在统一处理：请求高于当前屏刷新率时，先在虚拟屏上把"同尺寸 @请求Hz"这一档挂上去，
-                // 挂不上就如实按能到的最高 Hz 起流并在回执里说明，绝不假装切成。
-                // 对 90/120/144/165/240 一视同仁，不写死某一档。
+                // 而且两条抓屏通道都有自己的上限：DXGI/ddagrab 跟屏刷新走；
+                // gdigrab（虚拟屏、安全桌面走的那条）输入被钉死在 ≤60Hz（给 90/120 直接 EINVAL）。
+                // 所以"把虚拟屏切成 120Hz 再抓"根本拿不到 120 张真帧——那只是抓 60 张、
+                // 再用 fps 滤镜补成 120 帧，白烧码率还顺手把物理屏断信号（用户：切 120 就黑屏、
+                // 越切越卡）。现在只做真正有收益的升级（把低刷新屏抬到 60 以内），
+                // 超出真实能力的一律按能到的最高档起流，并在回执里把真实值告诉控制端。
+                // 对 30/50/60/90/120/144/165/240 一视同仁，不写死某一档。
                 bool fpsNeedsRebuild = false;
                 bool wasVirtualActive = VirtualScreen.Active;
-                if (newFps > _modeRefreshHz && _modeRefreshHz > 0)
+                bool virtualTarget = !string.IsNullOrEmpty(VirtualScreen.VirtualDeviceName)
+                    && string.Equals(monitorNow.Name, VirtualScreen.VirtualDeviceName, StringComparison.OrdinalIgnoreCase);
+                bool gdiPath = virtualTarget || Desktop.SecureDesktop.IsSecure;
+                int captureCeiling = _modeRefreshHz > 0 ? _modeRefreshHz : 60;
+                if (gdiPath) captureCeiling = Math.Min(captureCeiling, 60);
+
+                // 只有"抬到 60 及以下"这种升级才值得动虚拟屏；再往上抓屏通道本身也吃不下。
+                if (newFps > _modeRefreshHz && _modeRefreshHz > 0 && newFps <= 60)
                 {
                     string hzDetail = string.Empty;
                     bool hzOk = wasVirtualActive
@@ -1925,15 +1935,23 @@ public sealed class AgentSession
                                  + " → 按能到的刷新率起流，不虚标");
                     }
                 }
+                else if (newFps > 60)
+                {
+                    Log.Warn($"[帧率] 请求 {newFps}fps：抓屏真实上限 {(gdiPath ? "60Hz（gdigrab 通道）" : $"{captureCeiling}Hz（屏刷新）")}"
+                             + "，超过的部分只能是重复帧 → 不切虚拟屏、不补帧，按真实上限起流");
+                }
 
                 // 帧率最终不能超过"屏真实刷新率"和"抓屏吞吐预算"，两个上限取小。
                 int attainable = newFps;
-                if (_modeRefreshHz > 0 && attainable > _modeRefreshHz) attainable = _modeRefreshHz;
+                if (captureCeiling > 0 && attainable > captureCeiling) attainable = captureCeiling;
                 if (attainable != newFps)
                 {
-                    Log.Warn($"[帧率] 请求 {newFps}fps → 本机实际能到 {attainable}fps（屏刷新 {_modeRefreshHz}Hz）");
+                    string why = gdiPath
+                        ? $"本机抓屏通道上限 60Hz"
+                        : $"本机屏刷新 {_modeRefreshHz}Hz";
+                    Log.Warn($"[帧率] 请求 {newFps}fps → 本机实际能到 {attainable}fps（{why}）");
                     SendControlAck(ControlAction.RestartVideo, true,
-                        $"请求 {newFps}fps，本机屏最高 {_modeRefreshHz}Hz → 已按 {attainable}fps 起流");
+                        $"请求 {newFps}fps，{why} → 已按 {attainable}fps 起流", attainable);
                     newFps = attainable;
                 }
 
@@ -3163,12 +3181,21 @@ public sealed class AgentSession
     }
 
     private void SendControlAck(ControlAction action, bool ok, string detail)
+        => SendControlAck(action, ok, detail, 0);
+
+    /// <summary>
+    /// 带"实际帧率"的回执：被控端把请求帧率往下压（屏刷新不够/抓屏上限）时必须用它，
+    /// 控制端据此把界面上的数字改成真实值，并提示原因——不能一边标着 120、
+    /// 一边只跑 60，用户会以为"切了没反应"。
+    /// </summary>
+    private void SendControlAck(ControlAction action, bool ok, string detail, int actualFps)
     {
         _conn?.TryWrite(MessageType.ControlAck, new ControlAckMessage
         {
             Action = action,
             Ok = ok,
             Detail = detail,
+            Fps = actualFps,
         }.Serialize());
     }
 

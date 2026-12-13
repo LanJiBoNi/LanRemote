@@ -44,7 +44,7 @@ internal static class Program
 
         for (int i = 3; i < args.Length; i++)
         {
-            if (args[i] is "--deny" or "--quit" or "--full" or "--ping" or "--mute" or "--input" or "--latency" or "--discover" or "--parse" or "--probe" or "--update" or "--audiomute") _mode = args[i][2..];
+            if (args[i] is "--deny" or "--quit" or "--full" or "--ping" or "--mute" or "--input" or "--latency" or "--discover" or "--parse" or "--probe" or "--update" or "--audiomute" or "--fps") _mode = args[i][2..];
             else if (args[i].StartsWith("--drive=")) { _mode = "drive"; _drive = args[i]["--drive=".Length..]; }
             else if (args[i].StartsWith("--update=")) { _mode = "update"; _updatePath = args[i]["--update=".Length..]; }
             else if (args[i].StartsWith("--list=")) _listPath = args[i]["--list=".Length..];
@@ -104,6 +104,9 @@ internal static class Program
                     break;
                 case "audiomute":
                     RunAudioMuteSuite();
+                    break;
+                case "fps":
+                    RunFpsSuite();
                     break;
                 case "drive":
                     RunDriveSuite(_drive);
@@ -342,6 +345,55 @@ internal static class Program
             Check(after.rms > 0.002, $"恢复后 RMS 只有 {after.rms:F4}");
             return $"{after.fps:F0} 帧/s，RMS {after.rms:F4}";
         });
+    }
+
+    /// <summary>
+    /// 帧率档位回归：把整条档位表（30/50/60/90/120/144/165/240…见 QualityLadder.Fps）
+    /// 逐个下发，核对①被控端接受、②回执带回真实帧率、③控制端实际收到的帧率与真实值一致、
+    /// ④任何一档都不许把流打断。
+    /// 被控端能力不足（屏 60Hz / gdigrab 通道 60Hz）时，正确结果是"按真实上限起流并如实回报"，
+    /// 不是假装切成——所以判据是"收到的帧率 ≈ 回执里的真实帧率"，不是"等于我点的那个数"。
+    /// 用法：tools\TestSuite --fps 192.168.31.8 8765 LAN2026
+    /// </summary>
+    private static void RunFpsSuite()
+    {
+        ConnectFresh(30);
+        Console.WriteLine("等被控端起编码器（3 秒）…");
+        Thread.Sleep(3000);
+
+        foreach (int want in LanRemote.Shared.Video.QualityLadder.Fps)
+        {
+            lock (AckLock) Acks.Clear();
+            _c.SendQuality(want, 0, keyframe: true);
+            // 参数与当前一致时被控端会跳过重建、也就不会回执，这不算失败。
+            ControlAckMessage? ack = null;
+            try { ack = WaitAck(ControlAction.RestartVideo, 6000); }
+            catch (TimeoutException) { /* 没回执 = 没变档 */ }
+            Thread.Sleep(1200);
+            _c.ResetCounters();
+            double got = _c.MeasureFps(2);
+            int real = ack?.Fps ?? (want <= 60 ? want : 0);
+
+            Run($"帧率 {want} → 实际", () =>
+            {
+                if (ack != null) Check(ack.Ok, $"被控端拒绝：{ack.Detail}");
+                Check(got >= 20, $"这一档断流了：只收到 {got:F0} 帧/s");
+                if (real > 0)
+                {
+                    Check(got >= real * 0.6 && got <= real * 1.35,
+                          $"回执说真实 {real}fps，实际收到 {got:F0} 帧/s，两头对不上");
+                    return $"真实 {real}fps，收到 {got:F0} 帧/s{(real != want ? $"，已如实降级：{ack?.Detail}" : string.Empty)}";
+                }
+                return $"收到 {got:F0} 帧/s（回执未给真实帧率）";
+            });
+
+            // 关键：切档过程中不许出现"断流后自动重连"。控制端若重连，帧统计会清零重来。
+            Run($"帧率 {want} 切换未断链", () =>
+            {
+                Check(_c.Connected, "切档后连接断了");
+                return "连接保持";
+            });
+        }
     }
 
     /// <summary>
@@ -693,15 +745,19 @@ internal static class Program
             return $"{fps:F1} fps（目标 90，物理采集天花板 60）";
         });
 
-        Run("T09 端侧缩放 1280×720", () =>
+        Run("T09 端侧缩放请求被拒绝", () =>
         {
+            // 2026-12-13 口径变更：编码尺寸只认屏实际像素，"缩小编码"已彻底下线
+            // （改分辨率必须是真改显示模式）。所以这条不再等 1280×720，
+            // 而是核对"请求被忽略、编码尺寸仍是原生、画面没断"——旧断言会误报失败。
             _c.SendOutputSize(1280, 720);
-            // 重建编码器要 1~2 秒，这段时间内到达的关键帧仍然是旧尺寸，必须等新管线起来
             Thread.Sleep(2600);
-            var (w, h) = WaitSps(1280, 720);
+            var (w, h) = WaitSps(nativeWidth, nativeHeight);
             double fps = _c.MeasureFps(2);
-            Check(fps > 20, $"缩放后帧率异常：{fps:F0} fps");
-            return $"{w}×{h}，{fps:F0} fps";
+            Check(fps > 20, $"拒绝缩放后帧率异常：{fps:F0} fps");
+            Check(Math.Abs(w - 1280) > 16 || Math.Abs(h - 720) > 16,
+                  $"竟然真的按 1280×720 编了（{w}×{h}），与“编码尺寸=屏像素”口径冲突");
+            return $"仍按 {w}×{h} 编码（原生），{fps:F0} fps";
         });
 
         Run("T10 恢复原始分辨率", () =>

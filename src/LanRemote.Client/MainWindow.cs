@@ -419,6 +419,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
     /// <summary>正在程序内部重排分辨率档位，别把 SelectedIndex 的变化当成用户操作。</summary>
     private bool _syncingCustomRes;
+
+    /// <summary>程序自己改帧率下拉时置真，避免 OnFpsChanged 再下发一次。</summary>
+    private bool _syncingFps;
     private int _targetFps = 60;
     private int _currentFps = 60;
     private int _rescaleCount;
@@ -4509,6 +4512,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
     private void OnFpsChanged(object sender, SelectionChangedEventArgs e)
     {
+        // 程序自己改选中项（被控端把帧率压回真实值）时不要再下发一次，否则会来回打。
+        if (_syncingFps) return;
         if (_fpsBox.SelectedItem is not ComboBoxItem item) return;
         if (!int.TryParse(item.Content?.ToString(), out int fps)) return;
 
@@ -4520,6 +4525,19 @@ public sealed partial class MainWindow : Window, IVideoSurface
         // 60 → 120 要把画面收到预算内，120 → 60 再放回去。不重算的话，
         // 120 档会一直用 60 档的大尺寸，然后掉帧撕裂。
         ApplyVideoSize(true);
+    }
+
+    /// <summary>
+    /// 把下拉框改成指定帧率但不触发下发。被控端压回真实帧率、或握手拿到被控端实际 fps 时用。
+    /// 档位表里没有这个值（例如屏是 50Hz）就原样留在当前项，只把数字显示对。
+    /// </summary>
+    private void SelectFpsItem(int fps)
+    {
+        int idx = Array.IndexOf(FpsLadder, fps);
+        if (idx < 0) return;
+        _syncingFps = true;
+        try { _fpsBox.SelectedIndex = idx; }
+        finally { _syncingFps = false; }
     }
 
     private void ToggleFullscreen()
@@ -4783,6 +4801,20 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
     private void OnControlAck(ControlAckMessage ack)
     {
+        // 被控端把请求帧率压低了（屏刷新不够 / gdigrab 通道只有 60Hz）：
+        // 界面必须改成真实值并说清原因。以前这里什么都不做，用户选 120、界面写着 120、
+        // 实际跑 60，观感就是"切了没反应、越切越卡"。
+        if (ack.Ok && ack.Fps > 0 && ack.Action == ControlAction.RestartVideo && ack.Fps != _targetFps)
+        {
+            int actual = Math.Clamp(ack.Fps, 5, 240);
+            Log.Warn($"帧率回执：请求 {_targetFps}fps → 被控端实际 {actual}fps（{ack.Detail}）");
+            _targetFps = actual;
+            _currentFps = actual;
+            SelectFpsItem(actual);
+            ShowToast(actual < 60
+                ? $"被控端只能到 {actual}fps：{ack.Detail}"
+                : $"{ack.Detail}");
+        }
         // 被控端每次左键按下后的现场快照：只进日志，不打扰界面。
         // "点了没反应"的答案就在这一行里（系统认没认、点中了谁、对方是不是管理员权限）。
         if (ack.Action == ControlAction.ClickDiag)

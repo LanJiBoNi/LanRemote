@@ -157,12 +157,20 @@ public sealed class ControlAckMessage
     public bool Ok { get; init; }
     public string Detail { get; init; } = string.Empty;
 
+    /// <summary>
+    /// 被控端"实际起流"的帧率（0 = 本条回执不涉及帧率）。
+    /// 被控端把请求帧率往下压时（屏刷新不够、gdigrab 通道只有 60Hz）必须带回真实值，
+    /// 控制端才能把界面的数字改成真实的，而不是标着一个跑不到的目标。
+    /// </summary>
+    public int Fps { get; init; }
+
     public byte[] Serialize()
     {
         var w = new SpanWriter(64);
         w.U8((byte)Action);
         w.U8((byte)(Ok ? 1 : 0));
         w.Str(Detail);
+        w.U8((byte)Math.Clamp(Fps, 0, 240));
         return w.ToArray();
     }
 
@@ -174,6 +182,7 @@ public sealed class ControlAckMessage
             Action = (ControlAction)r.U8(),
             Ok = r.U8() != 0,
             Detail = r.Str(),
+            Fps = r.Remaining >= 1 ? r.U8() : 0,
         };
     }
 }
