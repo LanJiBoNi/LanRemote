@@ -2372,6 +2372,13 @@ public sealed partial class MainWindow : Window, IVideoSurface
         // 对齐标记：旧端未回传（HasClockAlignment=false）时置 null，按已对齐的旧口径处理，不判 Unknown。
         _clockAligned = ack.HasClockAlignment ? ack.ClockAligned : (bool?)null;
         int agentFps = ack.Fps > 0 ? ack.Fps : _targetFps;
+        // 被控端只能给出它真实能跑的帧率（屏刷新/抓屏通道不够时会压下来）：
+        // 握手这一刻就把下拉改成真实值，别让界面从连上开始就标着一个跑不到的目标。
+        if (agentFps > 0 && agentFps < _targetFps)
+        {
+            Log.Warn($"握手：请求 {_targetFps}fps → 被控端实际 {agentFps}fps，界面按实际值显示");
+            SelectFpsItem(agentFps);
+        }
         if (_targetFps > agentFps) _targetFps = agentFps;
         _currentFps = _targetFps;
 

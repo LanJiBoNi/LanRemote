@@ -736,6 +736,9 @@ public sealed class AgentSession
                      + "（界面按实际值显示，不把目标帧率当已达成）");
             SessionDiag.Current?.Note($"[帧率] 请求 {fps}fps > 屏刷新 {_modeRefreshHz}Hz → 起流 {_modeRefreshHz}fps");
             fps = _modeRefreshHz;
+            // 握手包里的 Fps 用的是 _maxFps：这里必须一起改回真实值，
+            // 否则一连接控制端就看到"120fps"，实际只有 60 —— 就是用户说的"切了没反应"。
+            _maxFps = fps;
         }
 
         int bitrate = ComputeBitrate(monitor.Width, monitor.Height, fps);
