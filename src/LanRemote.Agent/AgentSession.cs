@@ -3017,6 +3017,17 @@ public sealed class AgentSession
                 }
                 ok = AudioControl.SetMute(message.Action == ControlAction.MuteOn, out detail);
                 // === AUDIO-HOOK BEGIN ===
+                if (message.Action == ControlAction.MuteOn)
+                {
+                    // 上锁：之后谁再把被控端放开（音量键 / 播放器 / 音量面板），400ms 内自动按回去。
+                    // 只有控制端再发 MuteOff 才会解锁，这样"静音"才是开关说了算。
+                    LanRemote.Agent.Audio.MuteLatch.Arm();
+                }
+                else
+                {
+                    LanRemote.Agent.Audio.MuteLatch.Disarm(restore: false);
+                }
+
                 LanRemote.Agent.Audio.AudioSessionHook.SetMuted(message.Action == ControlAction.MuteOn);
                 // === AUDIO-HOOK END ===
                 break;
@@ -3513,6 +3524,9 @@ public sealed class AgentSession
 
         // === AUDIO-HOOK BEGIN ===
         LanRemote.Agent.Audio.AudioSessionHook.Detach();
+        // 会话收尾：静音锁必须解开，并把我方造成的静音恢复回"不静音"，
+        // 不能因为一次远控把人家机器永久静音。
+        LanRemote.Agent.Audio.MuteLatch.Disarm(restore: true);
         // === AUDIO-HOOK END ===
 
         if (_monitorOff && DisplaySessionState.IsLastController)

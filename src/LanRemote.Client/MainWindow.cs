@@ -277,6 +277,13 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private readonly ToggleButton _displayOffSwitch;
 
     private readonly ToggleButton _muteSwitch;
+
+    /// <summary>
+    /// 用户在这一路连接里按下的静音意图。断链重连时会按它重新发 MuteOn，
+    /// 开关才不会自己弹回"关"、被控端也不会莫名其妙又出声。
+    /// 只有用户主动连接（换目标/重新连）才清零。
+    /// </summary>
+    private bool _muteOn;
     private readonly ToggleButton _relativeSwitch;
     private readonly ToggleButton _autoQualitySwitch;
     private readonly ToggleButton _trueColorSwitch;
@@ -2151,6 +2158,10 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _seedDisplaySent = false;
         _handshakeKey = null;
 
+        // 用户主动连的这一路默认不静音；上一路的静音意图不继承。
+        // （断链自动重连不走这里，所以重连时能保持用户按下的静音。）
+        _muteOn = false;
+
         var ffmpeg = FfmpegLocator.Locate(null);
         if (ffmpeg == null)
         {
@@ -2291,12 +2302,12 @@ public sealed partial class MainWindow : Window, IVideoSurface
     {
         ApplyHandshake(ack);
 
-        // 连接从干净状态起步：显式把被控端置为"不静音"，本机开关同步为关。
-        // 不继承上一次会话的静音，也不让上一次遗留的系统静音把这一路声音掐掉。
+        // 连接从干净状态起步：用户主动连的这一路默认不静音。
+        // 但如果是断链自动重连，就按用户已经按下的意图恢复——否则开关会自己弹回，声音也会突然回来。
         if ((ack.Capabilities & AgentCapabilities.AudioMute) != 0)
         {
-            _muteSwitch.IsChecked = false;
-            _session?.SendControl(ControlAction.MuteOff);
+            _muteSwitch.IsChecked = _muteOn;
+            _session?.SendControl(_muteOn ? ControlAction.MuteOn : ControlAction.MuteOff);
         }
     }
 
@@ -4702,7 +4713,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
         if (_session is not { IsConnected: true }) return;
 
         bool on = _muteSwitch.IsChecked == true;
+        _muteOn = on;
         _session.SendControl(on ? ControlAction.MuteOn : ControlAction.MuteOff);
+        ShowToast(on ? "已静音被控端本机：这边照常能听到它的声音" : "已恢复被控端本机声音");
     }
 
     private void SendControl(ControlAction action, string label)
