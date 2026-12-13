@@ -1110,7 +1110,7 @@ sealed class CellSurface : IVideoSurface
     /// <summary>本次测量发出命令时刻（TickCount64）；只认 pts ≥ 它的帧为"新画面首帧"。</summary>
     public long CmdTick;
     public long FirstNewTicks;
-    public void OnVideoSize(int width, int height) { SizeW = width; SizeH = height; }
+    public void OnVideoSize(int streamW, int streamH, int renderW, int renderH) { SizeW = renderW; SizeH = renderH; }
     public void OnFrame(byte[] bgra, int length, int x, int y, int width, int height, uint ptsMs)
     {
         Interlocked.Increment(ref Frames);

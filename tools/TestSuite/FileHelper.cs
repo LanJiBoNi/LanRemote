@@ -126,7 +126,7 @@ public sealed class FileHelper
         return null;
     }
 
-    public (bool Ok, string Message) Upload(string localPath, string? remoteName = null)
+    public (bool Ok, string Message) Upload(string localPath, string? remoteName = null, int doneTimeoutMs = 30000)
     {
         var bytes = File.ReadAllBytes(localPath);
         string name = remoteName ?? Path.GetFileName(localPath);
@@ -156,7 +156,7 @@ public sealed class FileHelper
 
         _client.SendFile(FileXfer.Done(id, true, string.Empty));
 
-        if (!doneTcs.Task.Wait(30000))
+        if (!doneTcs.Task.Wait(doneTimeoutMs))
         {
             Cleanup(id);
             return (false, "上传超时");

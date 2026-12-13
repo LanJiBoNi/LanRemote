@@ -655,6 +655,17 @@ internal static class MainLayout
              HighQuality 在 GPU 上走带预滤的缩放，同一帧明显更锐。 -->
         <Image x:Name="ScreenImage" Stretch="Uniform"
                RenderOptions.BitmapScalingMode="HighQuality"/>
+        <!-- 自动重连浮层：重连期间保留最后一帧，只在画面中央提示进度，不把画面擦掉 -->
+        <Border x:Name="ReconnectOverlay" HorizontalAlignment="Center" VerticalAlignment="Center"
+                Background="#D9000000" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="14"
+                Padding="22,14" Visibility="Collapsed" IsHitTestVisible="False">
+          <StackPanel HorizontalAlignment="Center">
+            <TextBlock x:Name="ReconnectText" Foreground="#F2F5F9" FontSize="15" FontWeight="Medium"
+                       HorizontalAlignment="Center"/>
+            <TextBlock Text="正在尝试自动重连，画面会保留到恢复时" Foreground="#9AA5B5" FontSize="11.5"
+                       HorizontalAlignment="Center" Margin="0,6,0,0"/>
+          </StackPanel>
+        </Border>
         <!-- 自绘远端光标：被控端不再把系统光标编进画面（draw_mouse=0），
              改由这里按输入事件即时画出。否则光标只能跟着视频帧 60 次/秒跳，
              快速甩动时看起来就是一个个"瞬移"的点，看不到轨迹。 -->
@@ -1050,6 +1061,8 @@ internal static class MainLayout
                         HorizontalAlignment="Stretch" Margin="0,2,0,6"/>
                 <!-- 关屏已在上面「画质 › 关闭屏幕」里，这里不再重复放一遍 -->
                 <Button x:Name="ConfigFolderButton" Content="打开配置目录" Height="32" Style="{StaticResource Ghost}"
+                        HorizontalAlignment="Stretch" Margin="0,0,0,2"/>
+                <Button x:Name="ExportDiagButton" Content="导出诊断包" Height="32" Style="{StaticResource Ghost}"
                         HorizontalAlignment="Stretch" Margin="0,0,0,2"/>
                 <!-- 「更新被控端…」已删：版本闸门接管了更新（连上就核对版本、点一次确认后全自动），
                      留着是会和新链路打架的旧入口 -->

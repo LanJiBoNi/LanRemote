@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using LanRemote.Agent.Input.Hid;
 using LanRemote.Shared;
+using LanRemote.Shared.Video;
 
 namespace LanRemote.Agent.Input;
 
@@ -327,6 +328,10 @@ public sealed class InputInjector : IDisposable
     private int _virtualY;
     private int _virtualWidth;
     private int _virtualHeight;
+    /// <summary>被控端系统缩放百分比（100/125/150…），相对增量按它折算屏幕物理位移。</summary>
+    private int _inputDpiPercent = 100;
+    /// <summary>相对鼠标对照日志节流时刻（1 秒一条，免得 250Hz 刷爆日志）。</summary>
+    private long _lastRelLogTick;
 
     public InputInjector(MonitorInfo monitor)
     {
@@ -369,6 +374,35 @@ public sealed class InputInjector : IDisposable
     {
         _streamWidth = width > 0 ? width : _monitorWidth;
         _streamHeight = height > 0 ? height : _monitorHeight;
+    }
+
+    /// <summary>下发被控端系统缩放百分比（相对增量换算屏幕物理位移用）。</summary>
+    public void SetInputDpiPercent(int percent)
+    {
+        _inputDpiPercent = percent >= 100 ? percent : 100;
+    }
+
+    /// <summary>
+    /// 远端原生像素增量 → 本机屏幕物理位移。按实际屏尺寸与 DPI 缩放折算
+    /// （纯函数 RemoteInputMath.ToScreenPhysical，可单测），并打一条节流对照日志。
+    /// </summary>
+    private (int Ax, int Ay) ConvertRelativeDelta(int nativeDx, int nativeDy)
+    {
+        var (ax, ay) = RemoteInputMath.ToScreenPhysical(
+            nativeDx, nativeDy,
+            _monitorWidth, _monitorHeight,
+            _monitorWidth, _monitorHeight,
+            _inputDpiPercent);
+
+        long now = Environment.TickCount64;
+        if (now - _lastRelLogTick >= 1000)
+        {
+            _lastRelLogTick = now;
+            Log.Info($"[相对鼠标] 增量 dx={nativeDx} dy={nativeDy} → 被控端位移 Δx={ax} Δy={ay}" +
+                     $"（DPI={_inputDpiPercent}%，屏={_monitorWidth}×{_monitorHeight}）");
+        }
+
+        return (ax, ay);
     }
 
     private void RefreshVirtualDesktop()
@@ -514,6 +548,10 @@ public sealed class InputInjector : IDisposable
                     return MoveTo(ToScreen(evt.X, evt.Y, evt.Normalized));
 
                 case MouseAction.MoveRelative:
+                {
+                    // 原生像素增量先按本机 DPI 缩放与实际屏尺寸折算成屏幕物理位移，再注入。
+                    var (ax, ay) = ConvertRelativeDelta(evt.X, evt.Y);
+
                     // 目标窗口把光标锁进自己界面（全屏游戏 / 独占鼠标捕获）之后，
                     // "读光标 + 加位移 + SetCursorPos" 这条路是空转的：光标被 ClipCursor 夹在一小块矩形里，
                     // SetCursorPos 顶到边界就不再动，而且游戏根本不看光标位置——它要的是
@@ -522,8 +560,8 @@ public sealed class InputInjector : IDisposable
                     if (IsCursorCaptured())
                     {
                         EnsureAccelOff();
-                        input.u.mi.dx = evt.X;
-                        input.u.mi.dy = evt.Y;
+                        input.u.mi.dx = ax;
+                        input.u.mi.dy = ay;
                         input.u.mi.dwFlags = MOUSEEVENTF_MOVE;
                         break;
                     }
@@ -532,16 +570,17 @@ public sealed class InputInjector : IDisposable
                     if (GetCursorPos(out var cur))
                     {
                         RefreshVirtualDesktop();
-                        int nx = Math.Clamp(cur.X + evt.X, _virtualX, _virtualX + _virtualWidth - 1);
-                        int ny = Math.Clamp(cur.Y + evt.Y, _virtualY, _virtualY + _virtualHeight - 1);
+                        int nx = Math.Clamp(cur.X + ax, _virtualX, _virtualX + _virtualWidth - 1);
+                        int ny = Math.Clamp(cur.Y + ay, _virtualY, _virtualY + _virtualHeight - 1);
                         SetCursorPos(nx, ny);
                         return true;
                     }
 
-                    input.u.mi.dx = evt.X;
-                    input.u.mi.dy = evt.Y;
+                    input.u.mi.dx = ax;
+                    input.u.mi.dy = ay;
                     input.u.mi.dwFlags = MOUSEEVENTF_MOVE;
                     break;
+                }
 
                 case MouseAction.Down:
                 case MouseAction.Up:
@@ -634,7 +673,10 @@ public sealed class InputInjector : IDisposable
             }
 
             case MouseAction.MoveRelative:
-                return Desktop.SecureInputAgent.TrySend($"MM {evt.X} {evt.Y}");
+            {
+                var (ax, ay) = ConvertRelativeDelta(evt.X, evt.Y);
+                return Desktop.SecureInputAgent.TrySend($"MM {ax} {ay}");
+            }
 
             case MouseAction.Down:
             case MouseAction.Up:
@@ -928,8 +970,10 @@ public sealed class InputInjector : IDisposable
                 {
                     _hidRelative = true;
 
-                    int dx = Math.Clamp(evt.X, -32767, 32767);
-                    int dy = Math.Clamp(evt.Y, -32767, 32767);
+                    // 原生像素增量按本机 DPI 缩放/屏尺寸折算后再作为 HID 设备报文位移上报
+                    var (ax, ay) = ConvertRelativeDelta(evt.X, evt.Y);
+                    int dx = Math.Clamp(ax, -32767, 32767);
+                    int dy = Math.Clamp(ay, -32767, 32767);
                     if (dx == 0 && dy == 0) return true;
 
                     return hid.MouseRelative(_hidButtons, dx, dy, 0, 0);

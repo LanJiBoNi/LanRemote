@@ -1,0 +1,42 @@
+=== fps=30 pid=28560 exited=False ===
+2026-12-13 04:27:58.297 [INF] 画面统计：收包 30 个/s，解码 29.7 fps，显示 29.9 fps，节拍 82/s，目标 30 fps，写图 0 ms，上屏排队 0 ms，画面 62 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求1/收到16，GC2 3 / 暂停 24ms
+2026-12-13 04:27:49.493 [INF] [解码] ffmpeg stderr：    Last message repeated 3 times
+2026-12-13 04:27:49.493 [INF] [解码] ffmpeg stderr：[hevc @ 0000019b87e94800] Could not find ref with POC 18
+2026-12-13 04:27:49.793 [INF] [解码] ffmpeg stderr：    Last message repeated 3 times
+2026-12-13 04:27:49.793 [INF] [解码] ffmpeg stderr：[hevc @ 0000019b87e94800] Could not find ref with POC 27
+
+=== fps=45 pid=16104 exited=False ===
+2026-12-13 04:28:26.623 [INF] 画面统计：收包 43 个/s，解码 35.0 fps，显示 35.9 fps，节拍 87/s，目标 45 fps，写图 1 ms，上屏排队 16 ms，画面 15 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+22(挤/等) 迟到 0，关键帧=请求3/收到16，GC2 3 / 暂停 28ms
+2026-12-13 04:28:30.776 [INF] [解码] ffmpeg stderr：    Last message repeated 3 times
+2026-12-13 04:28:30.776 [INF] [解码] ffmpeg stderr：[hevc @ 0000018da71f52c0] Could not find ref with POC 20
+2026-12-13 04:28:30.886 [INF] [解码] ffmpeg stderr：    Last message repeated 3 times
+2026-12-13 04:28:30.886 [INF] [解码] ffmpeg stderr：[hevc @ 0000018da71f52c0] Could not find ref with POC 25
+
+=== fps=60 pid=42860 exited=False ===
+2026-12-13 04:28:59.003 [INF] 画面统计：收包 59 个/s，解码 47.6 fps，显示 47.7 fps，节拍 93/s，目标 60 fps，写图 0 ms，上屏排队 0 ms，画面 62 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求2/收到20，GC2 3 / 暂停 29ms
+2026-12-13 04:28:58.994 [INF] [解码] ffmpeg stderr：[hevc @ 00000221553f0700] Could not find ref with POC 34
+2026-12-13 04:28:59.008 [INF] [解码] ffmpeg stderr：[hevc @ 00000221553f0700] Could not find ref with POC 37
+2026-12-13 04:28:59.395 [INF] [解码] ffmpeg stderr：    Last message repeated 2 times
+2026-12-13 04:28:59.395 [INF] [解码] ffmpeg stderr：[hevc @ 00000221553f0700] Could not find ref with POC 1
+
+=== fps=90 pid=39588 exited=False ===
+2026-12-13 04:29:27.125 [INF] 画面统计：收包 71 个/s，解码 55.0 fps，显示 55.0 fps，节拍 97/s，目标 90 fps，写图 0 ms，上屏排队 0 ms，画面 0 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求3/收到21，GC2 4 / 暂停 29ms
+2026-12-13 04:29:27.382 [INF] [解码] ffmpeg stderr：[rawvideo @ 000001b7db2204c0] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 761 >= 761
+2026-12-13 04:29:27.404 [INF] [解码] ffmpeg stderr：[hevc @ 000001b7dd996740] Could not find ref with POC 67
+2026-12-13 04:29:27.484 [INF] [解码] ffmpeg stderr：    Last message repeated 3 times
+2026-12-13 04:29:27.484 [INF] [解码] ffmpeg stderr：[rawvideo @ 000001b7db2204c0] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 766 >= 766
+
+=== fps=120 pid=44560 exited=False ===
+2026-12-13 04:29:55.005 [INF] 画面统计：收包 60 个/s，解码 53.5 fps，显示 53.6 fps，节拍 97/s，目标 120 fps，写图 0 ms，上屏排队 0 ms，画面 15 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求3/收到21，GC2 4 / 暂停 29ms
+2026-12-13 04:29:55.431 [INF] [解码] ffmpeg stderr：    Last message repeated 2 times
+2026-12-13 04:29:55.431 [INF] [解码] ffmpeg stderr：[hevc @ 000001bc0a200380] Could not find ref with POC 52
+2026-12-13 04:29:55.492 [INF] [解码] ffmpeg stderr：    Last message repeated 3 times
+2026-12-13 04:29:55.492 [INF] [解码] ffmpeg stderr：[hevc @ 000001bc0a200380] Could not find ref with POC 57
+
+=== fps=144 pid=12176 exited=False ===
+2026-12-13 04:30:22.989 [INF] 画面统计：收包 61 个/s，解码 51.9 fps，显示 51.5 fps，节拍 96/s，目标 144 fps，写图 1 ms，上屏排队 15 ms，画面 31 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求3/收到21，GC2 3 / 暂停 30ms
+2026-12-13 04:30:23.139 [INF] [解码] ffmpeg stderr：    Last message repeated 2 times
+2026-12-13 04:30:23.139 [INF] [解码] ffmpeg stderr：[hevc @ 00000142960101c0] Could not find ref with POC 30
+2026-12-13 04:30:23.587 [INF] [解码] ffmpeg stderr：    Last message repeated 3 times
+2026-12-13 04:30:23.587 [INF] [解码] ffmpeg stderr：[hevc @ 00000142960101c0] Could not find ref with POC 53
+

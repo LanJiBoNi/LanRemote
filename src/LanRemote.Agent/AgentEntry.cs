@@ -38,6 +38,13 @@ public static class AgentEntry
             // 服务模式下没有控制台，设编码会抛异常，忽略即可
         }
 
+        // 只读体检：不切模式、不改配置、不监听端口，打印可 grep 的分辨率链路日志。
+        // 必须在提权/服务分流之前返回，避免"只想看一份日志"却把被控端服务拉起来。
+        if (Array.IndexOf(args, "--probe-display") >= 0)
+        {
+            return DisplayProbe.Run(args);
+        }
+
         var options = AgentOptions.Parse(args);
 
         // 身份先声明再干活：本机是被控机（MENGYAN）还是主控机，必须能从日志一眼确认，
@@ -135,12 +142,14 @@ public static class AgentEntry
 
             try
             {
-                DpiScale.RestoreFromDisk(out string dpiResidual);
+                // 只读口径：本版本不再"按快照把缩放写回去"，只把历史快照改名并如实提示当前实读值
+                DpiReading.NotifyResidualSnapshot(out string dpiResidual);
                 if (!string.IsNullOrEmpty(dpiResidual)) Log.Info($"启动自检：{dpiResidual}");
+                Log.Info(DpiReading.DescribeAll());
             }
             catch (Exception ex)
             {
-                Log.Warn("启动自检还原缩放异常：" + ex.Message);
+                Log.Warn("启动自检读取缩放异常（只读）：" + ex.Message);
             }
 
             // 跟踪当前输入桌面：UAC / 锁屏时前台会切到 Winlogon，抓屏和注入都得跟过去

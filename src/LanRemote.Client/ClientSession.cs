@@ -1,7 +1,10 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.Net.Sockets;
+using LanRemote.Client.Audio;
+using LanRemote.Client.Diag;
 using LanRemote.Shared;
+using LanRemote.Shared.Net;
 
 namespace LanRemote.Client;
 
@@ -16,7 +19,37 @@ public sealed class ClientSession : IDisposable
     private Thread? _recvThread;
     private Thread? _pingThread;
     private Thread? _videoThread;
+
+    /// <summary>音频接收/播放链路（方向 B）：收包分发挂在本类，不进 MainWindow。</summary>
+    private ClientAudioReceiver? _audio;
     private volatile bool _running;
+
+    /// <summary>用户主动断开（点断开/关窗/切换连接）：置位后任何掉线都不再进入重连循环。</summary>
+    private volatile bool _closingByUser;
+
+    /// <summary>重连循环是否已在后台跑起来，避免读线程/看门狗重复拉起第二条。</summary>
+    private volatile bool _reconnectLoopStarted;
+
+    /// <summary>最近一次握手拿到的能力表，重连后据此重新武装音频。</summary>
+    private HelloAckMessage? _lastAck;
+
+    // 重连用的连接参数：首次 Connect 时存档，断线后原样重跑同一条握手路径。
+    private string _savedHost = "";
+    private int _savedPort;
+    private string _savedToken = "";
+    private int _savedMonitorIndex;
+    private int _savedMaxFps = 30;
+    private bool _savedClipboardSync = true;
+    private bool _savedEncryption = true;
+
+    // 诊断采样：本端自己维护的收包计数/字节，和 MainWindow 的 [显示] 行各算各的、互不清零。
+    private long _diagFrames;
+    private long _diagBytes;
+    private long _diagSampleTicks;
+
+    /// <summary>多久没收到被控端任何报文就判心跳超时（读缓冲上限 20s，这里留 5s 余量）。</summary>
+    private const int HeartbeatTimeoutMs = 15_000;
+
     private readonly InputPressTracker _tracker = new();
     private long _latencyMs = -1;
 
@@ -45,7 +78,6 @@ public sealed class ClientSession : IDisposable
     private readonly Queue<(byte[] Buffer, int Length)> _videoQueue = new();
     private readonly object _videoLock = new();
     private bool _videoNeedResync;
-    private long _resyncUntilTicks;          // 等关键帧的截止时刻：到点就不再卡着，宁可先出花屏也别停
     private long _lastKeyframeRequest;       // 关键帧请求节流，被控端不要再为一次请求重启编码器
     private long _droppedResync;             // 等关键帧期间丢掉的帧
     private long _droppedOldest;             // 队列满时挤掉的最老帧
@@ -56,7 +88,7 @@ public sealed class ClientSession : IDisposable
     // 画面才能一直贴着"最新"走。
     private const int MaxQueuedVideo = 3;
 
-    /// <summary>一帧允许"迟到"多久还值得解：超过就扔掉，画面只保证最新。局域网正常是 15~40ms。</summary>
+    /// <summary>一帧允许"迟到"多久还值得解（当前不再按年龄丢帧，仅保留给统计口径说明）。</summary>
     private const int MaxFrameAgeMs = 150;
 
     /// <summary>取出并清零"迟到帧被丢"计数（统计行用）。</summary>
@@ -87,11 +119,62 @@ public sealed class ClientSession : IDisposable
 
     public bool IsConnected => _running && _conn != null;
 
+    // ── 断链自动重连（用户要求：出问题要尝试重连，零日志说明现在是真的一点都没做）──
+    /// <summary>正在重连：参数 = (第几次, 总次数)，界面拿它显示「重连中 3/8」。</summary>
+    public event Action<int, int>? Reconnecting;
+
+    /// <summary>重连成功且已重新握手：界面要立刻重调解码管线并请求关键帧（保帧已过期）。</summary>
+    public event Action? Reconnected;
+
+    /// <summary>重连进行中：视频管道处于"保帧"状态，这和"真的断了"要分开对待。</summary>
+    public bool IsReconnecting { get; private set; }
+
+    internal void RaiseReconnecting(int attempt, int max)
+    {
+        IsReconnecting = true;
+        Reconnecting?.Invoke(attempt, max);
+    }
+
+    internal void RaiseReconnected()
+    {
+        IsReconnecting = false;
+        Reconnected?.Invoke();
+    }
+
+    internal void ClearReconnecting() => IsReconnecting = false;
+
     public long LatencyMs => Interlocked.Read(ref _latencyMs);
 
     public string HostName { get; private set; } = string.Empty;
 
+    /// <summary>最近一次握手收到的 HelloAck（含二次补发）；供界面在重连兜底时按同口径回填。</summary>
+    public HelloAckMessage? LastAck => _lastAck;
+
+    /// <summary>本会话是否已经完成过首次握手（首次 HandshakeCompleted 后置 true；二次补发 Ack 读到 true）。</summary>
+    public bool HandshakeCompletedOnce { get; private set; }
+
     public bool Connect(string host, int port, string token, int monitorIndex, int maxFps, bool clipboardSync, bool requestEncryption)
+    {
+        _savedHost = host;
+        _savedPort = port;
+        _savedToken = token;
+        _savedMonitorIndex = monitorIndex;
+        _savedMaxFps = maxFps;
+        _savedClipboardSync = clipboardSync;
+        _savedEncryption = requestEncryption;
+        _closingByUser = false;
+        _reconnectLoopStarted = false;
+
+        var (ok, reason) = TryConnectOnce();
+        if (!ok) Log.Warn($"连接失败：{reason}");
+        return ok;
+    }
+
+    /// <summary>
+    /// 跑一次完整的 TCP + 握手 + 起收发线程。成功返回 (true, "")；失败返回 (false, 原因)，
+    /// 不在这里触发 <see cref="Disconnected"/>——首次连接失败由调用方处理，断线后的重连循环自己判定。
+    /// </summary>
+    private (bool Ok, string Reason) TryConnectOnce()
     {
         try
         {
@@ -107,11 +190,10 @@ public sealed class ClientSession : IDisposable
                 SendBufferSize = 512 * 1024,
             };
 
-            if (!client.ConnectAsync(host, port).Wait(5000))
+            if (!client.ConnectAsync(_savedHost, _savedPort).Wait(5000))
             {
                 client.Dispose();
-                Disconnected?.Invoke("连接超时：目标地址无响应");
-                return false;
+                return (false, "连接超时：目标地址无响应");
             }
 
             client.ReceiveTimeout = 8000;
@@ -126,21 +208,20 @@ public sealed class ClientSession : IDisposable
                 if (!raw.TryRead(buffer) || buffer.Type != MessageType.Challenge)
                 {
                     client.Dispose();
-                    Disconnected?.Invoke("握手失败：未收到挑战包（对方可能不是本软件）");
-                    return false;
+                    return (false, "握手失败：未收到挑战包（对方可能不是本软件）");
                 }
 
                 var challenge = ChallengeMessage.Parse(buffer.Span);
-                sessionKey = Auth.DeriveKey(NormalizeToken(token), challenge.Salt);
+                sessionKey = Auth.DeriveKey(NormalizeToken(_savedToken), challenge.Salt);
                 var response = Auth.ComputeResponse(sessionKey, challenge.Nonce);
 
                 var hello = new HelloMessage
                 {
                     Version = ProtocolInfo.Version,
-                    MonitorIndex = (byte)monitorIndex,
+                    MonitorIndex = (byte)_savedMonitorIndex,
                     PreferredCodec = VideoCodec.H264,
-                    MaxFps = (byte)Math.Clamp(maxFps, 5, 240),
-                    Flags = (byte)(clipboardSync ? 1 : 0),
+                    MaxFps = (byte)Math.Clamp(_savedMaxFps, 5, 240),
+                    Flags = (byte)(_savedClipboardSync ? 1 : 0),
                     Response = response,
                     ClientTicksMs = Environment.TickCount64,
                     AppVersion = VersionStamp.Version,
@@ -149,38 +230,50 @@ public sealed class ClientSession : IDisposable
                 if (!raw.TryWrite(MessageType.Hello, hello.Serialize()))
                 {
                     client.Dispose();
-                    Disconnected?.Invoke("握手失败：发送认证包中断");
-                    return false;
+                    return (false, "握手失败：发送认证包中断");
                 }
 
                 if (!raw.TryRead(buffer) || buffer.Type != MessageType.HelloAck)
                 {
                     client.Dispose();
-                    Disconnected?.Invoke("握手失败：等待认证结果超时");
-                    return false;
+                    return (false, "握手失败：等待认证结果超时");
                 }
 
-                ack = HelloAckMessage.Parse(buffer.Span);
+                try
+                {
+                    ack = HelloAckMessage.Parse(buffer.Span);
+                }
+                catch (Exception parseEx)
+                {
+                    // 保留失败原因与载荷长度（便于定位混连/解析越界）；不落原始 hex，避免 GUID/主机名长期进日志。
+                    Log.Warn($"[握手] HelloAck 解析失败：{parseEx.Message}；payload.Length={buffer.Length}");
+                    throw;
+                }
                 if (ack.Status != HelloStatus.Ok)
                 {
                     client.Dispose();
-                    Disconnected?.Invoke(ack.Message.Length > 0 ? ack.Message : $"被控端拒绝连接（{ack.Status}）");
-                    return false;
+                    return (false, ack.Message.Length > 0 ? ack.Message : $"被控端拒绝连接（{ack.Status}）");
                 }
             }
 
             _client = client;
-            _conn = new FramedConnection(stream, ack.Encrypted && requestEncryption ? sessionKey : null);
+            _conn = new FramedConnection(stream, ack.Encrypted && _savedEncryption ? sessionKey : null);
             client.ReceiveTimeout = 20_000;
             _running = true;
             SessionPanicRegistry.Add(this);
             HostName = ack.HostName;
+            _lastAck = ack;
 
             Interlocked.Exchange(ref _latencyMs, -1);
             _lastBytes = 0;
             _lastBytesTimestamp = Environment.TickCount64;
+            Interlocked.Exchange(ref _lastServerTicks, Environment.TickCount64);
+            Interlocked.Exchange(ref _diagFrames, 0);
+            Interlocked.Exchange(ref _diagBytes, 0);
+            _diagSampleTicks = 0;
 
             HandshakeCompleted?.Invoke(ack);
+            HandshakeCompletedOnce = true;
 
             _recvThread = new Thread(ReceiveLoop) { IsBackground = true, Name = "recv" };
             _recvThread.Start();
@@ -191,13 +284,13 @@ public sealed class ClientSession : IDisposable
             _pingThread = new Thread(PingLoop) { IsBackground = true, Name = "ping" };
             _pingThread.Start();
 
-            return true;
+            return (true, string.Empty);
         }
         catch (Exception ex)
         {
             Cleanup();
-            Disconnected?.Invoke($"连接失败：{ex.Message}");
-            return false;
+            // 保留异常类型与消息便于定位；不把完整堆栈写进失败原因/用户界面。
+            return (false, $"连接失败：{ex.Message}｜{ex.GetType().Name}");
         }
     }
 
@@ -213,32 +306,16 @@ public sealed class ClientSession : IDisposable
             bool keyframe = payload[0] == (byte)VideoCodec.H264 && (payload[1] & 1) != 0;
             long now = Environment.TickCount64;
 
-            // 迟到帧直接扔：码流里带着被控端的采集时刻（pts），一眼就能看出这帧"老了多久"。
-            // 队列没满、但帧已经积压了 150ms 以上时，继续解它只会把延迟越攒越多——
-            // 实测这就是"明明 60 帧、画面却慢半拍"的元凶：帧数照跑 60，延迟固定挂在 300~800ms。
-            // 只有关键帧不能扔（扔了解不出来），其余迟到帧一律丢掉，画面永远只画最新的。
-            if (!keyframe && payload.Length >= VideoPayload.H264HeaderSize)
-            {
-                uint pts = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(2));
-                if (pts != 0)
-                {
-                    int age = unchecked((int)((uint)now - pts));
-                    if (age > MaxFrameAgeMs)
-                    {
-                        Interlocked.Increment(ref _droppedLate);
-                        return;
-                    }
-                }
-            }
-
-            // 掉队之后等一个关键帧才能接上，否则解出来全是花屏。
-            // 但"等"必须有上限：被控端 GOP 是 1 秒，正常情况下 1 秒内必有 IDR；
-            // 超过 600ms 还没等到就说明那一路不靠谱（编码器假的活着 / 请求没被受理），
-            // 这时继续丢帧只会把画面停死，不如先把帧送下去，让播放器自己扛过去。
+            // 掉队之后必须等一张 IDR 才能接上：中间那些 P 帧的参考帧已经不在解码器里了，
+            // 喂下去就是成块的坏画面（花屏）。这里**没有**"等太久就先放行"的兜底了——
+            // 那条兜底等于主动承诺花屏；等不到 IDR 说明被控端真出问题了，
+            // 由 VideoPipeline 看门狗（0 帧/僵死）去重建，比放花屏给用户看强。
             if (_videoNeedResync)
             {
-                if (keyframe) _videoNeedResync = false;
-                else if (now >= _resyncUntilTicks) _videoNeedResync = false;
+                if (keyframe)
+                {
+                    _videoNeedResync = false;
+                }
                 else
                 {
                     Interlocked.Increment(ref _droppedResync);
@@ -248,22 +325,41 @@ public sealed class ClientSession : IDisposable
 
             if (_videoQueue.Count >= MaxQueuedVideo)
             {
-                // 只丢最老的帧，保住"最新画面"这件事。
-                // 原来这里是整队清空 + _videoNeedResync = true + 请求关键帧：
-                // 被控端的 RequestKeyframe 会重启 ffmpeg 编码器（0.8 秒冻结 + 码控重新爬坡），
-                // 控制端这边又在死等 IDR，两个加起来就是"一分钟一轮、掉到个位数帧率再慢慢爬"。
-                while (_videoQueue.Count >= MaxQueuedVideo)
+                // 队列满 = 本端处理不过来。整队清空 + 只接下一张 IDR：
+                // 绝不能"只丢最老一帧、其余照解"——留下的是半条参考链，画面必花。
+                while (_videoQueue.Count > 0)
                 {
                     ArrayPool<byte>.Shared.Return(_videoQueue.Dequeue().Buffer);
                     Interlocked.Increment(ref _droppedOldest);
                 }
+
+                _videoNeedResync = true;
                 requestKeyframe = true;
+
+                if (!keyframe)
+                {
+                    Interlocked.Increment(ref _droppedResync);
+                    Monitor.Pulse(_videoLock);
+                }
+                else
+                {
+                    _videoNeedResync = false;   // 本帧就是 IDR：清完直接放行
+                }
             }
 
-            byte[] rented = ArrayPool<byte>.Shared.Rent(payload.Length);
-            payload.CopyTo(rented);
-            _videoQueue.Enqueue((rented, payload.Length));
-            Monitor.Pulse(_videoLock);
+            // 迟到帧不再按 pts 年龄丢弃：丢一个 P 帧就会断掉参考链，代价是整段 GOP 花屏；
+            // 而且这个年龄依赖两端时钟对齐基差，一旦偏了就会把几乎所有帧判成"迟到"。
+            if (!_videoNeedResync || keyframe)
+            {
+                byte[] rented = ArrayPool<byte>.Shared.Rent(payload.Length);
+                payload.CopyTo(rented);
+                _videoQueue.Enqueue((rented, payload.Length));
+                Monitor.Pulse(_videoLock);
+            }
+            else
+            {
+                return;
+            }
         }
 
         if (requestKeyframe && Environment.TickCount64 - _lastKeyframeRequest >= 800)
@@ -340,20 +436,22 @@ public sealed class ClientSession : IDisposable
             }
             catch (ProtocolException ex)
             {
-                Disconnected?.Invoke($"协议错误：{ex.Message}");
+                OnDropped($"协议错误：{ex.Message}");
                 break;
             }
             catch (Exception ex)
             {
                 // 解密/底层在关闭过程中可能抛（实测出现过 BCrypt 在 socket 已关时抛异常），
                 // 读线程不能因为这个把整个控制端带崩，按断线处理。
-                if (_running) Disconnected?.Invoke($"读取中断：{ex.Message}");
+                if (_running) OnDropped($"读取中断：{ex.Message}");
                 break;
             }
 
             if (!ok) break;
 
             Interlocked.Exchange(ref _lastServerTicks, Environment.TickCount64);
+            Interlocked.Increment(ref _diagFrames);
+            Interlocked.Add(ref _diagBytes, buffer.Span.Length);
 
             switch (buffer.Type)
             {
@@ -362,7 +460,29 @@ public sealed class ClientSession : IDisposable
                     break;
 
                 case MessageType.HelloAck:
-                    HandshakeCompleted?.Invoke(HelloAckMessage.Parse(buffer.Span));
+                    {
+                        var ack = HelloAckMessage.Parse(buffer.Span);
+                        _lastAck = ack;
+                        // 对齐首次握手（TryConnectOnce）口径：二次补发的设备名也要回写会话属性，
+                        // 否则重连/重建后 session.HostName 会停在旧值。
+                        if (!string.IsNullOrEmpty(ack.HostName))
+                        {
+                            HostName = ack.HostName;
+                        }
+                        Log.Info($"收到二次 HelloAck：设备 {(string.IsNullOrEmpty(ack.HostName) ? HostName : ack.HostName)}");
+                        _audio ??= new ClientAudioReceiver();
+                        _audio.SetPeerSupported((ack.Capabilities & AgentCapabilities.Audio) != 0);
+                        _audio.Start();
+                        HandshakeCompleted?.Invoke(ack);
+                    }
+                    break;
+
+                case MessageType.AudioCtl:
+                    // 建流参数协商包：格式固定 48k/16bit/2ch，这里只接收入队，不阻塞收包线程。
+                    break;
+
+                case MessageType.AudioFrame:
+                    _audio?.HandleFrame(buffer.Span);
                     break;
 
                 case MessageType.Stats:
@@ -412,8 +532,9 @@ public sealed class ClientSession : IDisposable
                     break;
 
                 case MessageType.Bye:
+                    // 被控端主动 Bye 也按掉线走重连（用户没点断开）；重连循环自己区分主动退出。
                     _running = false;
-                    Disconnected?.Invoke("被控端已断开连接");
+                    OnDropped("被控端已断开连接");
                     return;
             }
         }
@@ -421,7 +542,7 @@ public sealed class ClientSession : IDisposable
         if (_running)
         {
             _running = false;
-            Disconnected?.Invoke("连接已断开");
+            OnDropped("连接已断开");
         }
     }
 
@@ -432,9 +553,128 @@ public sealed class ClientSession : IDisposable
             Thread.Sleep(1000);
             if (!_running) break;
 
+            long last = Interlocked.Read(ref _lastServerTicks);
+            if (last != 0 && Environment.TickCount64 - last > HeartbeatTimeoutMs)
+            {
+                OnDropped($"心跳超时：{HeartbeatTimeoutMs / 1000}s 未收到被控端报文");
+                return;
+            }
+
             var writer = new SpanWriter(8);
             writer.I64(Environment.TickCount64);
-            _conn?.TryWrite(MessageType.Ping, writer.Span);
+            bool pingSent = _conn?.TryWrite(MessageType.Ping, writer.Span) == true;
+            if (!pingSent)
+            {
+                OnDropped("发送中断：写心跳失败");
+                return;
+            }
+
+            SampleDiag();
+        }
+    }
+
+    /// <summary>
+    /// 掉线入口：用户主动断开则直接上报 <see cref="Disconnected"/>；否则在后台拉起一次重连循环。
+    /// 读线程异常 / 发送中断 / 被控端 Bye / 心跳超时都从这里走，重复掉线不会起第二条循环。
+    /// </summary>
+    private void OnDropped(string reason)
+    {
+        if (_closingByUser)
+        {
+            Disconnected?.Invoke(reason);
+            return;
+        }
+
+        if (_reconnectLoopStarted) return;
+        _reconnectLoopStarted = true;
+
+        var thread = new Thread(() => ReconnectLoop(reason)) { IsBackground = true, Name = "reconnect" };
+        thread.Start();
+    }
+
+    /// <summary>后台重连循环：退避等待 → 原样重跑握手 → 成功就重建音频/关键帧，8 次全败才上报断线。</summary>
+    private void ReconnectLoop(string initialReason)
+    {
+        string reason = initialReason;
+
+        for (int attempt = 1; attempt <= ReconnectPolicy.MaxAttempts; attempt++)
+        {
+            if (_closingByUser) return;
+
+            RaiseReconnecting(attempt, ReconnectPolicy.MaxAttempts);
+            Cleanup();   // 拆旧连接：旧视频队列、旧音频帧全部丢掉，不能播断链前的残留
+
+            var (ok, err) = TryConnectOnce();
+            if (ok)
+            {
+                FlushVideoQueue();
+                ReArmAudio();
+                RequestKeyframe();
+                ClearReconnecting();
+                Log.Ok("重连成功：已重建音频与关键帧");
+                ClientDiag.Cut("重连成功：已重建音频与关键帧");
+                RaiseReconnected();
+                _reconnectLoopStarted = false;
+                return;
+            }
+
+            reason = err;
+
+            if (!ReconnectPolicy.ShouldRetry(attempt)) break;
+
+            int delay = ReconnectPolicy.DelayMs(attempt);
+            Log.Warn($"重连 {attempt}/{ReconnectPolicy.MaxAttempts} 失败：{reason}，{delay}ms 后重试");
+            ClientDiag.Cut($"重连 {attempt}/{ReconnectPolicy.MaxAttempts} 失败：{reason}（{delay}ms 后重试）");
+
+            // 分段退避：用户中途断开能立刻停，不许在循环里整段 sleep 卡住。
+            for (int waited = 0; waited < delay && !_closingByUser; waited += 200)
+            {
+                Thread.Sleep(Math.Min(200, delay - waited));
+            }
+        }
+
+        ClearReconnecting();
+        _reconnectLoopStarted = false;
+        if (!_closingByUser)
+        {
+            Disconnected?.Invoke($"重连失败 {ReconnectPolicy.MaxAttempts}/{ReconnectPolicy.MaxAttempts}：{reason}");
+        }
+    }
+
+    /// <summary>重连成功后重新武装音频：换一个新接收器（旧抖动缓冲里的残帧随实例一起丢弃）。</summary>
+    private void ReArmAudio()
+    {
+        try { _audio?.Dispose(); } catch { /* 退出路径异常忽略 */ }
+        _audio = null;
+
+        _audio = new ClientAudioReceiver();
+        if (_lastAck != null)
+        {
+            _audio.SetPeerSupported((_lastAck.Capabilities & AgentCapabilities.Audio) != 0);
+        }
+        _audio.Start();
+    }
+
+    /// <summary>每秒一次会话诊断采样（连着时）：收包 fps / 字节每秒 / 在途视频帧 / 迟到丢帧。</summary>
+    private void SampleDiag()
+    {
+        try
+        {
+            long now = Environment.TickCount64;
+            long frames = Interlocked.Exchange(ref _diagFrames, 0);
+            long bytes = Interlocked.Exchange(ref _diagBytes, 0);
+            long elapsed = _diagSampleTicks == 0 ? 1000 : now - _diagSampleTicks;
+            _diagSampleTicks = now;
+            if (elapsed < 200) return;
+
+            double seconds = elapsed / 1000.0;
+            int fps = (int)Math.Round(frames / seconds);
+            long bytesPerSec = (long)Math.Round(bytes / seconds);
+            ClientDiag.Sample($"收包 fps={fps} 字节/s={bytesPerSec} 在途={BufferedVideoFrames} 迟到丢={Interlocked.Read(ref _droppedLate)}");
+        }
+        catch
+        {
+            // 采样失败绝不能反过来拖垮会话
         }
     }
 
@@ -514,7 +754,6 @@ public sealed class ClientSession : IDisposable
             }
 
             _videoNeedResync = true;
-            _resyncUntilTicks = Environment.TickCount64 + 600;
         }
 
         VideoResynced?.Invoke();
@@ -566,6 +805,13 @@ public sealed class ClientSession : IDisposable
 
     public void SendControl(ControlAction action, int value = 0)
     {
+        if (action is ControlAction.MuteOn or ControlAction.MuteOff)
+        {
+            Log.Info(action == ControlAction.MuteOn
+                ? "音频：静音 开（来源=本机开关 MuteOn）"
+                : "音频：静音 关（来源=本机开关 MuteOff）");
+        }
+
         var message = new ControlMessage { Action = action, Value = value };
         _conn?.TryWrite(MessageType.Control, message.Serialize());
     }
@@ -647,15 +893,39 @@ public sealed class ClientSession : IDisposable
     {
         SessionPanicRegistry.Remove(this);
         _running = false;
+
+        // 旧视频队列里压着的残帧还回池，重连后从关键帧重新接，不许把旧帧画到新画面上。
+        lock (_videoLock)
+        {
+            while (_videoQueue.Count > 0)
+            {
+                ArrayPool<byte>.Shared.Return(_videoQueue.Dequeue().Buffer);
+            }
+        }
+
+        try { _audio?.Dispose(); } catch { /* 忽略退出路径异常 */ }
+        _audio = null;
+
         try { _conn?.Dispose(); } catch { /* 忽略 */ }
         _conn = null;
 
         try { _client?.Close(); } catch { /* 忽略 */ }
         _client = null;
+
+        // 等旧线程退出，避免重连后起两条 recv/video/ping。
+        try { _recvThread?.Join(500); } catch { /* 忽略 */ }
+        try { _videoThread?.Join(500); } catch { /* 忽略 */ }
+        try { _pingThread?.Join(500); } catch { /* 忽略 */ }
+        _recvThread = null;
+        _videoThread = null;
+        _pingThread = null;
     }
 
     public void Dispose()
     {
+        // 用户主动断开：任何后续掉线都不再触发自动重连。
+        _closingByUser = true;
+
         // 先把还按着的输入补 up 出去，再发 Bye、最后才拆连接。
         try { PanicReleaseInputs(); } catch { /* 忽略 */ }
 
@@ -669,8 +939,6 @@ public sealed class ClientSession : IDisposable
         }
 
         Cleanup();
-        _recvThread?.Join(500);
-        _pingThread?.Join(500);
-        _videoThread?.Join(500);
+        ClearReconnecting();
     }
 }

@@ -487,6 +487,8 @@ public sealed class DisplayInfoMessage
         w.U8((byte)Math.Clamp(ActiveMonitor, 0, 255));
         w.U8((byte)Math.Min(Monitors.Count, 16));
         foreach (var m in Monitors.Take(16)) m.Write(w);
+        // 显示器 Hz/Scale/Dpi 并行尾段：紧跟列表之后按索引对齐；旧载荷没有这段，解析缺省 0。
+        foreach (var m in Monitors.Take(16)) m.WriteTail(w);
         return w.ToArray();
     }
 
@@ -497,6 +499,12 @@ public sealed class DisplayInfoMessage
         int count = r.U8();
         var list = new List<MonitorInfo>(count);
         for (int i = 0; i < count; i++) list.Add(MonitorInfo.Read(ref r));
+        // 并行尾段：count 台 × 6 字节；旧短载荷 Remaining 不足则三字段缺省 0，不抛异常。
+        if (r.Remaining >= list.Count * 6)
+        {
+            for (int i = 0; i < list.Count; i++)
+                MonitorInfo.ReadTail(ref r, list[i]);
+        }
         return new DisplayInfoMessage { ActiveMonitor = active, Monitors = list };
     }
 }
@@ -576,4 +584,10 @@ public enum AgentCapabilities : ushort
     /// 控制端版本更旧时可以反向从它这里把自己那份新包拉下来。
     /// </summary>
     ClientUpdate = 1 << 12,
+
+    /// <summary>
+    /// 支持系统声音采集回传（WASAPI loopback → 48kHz/16bit/2ch PCM → 控制端播放）。
+    /// 能力位只在尾部追加，禁止复用、禁止重排已有位。
+    /// </summary>
+    Audio = 1 << 13,
 }

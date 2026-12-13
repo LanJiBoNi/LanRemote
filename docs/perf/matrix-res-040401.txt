@@ -1,0 +1,49 @@
+=== native-follow-agent mode=native res= pid=41012 exited=False ===
+2026-12-13 04:04:27.564 [INF] 画面统计：收包 4 个/s，解码 2.1 fps，显示 2.2 fps，节拍 67/s，目标 60 fps，写图 0 ms，上屏排队 16 ms，画面 17 ms(Stale)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求9/收到10，GC2 2 / 暂停 23ms
+2026-12-13 04:04:25.787 [INF] [解码] ffmpeg stderr：[hevc @ 0000019446fb0800] Could not find ref with POC 3
+2026-12-13 04:04:25.787 [INF] [解码] ffmpeg stderr：[hevc @ 0000019446fb0800] Could not find ref with POC 1
+2026-12-13 04:04:25.798 [INF] [跟随] 命令行种子：跟随被控端（2560×1600）→ 退出超级屏，物理屏接回
+2026-12-13 04:04:27.693 [INF] [跟随] 命令行种子：跟随被控端（2560×1600）→ 退出超级屏，物理屏接回
+
+=== client-follow-local mode=client res= pid=43848 exited=False ===
+2026-12-13 04:04:55.969 [INF] 画面统计：收包 44 个/s，解码 34.2 fps，显示 34.2 fps，节拍 85/s，目标 60 fps，写图 0 ms，上屏排队 0 ms，画面 0 ms(Stale)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求2/收到22，GC2 3 / 暂停 27ms
+2026-12-13 04:04:54.996 [INF] [解码] ffmpeg stderr：[hevc @ 0000016c765c00c0] Could not find ref with POC 9
+2026-12-13 04:04:55.012 [INF] [解码] ffmpeg stderr：[hevc @ 0000016c765c00c0] Could not find ref with POC 11
+2026-12-13 04:04:55.071 [INF] [解码] ffmpeg stderr：    Last message repeated 1 times
+2026-12-13 04:04:55.071 [INF] [解码] ffmpeg stderr：[hevc @ 0000016c765c00c0] Could not find ref with POC 17
+
+=== custom-1920x1080 mode=custom res=1920x1080 pid=20204 exited=False ===
+2026-12-13 04:05:19.626 [INF] 画面统计：收包 32 个/s，解码 13.7 fps，显示 14.1 fps，节拍 74/s，目标 60 fps，写图 0 ms，上屏排队 15 ms，画面 15 ms(Live)，RTT 0 ms，编码 1920×1080，原生 1920×1080，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求25/收到30，GC2 3 / 暂停 34ms
+2026-12-13 04:05:24.226 [INF] [解码] ffmpeg stderr：[hevc @ 00000217017af680] Could not find ref with POC 7
+2026-12-13 04:05:24.242 [INF] [解码] ffmpeg stderr：[hevc @ 00000217017af680] Could not find ref with POC 12
+2026-12-13 04:05:24.242 [INF] [解码] ffmpeg stderr：[hevc @ 00000217017af680] Could not find ref with POC 9
+2026-12-13 04:05:24.250 [INF] 改分辨率回执：已切到 1920×1080@60Hz（虚拟屏 \\.\DISPLAY57，物理屏已关）
+
+=== custom-2560x1600 mode=custom res=2560x1600 pid=40748 exited=False ===
+2026-12-13 04:05:51.799 [INF] 画面统计：收包 3 个/s，解码 1.7 fps，显示 1.8 fps，节拍 67/s，目标 60 fps，写图 1 ms，上屏排队 32 ms，画面 63 ms(Stale)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求9/收到10，GC2 2 / 暂停 26ms
+2026-12-13 04:05:52.152 [INF] [解码] ffmpeg stderr：[hevc @ 0000024e3b237300] Could not find ref with POC 5
+2026-12-13 04:05:52.152 [INF] [解码] ffmpeg stderr：[hevc @ 0000024e3b237300] Could not find ref with POC 4
+2026-12-13 04:05:52.152 [INF] [解码] ffmpeg stderr：[hevc @ 0000024e3b237300] Could not find ref with POC 2
+2026-12-13 04:05:52.156 [INF] [跟随] 命令行种子：其他分辨率（2560×1600）→ 请求超级屏（物理屏保持无信号）
+
+=== custom-2560x1440 mode=custom res=2560x1440 pid=8112 exited=False ===
+2026-12-13 04:06:15.735 [INF] 画面统计：收包 33 个/s，解码 14.9 fps，显示 14.9 fps，节拍 74/s，目标 60 fps，写图 0 ms，上屏排队 16 ms，画面 17 ms(Live)，RTT 0 ms，编码 2560×1440，原生 2560×1440，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求14/收到20，GC2 2 / 暂停 32ms
+2026-12-13 04:06:20.324 [INF] [解码] ffmpeg stderr：    Last message repeated 1 times
+2026-12-13 04:06:20.324 [INF] [解码] ffmpeg stderr：[hevc @ 000002545b26e180] Could not find ref with POC 6
+2026-12-13 04:06:20.324 [INF] [解码] ffmpeg stderr：[hevc @ 000002545b26e180] Could not find ref with POC 5
+2026-12-13 04:06:20.335 [INF] 改分辨率回执：已切到 2560×1440@60Hz（虚拟屏 \\.\DISPLAY57，物理屏已关）
+
+=== custom-3440x1440 mode=custom res=3440x1440 pid=23884 exited=False ===
+2026-12-13 04:06:43.304 [INF] 画面统计：收包 21 个/s，解码 11.3 fps，显示 11.9 fps，节拍 71/s，目标 50 fps，写图 0 ms，上屏排队 0 ms，画面 16 ms(Live)，RTT 0 ms，编码 3440×1440，原生 3440×1440，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求22/收到27，GC2 3 / 暂停 29ms
+2026-12-13 04:06:48.124 [INF] [解码] ffmpeg stderr：[hevc @ 0000017e8758c340] Could not find ref with POC 5
+2026-12-13 04:06:48.140 [INF] [解码] ffmpeg stderr：[hevc @ 0000017e8758c340] Could not find ref with POC 10
+2026-12-13 04:06:48.140 [INF] [解码] ffmpeg stderr：[hevc @ 0000017e8758c340] Could not find ref with POC 7
+2026-12-13 04:06:48.165 [INF] 改分辨率回执：已切到 3440×1440@60Hz（虚拟屏 \\.\DISPLAY57，物理屏已关）
+
+=== custom-3840x2160 mode=custom res=3840x2160 pid=10480 exited=False ===
+2026-12-13 04:07:11.700 [INF] 画面统计：收包 17 个/s，解码 10.6 fps，显示 10.4 fps，节拍 73/s，目标 50 fps，写图 0 ms，上屏排队 0 ms，画面 16 ms(Live)，RTT 0 ms，编码 3840×2160，原生 3840×2160，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 1，关键帧=请求15/收到20，GC2 2 / 暂停 27ms
+2026-12-13 04:07:16.215 [INF] [跟随] 命令行种子：其他分辨率（3840×2160）→ 请求超级屏（物理屏保持无信号）
+2026-12-13 04:07:16.252 [INF] [解码] ffmpeg stderr：    Last message repeated 3 times
+2026-12-13 04:07:16.252 [INF] [解码] ffmpeg stderr：[hevc @ 00000207f371eb40] Could not find ref with POC 7
+2026-12-13 04:07:16.257 [INF] 改分辨率回执：已切到 3840×2160@60Hz（虚拟屏 \\.\DISPLAY57，物理屏已关）
+

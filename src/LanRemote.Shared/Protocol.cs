@@ -108,6 +108,14 @@ public enum MessageType : byte
 
     /// <summary>双向：正常关闭。</summary>
     Bye = 0x7F,
+
+    // ── 音频链路（方向 B）：消息号只在尾部追加，禁止复用、禁止重排已有编号 ──
+
+    /// <summary>被控端 → 控制端：一帧 48kHz/16bit/2ch/20ms PCM（带序号与采集时刻）。</summary>
+    AudioFrame = 0x50,
+
+    /// <summary>被控端 → 控制端：音频流参数协商（采样率/声道/帧长/序号），建流时先发一条。</summary>
+    AudioCtl = 0x51,
 }
 
 /// <summary>视频编码格式。</summary>
@@ -484,6 +492,67 @@ public ref struct SpanReader
     }
 
     public int Remaining => _span.Length - _position;
+
+    /// <summary>载荷总长度（只读）。</summary>
+    public int Length => _span.Length;
+
+    /// <summary>当前读取位置（只读）。</summary>
+    public int Position => _position;
+
+    /// <summary>窥探 count 字节，不推进位置；越界返回空 span，不抛异常。</summary>
+    public ReadOnlySpan<byte> Peek(int count)
+    {
+        if (count < 0 || _position + count > _span.Length) return default;
+        return _span.Slice(_position, count);
+    }
+
+    /// <summary>
+    /// 窥探一个带 U16 长度前缀的字符串头：长度合法、边界内才返回字节切片；
+    /// 不推进位置、不抛异常。名字合法性由调用方配合 <see cref="IsPrintableDeviceName"/> 校验。
+    /// </summary>
+    public bool TryPeekStrHeader(out int length, out ReadOnlySpan<byte> bytes)
+    {
+        bytes = default;
+        length = 0;
+        if (Remaining < 2) return false;
+        length = BinaryPrimitives.ReadUInt16LittleEndian(_span.Slice(_position, 2));
+        if (_position + 2 + length > _span.Length) return false;
+        bytes = _span.Slice(_position + 2, length);
+        return true;
+    }
+
+    /// <summary>把位置复位到 [0, Length] 区间内（仅供双布局探测回退使用，不复用为通用写接口）。</summary>
+    public void Restore(int position)
+    {
+        if (position < 0) position = 0;
+        if (position > _span.Length) position = _span.Length;
+        _position = position;
+    }
+
+    /// <summary>设备名可打印校验：非空、不超上限、无 NUL/控制字符、UTF-8 严格可解码、字符集合法。纯托管。</summary>
+    public static bool IsPrintableDeviceName(ReadOnlySpan<byte> utf8)
+    {
+        if (utf8.IsEmpty || utf8.Length > 32) return false;
+        string s;
+        try
+        {
+            s = new UTF8Encoding(false, true).GetString(utf8);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        if (s.Length == 0) return false;
+        foreach (var c in s)
+        {
+            if (char.IsControl(c)) return false;
+            if (!(char.IsLetterOrDigit(c) || c == '.' || c == '\\' || c == '-' || c == ':' || c == '_' || c == ' '))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     private ReadOnlySpan<byte> Take(int count)
     {

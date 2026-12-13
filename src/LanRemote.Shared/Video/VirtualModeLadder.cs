@@ -131,6 +131,77 @@ public static class VirtualModeLadder
             $"驱动模式表不支持 {targetW}×{targetH}，按面积最接近退到 {nearest.Width}×{nearest.Height}");
     }
 
+    /// <summary>
+    /// 缺档时的降级：只在"同宽高比"的档里挑（面积不大于请求），面积最大的优先。
+    /// 一条硬口径：改分辨率绝不许改比例（用户原话"不是拉宽高比"）。
+    /// 同比例一个都没有，才退到"面积最近且不大于请求"的一档，并在 Reason 里写清"比例已变"。
+    /// </summary>
+    public static ModePick PickSameAspect(int targetW, int targetH, int targetHz, IEnumerable<DisplayModeEntry> available)
+    {
+        var modes = new List<DisplayModeEntry>();
+        foreach (var m in available)
+        {
+            if (m.Width > 0 && m.Height > 0) modes.Add(m);
+        }
+
+        if (targetW <= 0 || targetH <= 0 || modes.Count == 0)
+        {
+            return new ModePick(targetW, targetH, targetHz, true, $"{targetW}×{targetH}", "无可用模式表");
+        }
+
+        double wantRatio = (double)targetW / targetH;
+        long targetArea = (long)targetW * targetH;
+
+        // 0) 表里正好有该档（同尺寸、同帧率优先）→ 精确命中，不算降级。
+        DisplayModeEntry? sameSizeOtherHz = null;
+        foreach (var m in modes)
+        {
+            if (m.Width != targetW || m.Height != targetH) continue;
+            if (targetHz > 0 && m.Hz == targetHz)
+            {
+                return new ModePick(m.Width, m.Height, m.Hz, false, $"{m.Width}×{m.Height}@{m.Hz}", string.Empty);
+            }
+
+            sameSizeOtherHz ??= m;
+        }
+
+        if (sameSizeOtherHz is { } same)
+        {
+            return new ModePick(same.Width, same.Height, same.Hz, false, $"{same.Width}×{same.Height}@{same.Hz}",
+                targetHz > 0 ? $"请求 {targetHz}Hz 驱动没有，改套 {same.Hz}Hz" : string.Empty);
+        }
+
+        var sameFamily = modes
+            .Where(m => Math.Abs((double)m.Width / m.Height - wantRatio) / wantRatio <= 0.01)
+            .Where(m => (long)m.Width * m.Height <= targetArea)
+            .OrderByDescending(m => (long)m.Width * m.Height)
+            .ThenByDescending(m => m.Hz)
+            .ToList();
+
+        if (sameFamily.Count > 0)
+        {
+            var best = sameFamily[0];
+            return new ModePick(best.Width, best.Height, best.Hz, true, $"{targetW}×{targetH}→{best.Width}×{best.Height}",
+                $"驱动模式表没有 {targetW}×{targetH}，退到同宽高比、面积不大于请求的最大档 {best.Width}×{best.Height}");
+        }
+
+        var below = modes
+            .Where(m => (long)m.Width * m.Height <= targetArea)
+            .OrderByDescending(m => (long)m.Width * m.Height)
+            .ThenByDescending(m => m.Hz)
+            .FirstOrDefault();
+
+        if (below.Width > 0)
+        {
+            return new ModePick(below.Width, below.Height, below.Hz, true, $"{targetW}×{targetH}→{below.Width}×{below.Height}",
+                $"驱动模式表没有 {targetW}×{targetH}，也没有任何同宽高比的档，退到面积最大的 {below.Width}×{below.Height}（比例已变，必须如实告知用户）");
+        }
+
+        var any = modes.OrderBy(m => Math.Abs((long)m.Width * m.Height - targetArea)).First();
+        return new ModePick(any.Width, any.Height, any.Hz, true, $"{targetW}×{targetH}→{any.Width}×{any.Height}",
+            $"驱动模式表里所有档都比请求大，只能取面积最接近的 {any.Width}×{any.Height}");
+    }
+
     /// <summary>目标是否属于"放大档"（面积大于原生）。</summary>
     public static bool IsUpscale(int targetW, int targetH, int nativeW, int nativeH)
     {

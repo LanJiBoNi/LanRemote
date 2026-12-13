@@ -272,7 +272,13 @@ public static class VirtualScreen
             // 关键一步：走 CCD（SetDisplayConfig）一次把"虚拟屏 active + 物理屏 inactive"整份拓扑提交上去。
             // 2026-12-11 的教训：用 ChangeDisplaySettingsEx(dev, null) 逐块摘，Windows 0.6 秒内就挂回来，
             // 连摘 4 次都失败（日志"连续摘除仍未稳定"）。CCD 是原子的，系统不会把 inactive 的 path 再激活。
-            bool ok = DisplayTopology.SwitchToSingle(vdd.DeviceName, width, height, fps, out string ccdDetail);
+            //
+            // 提交用的宽高必须是"读回来的实际模式"（可能已同比例降级），不是请求值：
+            // 拓扑与源模式对不上时 SetDisplayConfig 会拒，且会出现"拓扑写 3440×1440、实际源模式 2560×1600"的分裂。
+            int topoW = appliedW > 0 ? appliedW : width;
+            int topoH = appliedH > 0 ? appliedH : height;
+            int topoHz = LastModeHz > 0 ? LastModeHz : fps;
+            bool ok = DisplayTopology.SwitchToSingle(vdd.DeviceName, topoW, topoH, topoHz, out string ccdDetail);
             if (!ok)
             {
                 Log.Warn($"切虚拟屏失败（{ccdDetail}），扩展开重挂后重试一次");
@@ -280,20 +286,20 @@ public static class VirtualScreen
                 if (!(DisplayTopology.ExtendAll() && WaitForOnDesktop(vdd.DeviceName, 1500))
                     && !IsOnDesktop(all, vdd.DeviceName))
                 {
-                    DisplayTopology.ActivateVirtual(vdd.DeviceName, width, height, out _);
+                    DisplayTopology.ActivateVirtual(vdd.DeviceName, topoW, topoH, out _);
                     WaitForOnDesktop(vdd.DeviceName, 1500);
                 }
                 all = Enumerate();
                 vdd = FindVirtual(all) ?? vdd;
-                ok = DisplayTopology.SwitchToSingle(vdd.DeviceName, width, height, fps, out ccdDetail);
+                ok = DisplayTopology.SwitchToSingle(vdd.DeviceName, topoW, topoH, topoHz, out ccdDetail);
             }
 
             if (!ok)
             {
-                // 切不过去就老实报失败，让上层退回老关屏逻辑——绝不把用户晾在没有画面的状态
+                // 拓扑提交被拒：此刻物理屏其实还亮着（什么都没变），所以这里不回灌原拓扑，
+                // 只如实报失败。上层会把这一档标 FAIL 并保持"未进超级屏"的状态。
                 detail = $"显示拓扑切换失败：{ccdDetail}";
-                Log.Warn(detail);
-                DisplayTopology.RestorePhysical(out _);
+                Log.Error("[切档] FAIL：" + detail);
                 return false;
             }
 
@@ -362,6 +368,18 @@ public static class VirtualScreen
                 return false;
             }
 
+            // 已是请求的宽高（读回值一致）就跳过重复换模式：避免重发的 DisplayMode 指令再次提交
+            // 拓扑/重建桌面，减少虚拟屏反复重建带来的链路抖动。
+            // 但刷新率必须一起比：2026-12-13 用户从 60 切 120 没反应，就是这里只看宽高、
+            // 把"同尺寸不同 Hz"当成"已在目标档"直接返回了。
+            if (LastModeWidth == width && LastModeHeight == height
+                && (fps <= 0 || LastModeHz == fps))
+            {
+                detail = $"超级屏已是 {width}×{height}@{fps}，跳过重复换模式";
+                LastModeDegraded = false;
+                return true;
+            }
+
             bool ok = ApplyMode(dev, width, height, fps);
 
             // 回执必须报"真实生效的模式"，而不是"请求的档位"：把驱动实际落下的尺寸读回来，
@@ -393,8 +411,32 @@ public static class VirtualScreen
             if (ok)
             {
                 // 换模式会重建桌面，IddCx 设备有时会重新编号，按设备 ID 再认一次
-                var vddNow = FindVirtual(Enumerate());
+                var all = Enumerate();
+                var vddNow = FindVirtual(all);
                 if (vddNow != null) VirtualDeviceName = vddNow.DeviceName;
+
+                // 换模式时 Windows 有概率把物理屏重新挂回拓扑（尤其 DWM 重建那次），
+                // 这一步把"只留虚拟屏"再提交一次：用户口径是物理屏必须一直保持关闭，不许自己亮回来。
+                int topoW = LastModeWidth > 0 ? LastModeWidth : width;
+                int topoH = LastModeHeight > 0 ? LastModeHeight : height;
+                bool physBack = false;
+                foreach (var d in all)
+                {
+                    if (d.Attached && !string.Equals(d.DeviceName, VirtualDeviceName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        physBack = true;
+                        break;
+                    }
+                }
+
+                if (physBack)
+                {
+                    Log.Warn("[拓扑] 换模式后物理屏疑似回到拓扑，重新提交「只留虚拟屏」");
+                    if (!DisplayTopology.SwitchToSingle(VirtualDeviceName!, topoW, topoH, LastModeHz > 0 ? LastModeHz : fps, out string reCcd))
+                    {
+                        Log.Error($"[拓扑] FAIL：物理屏重新挂回且再提交失败：{reCcd}");
+                    }
+                }
             }
 
             Log.Info(detail);
@@ -831,62 +873,73 @@ public static class VirtualScreen
             LastModeHz = (int)current.dmDisplayFrequency;
             LastModeDegraded = false;
             LastModeNote = string.Empty;
+            LastModeExisted = true;
+            LastModeReadback = $"{LastModeWidth}×{LastModeHeight}@{LastModeHz}";
+            LastSubmitRc = 0;
+            Log.Info($"[切档] 已在目标档：{deviceName} {LastModeReadback}（无需提交）");
             return true;
         }
 
         // 虚拟屏只报有限几档，用户要的尺寸未必存在。P1-D 改成"放大档梯子 + 明确降级链"：
         // 规则全部收在 VirtualModeLadder（纯函数、有单测）里，这里只负责把驱动模式表喂进去、
         // 再把选中的那一档套上去。允许 target 大于物理屏原生（放大档），驱动不支持时降级并写明原因。
-        var modeTable = new List<string>();
+        // 虚拟屏只报有限几档，用户要的尺寸未必存在。
+        // 参考 RustDesk 的口径：模式必须先存在于驱动模式表里；不存在就先"加模式"（改 vdd_settings.xml
+        // + 重启驱动实例），仍然不存在才降级——降级只允许"同宽高比且面积更小"的档，绝不改成别的比例。
         var entries = new List<DisplayModeEntry>();
         var devModes = new List<DEVMODE>();
+        var modeTable = ReadModeTable(deviceName, entries, devModes);
 
-        for (int i = 0; i < 400; i++)
-        {
-            var dm = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
-            if (!EnumDisplaySettings(deviceName, i, ref dm)) break;
-
-            modeTable.Add($"{dm.dmPelsWidth}×{dm.dmPelsHeight}@{dm.dmDisplayFrequency}");
-            entries.Add(new DisplayModeEntry((int)dm.dmPelsWidth, (int)dm.dmPelsHeight, (int)dm.dmDisplayFrequency));
-            devModes.Add(dm);
-        }
-
-        // 这一行是"驱动到底吃没吃到 vdd_settings.xml"的唯一判据：
-        // 档数 + 目标档在不在 + 放大档命中情况，缺一项都看不出现场到底卡在驱动还是卡在代码。
-        bool hasTarget = false;
-        foreach (var e in entries)
-        {
-            if (e.Width == (int)wantW && e.Height == (int)wantH) { hasTarget = true; break; }
-        }
-
-        Log.Info($"[模式表] {deviceName} 共 {modeTable.Count} 档，含目标档 {wantW}×{wantH}={(hasTarget ? "是" : "否")}："
-                 + $"{string.Join(", ", modeTable)}");
+        bool hasTarget = ModeTableHas(entries, (int)wantW, (int)wantH);
+        LastModeExisted = hasTarget;
+        LastModeTableSummary = $"{deviceName} 共 {modeTable.Count} 档，含目标档 {wantW}×{wantH}={(hasTarget ? "是" : "否")}";
+        Log.Info($"[模式表] {LastModeTableSummary}" + (modeTable.Count > 0 ? "：" + string.Join(", ", modeTable) : string.Empty));
 
         if (!hasTarget)
         {
-            // 缺档时把"放大档有没有"一次列清楚：3440×1440 / 4K / 5K / 8K 逐档标有/无。
-            // 加了 vdd_settings.xml 却还是"否"，就是驱动没重载（要 Disable/Enable 或重装 INF）。
-            var tierTxt = new System.Text.StringBuilder();
-            foreach (var (tw, th) in VirtualModeLadder.UpscaleTiers)
+            // 缺档：先补模式，再重启驱动，然后轮询"这一档真的出现在 EnumDisplaySettings 里"
+            bool ensured = VddModeSource.Ensure((int)wantW, (int)wantH, (int)wantFps,
+                out bool added, out bool reloadOk, out string ensureDetail);
+            LastModeEnsureNote = $"补模式 {wantW}×{wantH}@{wantFps}：文件已加={added} 驱动重启={reloadOk}｜{ensureDetail}";
+            Log.Info($"[补档] {LastModeEnsureNote}");
+
+            if (ensured)
             {
-                bool hit = false;
-                foreach (var e in entries)
+                long pollStart = Environment.TickCount64;
+                while (Environment.TickCount64 - pollStart < 5000)
                 {
-                    if (e.Width == tw && e.Height == th) { hit = true; break; }
+                    entries.Clear();
+                    devModes.Clear();
+                    modeTable = ReadModeTable(deviceName, entries, devModes);
+                    if (ModeTableHas(entries, (int)wantW, (int)wantH)) { hasTarget = true; break; }
+                    Thread.Sleep(400);
                 }
 
-                if (tierTxt.Length > 0) tierTxt.Append('，');
-                tierTxt.Append($"{tw}×{th}={(hit ? "有" : "无")}");
+                LastModeExisted = hasTarget;
+                LastModeTableSummary = $"{deviceName} 共 {modeTable.Count} 档，含目标档 {wantW}×{wantH}={(hasTarget ? "是" : "否")}（补档后）";
+                Log.Info($"[模式表] {LastModeTableSummary}");
+                if (!hasTarget)
+                {
+                    Log.Error($"[补档] FAIL：模式已写进配置但驱动模式表里仍然没有 {wantW}×{wantH}"
+                              + "（驱动没重载？vdd_settings.xml 需要管理员权限写 + 重启设备实例）");
+                }
             }
-
-            Log.Warn($"[模式表] 缺档 {wantW}×{wantH}：表内放大档 {tierTxt}");
+            else
+            {
+                Log.Error($"[补档] FAIL：{ensureDetail}");
+            }
         }
 
-        var pick = VirtualModeLadder.Pick((int)wantW, (int)wantH, (int)wantFps, entries);
+        // 选档：有目标档就精确套；没有就只允许同宽高比的可用档（面积不大于请求），
+        // 绝不再出现"请求 3440×1440、实际 2560×1600 这种比例也变了"的静默拉扁。
+        ModePick pick = hasTarget
+            ? VirtualModeLadder.Pick((int)wantW, (int)wantH, (int)wantFps, entries)
+            : VirtualModeLadder.PickSameAspect((int)wantW, (int)wantH, (int)wantFps, entries);
+
         if (pick.Degraded)
         {
             Log.Warn($"[降级] {deviceName} 请求 {wantW}×{wantH}@{wantFps} → 降级链 {pick.Chain}，"
-                     + $"实际 {pick.Width}×{pick.Height}@{pick.Hz}：{pick.Reason}");
+                     + $"实际 {pick.Width}×{pick.Height}@{pick.Hz}：{pick.Reason}（物理屏保持关闭，不回滚）");
         }
 
         DEVMODE? chosen = null;
@@ -902,11 +955,82 @@ public static class VirtualScreen
             chosen ??= dm;
         }
 
+        if (chosen == null)
+        {
+            // 连"可用档"都没拿到（模式表为空）：只能用当前 DEVMODE 改宽高，成功与否由读回判定
+            Log.Warn($"[切档] 模式表里没有 {pick.Width}×{pick.Height} 的 DEVMODE 条目，用当前条目改宽高提交");
+        }
+
         var target = chosen ?? current;
         target.dmPositionX = 0;
         target.dmPositionY = 0;
         target.dmFields |= DM_POSITION;
+        target.dmPelsWidth = (uint)pick.Width;
+        target.dmPelsHeight = (uint)pick.Height;
+        if (pick.Hz > 0) target.dmDisplayFrequency = (uint)pick.Hz;
 
+        // 一次提交 + 读回校验；读回不对就重试一次（有些驱动第一次提交只落"待生效"）
+        int rc = SubmitAndVerify(deviceName, ref target, out int rbW, out int rbH, out _);
+        if (rc != 0 || rbW != pick.Width || rbH != pick.Height)
+        {
+            Log.Warn($"[切档] 首次提交未落下：rc={rc} 读回={rbW}×{rbH}（目标 {pick.Width}×{pick.Height}），重试一次");
+            rc = SubmitAndVerify(deviceName, ref target, out rbW, out rbH, out _);
+        }
+
+        LastSubmitRc = rc;
+        LastModeReadback = rbW > 0 ? $"{rbW}×{rbH}" : "读回失败";
+        LastModeWidth = rbW > 0 ? rbW : (int)target.dmPelsWidth;
+        LastModeHeight = rbH > 0 ? rbH : (int)target.dmPelsHeight;
+        LastModeHz = (int)target.dmDisplayFrequency;
+
+        bool exactNow = rc == 0 && LastModeWidth == (int)wantW && LastModeHeight == (int)wantH;
+        LastModeDegraded = rc == 0 && (!exactNow || pick.Degraded);
+
+        if (!exactNow)
+        {
+            LastModeNote = pick.Degraded
+                ? $"请求 {wantW}×{wantH} 未落下，退到同比例最近档 {LastModeWidth}×{LastModeHeight}（{pick.Reason}）"
+                : $"提交 rc={rc}，读回 {LastModeReadback}，与请求 {wantW}×{wantH} 不符";
+        }
+        else
+        {
+            LastModeNote = string.Empty;
+        }
+
+        Log.Info($"[切档] 请求 {wantW}×{wantH}@{wantFps} → 模式存在={(LastModeExisted ? "是" : "否")} → "
+                 + $"设模式 rc={rc} → 读回 {LastModeReadback} → 结果={(exactNow ? "成功" : "FAIL：" + LastModeNote)}");
+        return rc == 0;
+    }
+
+    /// <summary>读驱动模式表（宽高/刷新率清单 + 原始 DEVMODE 表）。</summary>
+    private static List<string> ReadModeTable(string deviceName, List<DisplayModeEntry> entries, List<DEVMODE> raw)
+    {
+        var table = new List<string>();
+        for (int i = 0; i < 400; i++)
+        {
+            var dm = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
+            if (!EnumDisplaySettings(deviceName, i, ref dm)) break;
+            table.Add($"{dm.dmPelsWidth}×{dm.dmPelsHeight}@{dm.dmDisplayFrequency}");
+            entries.Add(new DisplayModeEntry((int)dm.dmPelsWidth, (int)dm.dmPelsHeight, (int)dm.dmDisplayFrequency));
+            raw.Add(dm);
+        }
+
+        return table;
+    }
+
+    private static bool ModeTableHas(List<DisplayModeEntry> entries, int w, int h)
+    {
+        foreach (var e in entries)
+        {
+            if (e.Width == w && e.Height == h) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>提交一次并读回当前模式，返回 Win32 rc 与读回宽高/刷新率。</summary>
+    private static int SubmitAndVerify(string deviceName, ref DEVMODE target, out int aw, out int ah, out int hz)
+    {
         int rc = ChangeDisplaySettingsEx(deviceName, ref target, IntPtr.Zero, CDS_UPDATEREGISTRY | CDS_SET_PRIMARY, IntPtr.Zero);
         if (rc != 0)
         {
@@ -914,50 +1038,16 @@ public static class VirtualScreen
             rc = ChangeDisplaySettingsEx(deviceName, ref target, IntPtr.Zero, CDS_UPDATEREGISTRY, IntPtr.Zero);
         }
 
-        bool ratioChanged = target.dmPelsWidth != wantW || target.dmPelsHeight != wantH;
-        string ratioNote = string.Empty;
-        if (ratioChanged)
+        bool got = TryGetCurrentMode(deviceName, out aw, out ah);
+        var cur = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
+        hz = EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, ref cur) ? (int)cur.dmDisplayFrequency : 0;
+        if (!got)
         {
-            // P1-1：回退最近档时必须标出实际比例，禁止静默拉扁。
-            double wantRatio = wantH > 0 ? (double)wantW / wantH : 0;
-            double actualRatio = target.dmPelsHeight > 0 ? (double)target.dmPelsWidth / target.dmPelsHeight : 0;
-            ratioNote = $"（请求 {wantW}×{wantH}@{wantFps} 比例 {wantRatio:F3}，驱动无此模式，取最接近档 "
-                        + $"{target.dmPelsWidth}×{target.dmPelsHeight} 比例 {actualRatio:F3}，宽高比已变）";
+            aw = 0;
+            ah = 0;
         }
 
-        Log.Info($"虚拟屏模式：{deviceName} → {target.dmPelsWidth}×{target.dmPelsHeight}@{target.dmDisplayFrequency}"
-                 + ratioNote + $" rc={rc}");
-
-        // 把"真实落下的模式"与降级说明记下来，供上层（TryEnter / ApplyActiveMode → 回执）
-        // 如实汇报。档位名和生效模式不一致时绝不许静默——用户就是被"选了 3440×1440、实际还是别的"
-        // 坑过一次，所以这条必须一路传到控制端界面上。
-        LastModeWidth = (int)target.dmPelsWidth;
-        LastModeHeight = (int)target.dmPelsHeight;
-        LastModeHz = (int)target.dmDisplayFrequency;
-
-        // "提交成功"和"请求的档位真的落下"是两件事，以前混成了一个 true：
-        // 驱动没有 3440×1440 时梯子退到 2560×1440，ChangeDisplaySettingsEx 返回 0，
-        // 于是 Callsite 把这一档当成功上报，现场日志就是
-        //   `[降级] … 实际 2560×1440：驱动模式表不支持 3440×1440` 紧跟 `改分辨率 3440×1440 → 成功`。
-        // 用户看到"选了 3440×1440、画面没变"的第一根因就在这。现在只有 rc==0 且落下的宽高
-        // 正好等于请求宽高，才算精确命中；否则 LastModeDegraded 为真，由上层如实报 FAIL。
-        bool exactNow = target.dmPelsWidth == wantW && target.dmPelsHeight == wantH;
-        LastModeDegraded = rc == 0 && (!exactNow || pick.Degraded);
-        if (pick.Degraded)
-        {
-            LastModeNote = $"已降级到 {target.dmPelsWidth}×{target.dmPelsHeight}@{target.dmDisplayFrequency}"
-                           + $"（请求 {wantW}×{wantH}@{wantFps}，{pick.Reason}）";
-        }
-        else if (ratioChanged)
-        {
-            LastModeNote = $"已降级到 {target.dmPelsWidth}×{target.dmPelsHeight}（{ratioNote}）";
-        }
-        else
-        {
-            LastModeNote = string.Empty;
-        }
-
-        return rc == 0;
+        return rc;
     }
 
     /// <summary>最近一次 ApplyMode 真正落下的模式与降级说明（0 = 还没套过）。</summary>
@@ -975,6 +1065,21 @@ public static class VirtualScreen
     /// （驱动模式表里没有那一档，梯子退到了别的档）。上层必须据此报 FAIL，不许打"成功"。
     /// </summary>
     public static bool LastModeDegraded { get; private set; }
+
+    /// <summary>最近一次模式表判定的一句话摘要（档数 + 是否含目标档），供会话排障日志原样落盘。</summary>
+    public static string LastModeTableSummary { get; private set; } = string.Empty;
+
+    /// <summary>最近一次拓扑/模式提交的 Win32 返回码（rc=0 才是真的提交成功）。</summary>
+    public static int LastSubmitRc { get; private set; }
+
+    /// <summary>最近一次切档前，目标档是否已在驱动模式表里（是=没补档，否=走了补档路径）。</summary>
+    public static bool LastModeExisted { get; private set; }
+
+    /// <summary>最近一次切档后 EnumDisplaySettings 读回来的实际模式（"W×H" 或 "读回失败"）。</summary>
+    public static string LastModeReadback { get; private set; } = string.Empty;
+
+    /// <summary>补模式（写 XML + 重启驱动）的过程摘要，写进会话日志给用户 grep。</summary>
+    public static string LastModeEnsureNote { get; private set; } = string.Empty;
 
     /// <summary>读当前模式宽高（只比宽高：频率由 ApplyMode 的阶梯自己兜底）。</summary>
     private static bool TryGetCurrentMode(string deviceName, out int width, out int height)

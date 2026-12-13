@@ -36,6 +36,67 @@ public static class Monitors
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFOEX info);
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DEVMODE
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string dmDeviceName;
+        public ushort dmSpecVersion;
+        public ushort dmDriverVersion;
+        public ushort dmSize;
+        public ushort dmDriverExtra;
+        public uint dmFields;
+        public int dmPositionX;
+        public int dmPositionY;
+        public uint dmDisplayOrientation;
+        public uint dmDisplayFixedOutput;
+        public short dmColor;
+        public short dmDuplex;
+        public short dmYResolution;
+        public short dmTTOption;
+        public short dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string dmFormName;
+        public ushort dmLogPixels;
+        public uint dmBitsPerPel;
+        public uint dmPelsWidth;
+        public uint dmPelsHeight;
+        public uint dmDisplayFlags;
+        public uint dmDisplayFrequency;
+        public uint dmICMMethod;
+        public uint dmICMIntent;
+        public uint dmMediaType;
+        public uint dmDitherType;
+        public uint dmReserved1;
+        public uint dmReserved2;
+        public uint dmPanningWidth;
+        public uint dmPanningHeight;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool EnumDisplaySettingsW(string deviceName, uint modeNum, ref DEVMODE devMode);
+
+    private const uint ENUM_CURRENT_SETTINGS = 0xFFFFFFFF;
+
+    /// <summary>这块屏当前的实际刷新率（EnumDisplaySettings 实测，读不到返回 0）。</summary>
+    private static int CurrentRefreshHz(string deviceName)
+    {
+        try
+        {
+            var dm = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
+            if (EnumDisplaySettingsW(deviceName, ENUM_CURRENT_SETTINGS, ref dm) && dm.dmDisplayFrequency is > 0 and < 1000)
+            {
+                return (int)dm.dmDisplayFrequency;
+            }
+        }
+        catch
+        {
+            // 读不到就当 0，由调用方按"未知"处理
+        }
+
+        return 0;
+    }
+
     public static List<MonitorInfo> Enumerate()
     {
         var result = new List<MonitorInfo>();
@@ -44,6 +105,13 @@ public static class Monitors
             var info = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
             bool ok = GetMonitorInfoW(hMonitor, ref info);
             var source = ok ? info.rcMonitor : rect;
+
+            // DPI/缩放只读：GetDpiForMonitor + GetScaleFactorForMonitor（注册表作佐证），
+            // 只用来上报给控制端显示，绝不回头去改它。
+            var dpiRead = ok
+                ? LanRemote.Agent.SystemTools.DpiReading.ReadOne(hMonitor, info.szDevice)
+                : default(LanRemote.Agent.SystemTools.DpiReading.Reading);
+
             result.Add(new MonitorInfo
             {
                 X = source.Left,
@@ -51,6 +119,9 @@ public static class Monitors
                 Width = source.Right - source.Left,
                 Height = source.Bottom - source.Top,
                 Primary = ok && (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                Hz = ok ? CurrentRefreshHz(info.szDevice) : 0,
+                ScalePercent = dpiRead.Percent,
+                Dpi = dpiRead.Dpi,
                 Name = ok ? info.szDevice : $"DISPLAY{result.Count + 1}",
             });
             return true;

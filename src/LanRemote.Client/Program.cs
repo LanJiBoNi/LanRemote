@@ -71,6 +71,16 @@ internal static class Program
                 window.TestClickSpec = args[clickIndex + 1];
             }
 
+            // 可选命令行种子：--mode=native|client|custom --res=WxH。仅在参数给出时覆盖
+            // UI 默认输出模式/自定义分辨率；不写持久化、不改协议线格式。
+            string? modeSeed = null;
+            string? resSeed = null;
+            foreach (var a in args)
+            {
+                if (a.StartsWith("--mode=", StringComparison.OrdinalIgnoreCase)) modeSeed = a["--mode=".Length..];
+                else if (a.StartsWith("--res=", StringComparison.OrdinalIgnoreCase)) resSeed = a["--res=".Length..];
+            }
+
             // 支持命令行直接连接：LanRemote.exe 192.168.1.10 8765 TEST-2345，也接受 host:port
             if (args.Length > 0 && !args[0].StartsWith("-"))
             {
@@ -93,7 +103,7 @@ internal static class Program
 
                 string? token = index < args.Length ? args[index] : null;
                 int fps = index + 1 < args.Length && int.TryParse(args[index + 1], out int argFps) ? argFps : 0;
-                window.Prefill(host, port, token, fps);
+                window.Prefill(host, port, token, fps, modeSeed, resSeed);
             }
 
             app.Run(window);

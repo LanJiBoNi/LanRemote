@@ -1,0 +1,445 @@
+[  1263ms] HelloAck: status=Ok app=1.1.1 codec=H265 fps=60 加密=True 缩放=200%
+[  1265ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
+[  2812ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[  4869ms] stats fps= 65 kbps= 12897 queue=0 cap=0us enc=0us
+[  5879ms] stats fps= 59 kbps=  9050 queue=0 cap=0us enc=0us
+[  6893ms] stats fps= 60 kbps=  9180 queue=0 cap=0us enc=0us
+[  7903ms] stats fps= 59 kbps=  9050 queue=0 cap=0us enc=0us
+[  8281ms] BASELINE|frames3s=175|total=334|at=21:18:29.394
+[  8915ms] stats fps= 53 kbps=  8337 queue=0 cap=0us enc=0us
+[  9288ms] TICK|t=1s|frames1s=10|total=390|gapNow=24ms|maxGap=125ms|at=21:18:30.403
+[  9929ms] stats fps= 56 kbps=  8697 queue=0 cap=0us enc=0us
+[ 10292ms] TICK|t=2s|frames1s=10|total=446|gapNow=13ms|maxGap=125ms|at=21:18:31.407
+[ 10939ms] stats fps= 54 kbps=  8447 queue=0 cap=0us enc=0us
+[ 11297ms] TICK|t=3s|frames1s=10|total=501|gapNow=3ms|maxGap=128ms|at=21:18:32.412
+[ 11952ms] stats fps= 54 kbps=  8447 queue=0 cap=0us enc=0us
+[ 12304ms] TICK|t=4s|frames1s=10|total=554|gapNow=11ms|maxGap=128ms|at=21:18:33.419
+[ 12966ms] stats fps= 56 kbps=  8697 queue=0 cap=0us enc=0us
+[ 13310ms] TICK|t=5s|frames1s=10|total=613|gapNow=16ms|maxGap=128ms|at=21:18:34.425
+[ 13976ms] stats fps= 61 kbps=  9318 queue=0 cap=0us enc=0us
+[ 14315ms] TICK|t=6s|frames1s=10|total=674|gapNow=4ms|maxGap=128ms|at=21:18:35.430
+[ 14990ms] stats fps= 60 kbps=  9171 queue=0 cap=0us enc=0us
+[ 15322ms] TICK|t=7s|frames1s=10|total=734|gapNow=12ms|maxGap=128ms|at=21:18:36.437
+[ 16003ms] stats fps= 60 kbps=  9171 queue=0 cap=0us enc=0us
+[ 16326ms] TICK|t=8s|frames1s=10|total=795|gapNow=10ms|maxGap=128ms|at=21:18:37.441
+[ 17015ms] stats fps= 59 kbps=  9059 queue=0 cap=0us enc=0us
+[ 17332ms] TICK|t=9s|frames1s=10|total=855|gapNow=11ms|maxGap=128ms|at=21:18:38.447
+[ 18026ms] stats fps= 60 kbps=  9195 queue=0 cap=0us enc=0us
+[ 18337ms] TICK|t=10s|frames1s=10|total=915|gapNow=11ms|maxGap=128ms|at=21:18:39.452
+[ 19038ms] stats fps= 59 kbps=  9050 queue=0 cap=0us enc=0us
+[ 19342ms] TICK|t=11s|frames1s=10|total=973|gapNow=29ms|maxGap=128ms|at=21:18:40.457
+[ 20053ms] stats fps= 88 kbps= 12681 queue=0 cap=0us enc=0us
+[ 20345ms] TICK|t=12s|frames1s=10|total=1063|gapNow=9ms|maxGap=128ms|at=21:18:41.460
+[ 21068ms] stats fps= 60 kbps= 11226 queue=0 cap=0us enc=0us
+[ 21350ms] TICK|t=13s|frames1s=10|total=1123|gapNow=13ms|maxGap=128ms|at=21:18:42.465
+[ 22078ms] stats fps= 59 kbps=  8744 queue=0 cap=0us enc=0us
+[ 22357ms] TICK|t=14s|frames1s=10|total=1184|gapNow=3ms|maxGap=128ms|at=21:18:43.471
+[ 23088ms] stats fps= 61 kbps=  7358 queue=0 cap=0us enc=0us
+[ 23363ms] TICK|t=15s|frames1s=10|total=1243|gapNow=27ms|maxGap=128ms|at=21:18:44.478
+[ 24099ms] stats fps= 59 kbps=  6952 queue=0 cap=0us enc=0us
+[ 24368ms] TICK|t=16s|frames1s=10|total=1304|gapNow=13ms|maxGap=128ms|at=21:18:45.483
+[ 25109ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[ 25373ms] TICK|t=17s|frames1s=10|total=1365|gapNow=3ms|maxGap=128ms|at=21:18:46.488
+[ 26119ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[ 26378ms] TICK|t=18s|frames1s=10|total=1422|gapNow=6ms|maxGap=128ms|at=21:18:47.493
+[ 27127ms] stats fps= 52 kbps=  6377 queue=0 cap=0us enc=0us
+[ 27385ms] TICK|t=19s|frames1s=10|total=1475|gapNow=8ms|maxGap=128ms|at=21:18:48.500
+[ 28135ms] stats fps= 53 kbps=  6479 queue=0 cap=0us enc=0us
+[ 28392ms] TICK|t=20s|frames1s=10|total=1527|gapNow=10ms|maxGap=128ms|at=21:18:49.507
+[ 29147ms] stats fps= 53 kbps=  6464 queue=0 cap=0us enc=0us
+[ 29398ms] TICK|t=21s|frames1s=10|total=1580|gapNow=10ms|maxGap=128ms|at=21:18:50.513
+[ 30156ms] stats fps= 55 kbps=  6620 queue=0 cap=0us enc=0us
+[ 30403ms] TICK|t=22s|frames1s=10|total=1640|gapNow=0ms|maxGap=128ms|at=21:18:51.518
+[ 31168ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[ 31408ms] TICK|t=23s|frames1s=10|total=1699|gapNow=13ms|maxGap=128ms|at=21:18:52.523
+[ 32181ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[ 32415ms] TICK|t=24s|frames1s=10|total=1760|gapNow=10ms|maxGap=128ms|at=21:18:53.530
+[ 33193ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 33420ms] TICK|t=25s|frames1s=10|total=1820|gapNow=7ms|maxGap=128ms|at=21:18:54.535
+[ 34204ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 34425ms] TICK|t=26s|frames1s=10|total=1880|gapNow=17ms|maxGap=128ms|at=21:18:55.540
+[ 35217ms] stats fps= 58 kbps=  6870 queue=0 cap=0us enc=0us
+[ 35431ms] TICK|t=27s|frames1s=10|total=1940|gapNow=18ms|maxGap=128ms|at=21:18:56.546
+[ 36228ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[ 36435ms] TICK|t=28s|frames1s=10|total=2000|gapNow=3ms|maxGap=128ms|at=21:18:57.550
+[ 37235ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[ 37440ms] TICK|t=29s|frames1s=10|total=2060|gapNow=12ms|maxGap=128ms|at=21:18:58.555
+[ 38246ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 38445ms] TICK|t=30s|frames1s=10|total=2121|gapNow=0ms|maxGap=128ms|at=21:18:59.560
+[ 39261ms] stats fps= 59 kbps=  6952 queue=0 cap=0us enc=0us
+[ 39452ms] TICK|t=31s|frames1s=10|total=2181|gapNow=7ms|maxGap=128ms|at=21:19:00.567
+[ 40272ms] stats fps= 62 kbps=  7221 queue=0 cap=0us enc=0us
+[ 40457ms] TICK|t=32s|frames1s=10|total=2242|gapNow=13ms|maxGap=128ms|at=21:19:01.572
+[ 41286ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[ 41464ms] TICK|t=33s|frames1s=10|total=2302|gapNow=15ms|maxGap=128ms|at=21:19:02.579
+[ 42295ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[ 42470ms] TICK|t=34s|frames1s=10|total=2362|gapNow=9ms|maxGap=128ms|at=21:19:03.585
+[ 43307ms] stats fps= 61 kbps=  7107 queue=0 cap=0us enc=0us
+[ 43476ms] TICK|t=35s|frames1s=10|total=2424|gapNow=9ms|maxGap=128ms|at=21:19:04.591
+[ 44317ms] stats fps= 59 kbps=  6974 queue=0 cap=0us enc=0us
+[ 44481ms] TICK|t=36s|frames1s=10|total=2483|gapNow=7ms|maxGap=128ms|at=21:19:05.596
+[ 45329ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 45488ms] TICK|t=37s|frames1s=10|total=2544|gapNow=4ms|maxGap=128ms|at=21:19:06.602
+[ 46339ms] stats fps= 59 kbps=  6952 queue=0 cap=0us enc=0us
+[ 46494ms] TICK|t=38s|frames1s=10|total=2603|gapNow=16ms|maxGap=128ms|at=21:19:07.608
+[ 47348ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[ 47500ms] TICK|t=39s|frames1s=10|total=2664|gapNow=11ms|maxGap=128ms|at=21:19:08.615
+[ 48361ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 48505ms] TICK|t=40s|frames1s=10|total=2724|gapNow=12ms|maxGap=128ms|at=21:19:09.620
+[ 49369ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[ 49511ms] TICK|t=41s|frames1s=10|total=2785|gapNow=9ms|maxGap=128ms|at=21:19:10.626
+[ 50384ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[ 50517ms] TICK|t=42s|frames1s=10|total=2845|gapNow=6ms|maxGap=128ms|at=21:19:11.632
+[ 51396ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[ 51523ms] TICK|t=43s|frames1s=10|total=2905|gapNow=12ms|maxGap=128ms|at=21:19:12.638
+[ 52409ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 52529ms] TICK|t=44s|frames1s=10|total=2966|gapNow=2ms|maxGap=128ms|at=21:19:13.644
+[ 53421ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[ 53535ms] TICK|t=45s|frames1s=10|total=3027|gapNow=12ms|maxGap=128ms|at=21:19:14.650
+[ 54432ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[ 54541ms] TICK|t=46s|frames1s=10|total=3087|gapNow=2ms|maxGap=128ms|at=21:19:15.656
+[ 55443ms] stats fps= 59 kbps=  6974 queue=0 cap=0us enc=0us
+[ 55547ms] TICK|t=47s|frames1s=10|total=3146|gapNow=4ms|maxGap=128ms|at=21:19:16.662
+[ 56455ms] stats fps= 62 kbps=  7188 queue=0 cap=0us enc=0us
+[ 56552ms] TICK|t=48s|frames1s=10|total=3207|gapNow=12ms|maxGap=128ms|at=21:19:17.666
+[ 57468ms] stats fps= 59 kbps=  6952 queue=0 cap=0us enc=0us
+[ 57558ms] TICK|t=49s|frames1s=10|total=3267|gapNow=14ms|maxGap=128ms|at=21:19:18.673
+[ 58482ms] stats fps= 61 kbps=  7107 queue=0 cap=0us enc=0us
+[ 58563ms] TICK|t=50s|frames1s=10|total=3329|gapNow=6ms|maxGap=128ms|at=21:19:19.678
+[ 59493ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[ 59567ms] TICK|t=51s|frames1s=10|total=3389|gapNow=6ms|maxGap=128ms|at=21:19:20.682
+[ 60504ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[ 60572ms] TICK|t=52s|frames1s=10|total=3450|gapNow=0ms|maxGap=128ms|at=21:19:21.687
+[ 61515ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[ 61577ms] TICK|t=53s|frames1s=10|total=3510|gapNow=2ms|maxGap=128ms|at=21:19:22.692
+[ 62526ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 62584ms] TICK|t=54s|frames1s=10|total=3570|gapNow=6ms|maxGap=128ms|at=21:19:23.699
+[ 63537ms] stats fps= 59 kbps=  6974 queue=0 cap=0us enc=0us
+[ 63589ms] TICK|t=55s|frames1s=10|total=3629|gapNow=10ms|maxGap=128ms|at=21:19:24.704
+[ 64551ms] stats fps= 61 kbps=  7114 queue=0 cap=0us enc=0us
+[ 64595ms] TICK|t=56s|frames1s=10|total=3690|gapNow=13ms|maxGap=128ms|at=21:19:25.710
+[ 65560ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[ 65599ms] TICK|t=57s|frames1s=10|total=3750|gapNow=4ms|maxGap=128ms|at=21:19:26.714
+[ 66573ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[ 66605ms] TICK|t=58s|frames1s=10|total=3810|gapNow=16ms|maxGap=128ms|at=21:19:27.720
+[ 67587ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[ 67610ms] TICK|t=59s|frames1s=10|total=3871|gapNow=6ms|maxGap=128ms|at=21:19:28.725
+[ 68597ms] stats fps= 61 kbps=  7114 queue=0 cap=0us enc=0us
+[ 68615ms] TICK|t=60s|frames1s=10|total=3932|gapNow=10ms|maxGap=128ms|at=21:19:29.730
+[ 69608ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 69620ms] TICK|t=61s|frames1s=10|total=3992|gapNow=14ms|maxGap=128ms|at=21:19:30.735
+[ 70619ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[ 70626ms] TICK|t=62s|frames1s=10|total=4053|gapNow=2ms|maxGap=128ms|at=21:19:31.741
+[ 71631ms] TICK|t=63s|frames1s=10|total=4112|gapNow=3ms|maxGap=128ms|at=21:19:32.746
+[ 71631ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[ 72635ms] TICK|t=64s|frames1s=10|total=4172|gapNow=10ms|maxGap=128ms|at=21:19:33.750
+[ 72643ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[ 73640ms] TICK|t=65s|frames1s=10|total=4233|gapNow=15ms|maxGap=128ms|at=21:19:34.755
+[ 73656ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 74646ms] TICK|t=66s|frames1s=10|total=4293|gapNow=18ms|maxGap=128ms|at=21:19:35.761
+[ 74668ms] stats fps= 60 kbps=  8987 queue=0 cap=0us enc=0us
+[ 75650ms] TICK|t=67s|frames1s=10|total=4354|gapNow=11ms|maxGap=128ms|at=21:19:36.765
+[ 75679ms] stats fps= 61 kbps=  7222 queue=0 cap=0us enc=0us
+[ 76655ms] TICK|t=68s|frames1s=10|total=4414|gapNow=3ms|maxGap=128ms|at=21:19:37.769
+[ 76692ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[ 77661ms] TICK|t=69s|frames1s=10|total=4474|gapNow=12ms|maxGap=128ms|at=21:19:38.776
+[ 77700ms] stats fps= 60 kbps=  7054 queue=0 cap=0us enc=0us
+[ 78666ms] TICK|t=70s|frames1s=10|total=4534|gapNow=22ms|maxGap=128ms|at=21:19:39.781
+[ 78712ms] stats fps= 59 kbps=  6952 queue=0 cap=0us enc=0us
+[ 79672ms] TICK|t=71s|frames1s=10|total=4597|gapNow=5ms|maxGap=128ms|at=21:19:40.787
+[ 79726ms] stats fps= 63 kbps=  7319 queue=0 cap=0us enc=0us
+[ 80677ms] TICK|t=72s|frames1s=10|total=4655|gapNow=9ms|maxGap=128ms|at=21:19:41.792
+[ 80738ms] stats fps= 58 kbps=  6862 queue=0 cap=0us enc=0us
+[ 81682ms] TICK|t=73s|frames1s=10|total=4716|gapNow=8ms|maxGap=128ms|at=21:19:42.797
+[ 81749ms] stats fps= 60 kbps=  7027 queue=0 cap=0us enc=0us
+[ 82689ms] TICK|t=74s|frames1s=10|total=4776|gapNow=10ms|maxGap=128ms|at=21:19:43.804
+[ 82760ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[ 83692ms] TICK|t=75s|frames1s=10|total=4836|gapNow=2ms|maxGap=128ms|at=21:19:44.807
+[ 83771ms] stats fps= 59 kbps=  6973 queue=0 cap=0us enc=0us
+[ 84699ms] TICK|t=76s|frames1s=10|total=4897|gapNow=7ms|maxGap=128ms|at=21:19:45.813
+[ 84784ms] stats fps= 61 kbps=  7108 queue=0 cap=0us enc=0us
+[ 85705ms] TICK|t=77s|frames1s=10|total=4958|gapNow=1ms|maxGap=128ms|at=21:19:46.820
+[ 85796ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[ 86709ms] TICK|t=78s|frames1s=10|total=5017|gapNow=12ms|maxGap=128ms|at=21:19:47.823
+[ 86806ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[ 87712ms] TICK|t=79s|frames1s=10|total=5077|gapNow=7ms|maxGap=128ms|at=21:19:48.827
+[ 87817ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[ 88718ms] TICK|t=80s|frames1s=10|total=5138|gapNow=5ms|maxGap=128ms|at=21:19:49.833
+[ 88828ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 89724ms] TICK|t=81s|frames1s=10|total=5198|gapNow=1ms|maxGap=128ms|at=21:19:50.839
+[ 89841ms] stats fps= 59 kbps=  6952 queue=0 cap=0us enc=0us
+[ 90729ms] TICK|t=82s|frames1s=10|total=5258|gapNow=7ms|maxGap=128ms|at=21:19:51.844
+[ 90853ms] stats fps= 61 kbps=  7107 queue=0 cap=0us enc=0us
+[ 91734ms] TICK|t=83s|frames1s=10|total=5318|gapNow=12ms|maxGap=128ms|at=21:19:52.848
+[ 91866ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[ 92739ms] TICK|t=84s|frames1s=10|total=5378|gapNow=6ms|maxGap=128ms|at=21:19:53.854
+[ 92879ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 93744ms] TICK|t=85s|frames1s=10|total=5438|gapNow=11ms|maxGap=128ms|at=21:19:54.859
+[ 93891ms] stats fps= 59 kbps=  6952 queue=0 cap=0us enc=0us
+[ 94751ms] TICK|t=86s|frames1s=10|total=5499|gapNow=4ms|maxGap=128ms|at=21:19:55.866
+[ 94900ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 95757ms] TICK|t=87s|frames1s=10|total=5559|gapNow=16ms|maxGap=128ms|at=21:19:56.872
+[ 95911ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[ 96761ms] TICK|t=88s|frames1s=10|total=5619|gapNow=4ms|maxGap=128ms|at=21:19:57.876
+[ 96923ms] stats fps= 58 kbps=  6870 queue=0 cap=0us enc=0us
+[ 97768ms] TICK|t=89s|frames1s=10|total=5679|gapNow=8ms|maxGap=128ms|at=21:19:58.883
+[ 97936ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[ 98774ms] TICK|t=90s|frames1s=10|total=5740|gapNow=9ms|maxGap=128ms|at=21:19:59.889
+[ 98947ms] stats fps= 61 kbps=  7107 queue=0 cap=0us enc=0us
+[ 99781ms] TICK|t=91s|frames1s=10|total=5801|gapNow=7ms|maxGap=128ms|at=21:20:00.896
+[ 99957ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[100786ms] TICK|t=92s|frames1s=10|total=5860|gapNow=10ms|maxGap=128ms|at=21:20:01.901
+[100967ms] stats fps= 58 kbps=  6870 queue=0 cap=0us enc=0us
+[101792ms] TICK|t=93s|frames1s=10|total=5920|gapNow=12ms|maxGap=128ms|at=21:20:02.907
+[101979ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[102798ms] TICK|t=94s|frames1s=10|total=5981|gapNow=16ms|maxGap=128ms|at=21:20:03.913
+[102993ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[103803ms] TICK|t=95s|frames1s=10|total=6042|gapNow=8ms|maxGap=128ms|at=21:20:04.918
+[104006ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[104808ms] TICK|t=96s|frames1s=10|total=6102|gapNow=15ms|maxGap=128ms|at=21:20:05.923
+[105018ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[105814ms] TICK|t=97s|frames1s=10|total=6163|gapNow=6ms|maxGap=128ms|at=21:20:06.928
+[106045ms] stats fps= 60 kbps=  7004 queue=0 cap=0us enc=0us
+[106818ms] TICK|t=98s|frames1s=10|total=6223|gapNow=13ms|maxGap=128ms|at=21:20:07.933
+[107056ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[107824ms] TICK|t=99s|frames1s=10|total=6284|gapNow=15ms|maxGap=128ms|at=21:20:08.939
+[108068ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[108829ms] TICK|t=100s|frames1s=10|total=6345|gapNow=12ms|maxGap=128ms|at=21:20:09.944
+[109079ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[109836ms] TICK|t=101s|frames1s=10|total=6404|gapNow=13ms|maxGap=128ms|at=21:20:10.950
+[110090ms] stats fps= 58 kbps=  6870 queue=0 cap=0us enc=0us
+[110842ms] TICK|t=102s|frames1s=10|total=6464|gapNow=12ms|maxGap=128ms|at=21:20:11.957
+[111100ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[111848ms] TICK|t=103s|frames1s=10|total=6526|gapNow=3ms|maxGap=128ms|at=21:20:12.963
+[112110ms] stats fps= 61 kbps=  7107 queue=0 cap=0us enc=0us
+[112853ms] TICK|t=104s|frames1s=10|total=6586|gapNow=8ms|maxGap=128ms|at=21:20:13.968
+[113122ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[113862ms] TICK|t=105s|frames1s=10|total=6647|gapNow=1ms|maxGap=128ms|at=21:20:14.977
+[114138ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[114869ms] TICK|t=106s|frames1s=10|total=6708|gapNow=0ms|maxGap=128ms|at=21:20:15.984
+[115151ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[115876ms] TICK|t=107s|frames1s=10|total=6767|gapNow=3ms|maxGap=128ms|at=21:20:16.991
+[116164ms] stats fps= 59 kbps=  6952 queue=0 cap=0us enc=0us
+[116882ms] TICK|t=108s|frames1s=10|total=6827|gapNow=11ms|maxGap=128ms|at=21:20:17.997
+[117177ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[117889ms] TICK|t=109s|frames1s=10|total=6887|gapNow=9ms|maxGap=128ms|at=21:20:19.004
+[118191ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[118893ms] TICK|t=110s|frames1s=10|total=6948|gapNow=3ms|maxGap=128ms|at=21:20:20.008
+[119204ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[119898ms] TICK|t=111s|frames1s=10|total=7009|gapNow=1ms|maxGap=128ms|at=21:20:21.013
+[120215ms] stats fps= 61 kbps=  7114 queue=0 cap=0us enc=0us
+[120905ms] TICK|t=112s|frames1s=10|total=7068|gapNow=17ms|maxGap=128ms|at=21:20:22.020
+[121226ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[121910ms] TICK|t=113s|frames1s=10|total=7129|gapNow=14ms|maxGap=128ms|at=21:20:23.025
+[122238ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[122916ms] TICK|t=114s|frames1s=10|total=7189|gapNow=4ms|maxGap=128ms|at=21:20:24.031
+[123248ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[123920ms] TICK|t=115s|frames1s=10|total=7250|gapNow=10ms|maxGap=128ms|at=21:20:25.035
+[124260ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[124925ms] TICK|t=116s|frames1s=10|total=7309|gapNow=14ms|maxGap=128ms|at=21:20:26.040
+[125275ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[125932ms] TICK|t=117s|frames1s=10|total=7370|gapNow=9ms|maxGap=128ms|at=21:20:27.047
+[126288ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[126936ms] TICK|t=118s|frames1s=10|total=7430|gapNow=8ms|maxGap=128ms|at=21:20:28.051
+[127299ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[127942ms] TICK|t=119s|frames1s=10|total=7490|gapNow=11ms|maxGap=128ms|at=21:20:29.057
+[128310ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[128948ms] TICK|t=120s|frames1s=10|total=7550|gapNow=9ms|maxGap=128ms|at=21:20:30.063
+[129321ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[129952ms] TICK|t=121s|frames1s=10|total=7610|gapNow=13ms|maxGap=128ms|at=21:20:31.067
+[130335ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[130958ms] TICK|t=122s|frames1s=10|total=7671|gapNow=15ms|maxGap=128ms|at=21:20:32.073
+[131345ms] stats fps= 62 kbps=  7221 queue=0 cap=0us enc=0us
+[131964ms] TICK|t=123s|frames1s=10|total=7732|gapNow=5ms|maxGap=128ms|at=21:20:33.079
+[132356ms] stats fps= 61 kbps=  7107 queue=0 cap=0us enc=0us
+[132969ms] TICK|t=124s|frames1s=10|total=7794|gapNow=3ms|maxGap=128ms|at=21:20:34.083
+[133367ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[133974ms] TICK|t=125s|frames1s=10|total=7852|gapNow=8ms|maxGap=128ms|at=21:20:35.089
+[134383ms] stats fps= 59 kbps=  6952 queue=0 cap=0us enc=0us
+[134980ms] TICK|t=126s|frames1s=10|total=7913|gapNow=2ms|maxGap=128ms|at=21:20:36.095
+[135392ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[135985ms] TICK|t=127s|frames1s=10|total=7973|gapNow=6ms|maxGap=128ms|at=21:20:37.100
+[136408ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[136991ms] TICK|t=128s|frames1s=10|total=8033|gapNow=17ms|maxGap=149ms|at=21:20:38.106
+[137421ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[137997ms] TICK|t=129s|frames1s=10|total=8094|gapNow=2ms|maxGap=149ms|at=21:20:39.112
+[138434ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[139003ms] TICK|t=130s|frames1s=10|total=8154|gapNow=17ms|maxGap=149ms|at=21:20:40.118
+[139445ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[140010ms] TICK|t=131s|frames1s=10|total=8215|gapNow=14ms|maxGap=149ms|at=21:20:41.125
+[140457ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[141017ms] TICK|t=132s|frames1s=10|total=8276|gapNow=5ms|maxGap=149ms|at=21:20:42.132
+[141468ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[142023ms] TICK|t=133s|frames1s=10|total=8336|gapNow=5ms|maxGap=149ms|at=21:20:43.138
+[142480ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[143029ms] TICK|t=134s|frames1s=10|total=8396|gapNow=2ms|maxGap=149ms|at=21:20:44.144
+[143494ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[144034ms] TICK|t=135s|frames1s=10|total=8456|gapNow=8ms|maxGap=149ms|at=21:20:45.149
+[144504ms] stats fps= 59 kbps=  6974 queue=0 cap=0us enc=0us
+[145038ms] TICK|t=136s|frames1s=10|total=8515|gapNow=9ms|maxGap=149ms|at=21:20:46.153
+[145515ms] stats fps= 61 kbps=  7114 queue=0 cap=0us enc=0us
+[146044ms] TICK|t=137s|frames1s=10|total=8576|gapNow=16ms|maxGap=149ms|at=21:20:47.159
+[146528ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[147050ms] TICK|t=138s|frames1s=10|total=8637|gapNow=9ms|maxGap=149ms|at=21:20:48.165
+[147539ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[148056ms] TICK|t=139s|frames1s=10|total=8697|gapNow=15ms|maxGap=149ms|at=21:20:49.171
+[148552ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[149060ms] TICK|t=140s|frames1s=10|total=8756|gapNow=9ms|maxGap=149ms|at=21:20:50.175
+[149563ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[150066ms] TICK|t=141s|frames1s=10|total=8819|gapNow=3ms|maxGap=149ms|at=21:20:51.181
+[150574ms] stats fps= 61 kbps=  7107 queue=0 cap=0us enc=0us
+[151073ms] TICK|t=142s|frames1s=10|total=8879|gapNow=8ms|maxGap=149ms|at=21:20:52.188
+[151587ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[152078ms] TICK|t=143s|frames1s=10|total=8940|gapNow=11ms|maxGap=149ms|at=21:20:53.193
+[152600ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[153084ms] TICK|t=144s|frames1s=10|total=9000|gapNow=5ms|maxGap=149ms|at=21:20:54.199
+[153609ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[154089ms] TICK|t=145s|frames1s=10|total=9059|gapNow=16ms|maxGap=149ms|at=21:20:55.204
+[154620ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[155094ms] TICK|t=146s|frames1s=10|total=9120|gapNow=1ms|maxGap=149ms|at=21:20:56.209
+[155633ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[156101ms] TICK|t=147s|frames1s=10|total=9181|gapNow=6ms|maxGap=149ms|at=21:20:57.216
+[156642ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[157106ms] TICK|t=148s|frames1s=10|total=9242|gapNow=5ms|maxGap=149ms|at=21:20:58.221
+[157658ms] stats fps= 61 kbps=  9059 queue=0 cap=0us enc=0us
+[158112ms] TICK|t=149s|frames1s=10|total=9302|gapNow=7ms|maxGap=149ms|at=21:20:59.227
+[158667ms] stats fps= 58 kbps=  4917 queue=0 cap=0us enc=0us
+[159116ms] TICK|t=150s|frames1s=10|total=9361|gapNow=15ms|maxGap=149ms|at=21:21:00.231
+[159678ms] stats fps= 60 kbps=  8978 queue=0 cap=0us enc=0us
+[160122ms] TICK|t=151s|frames1s=10|total=9422|gapNow=13ms|maxGap=149ms|at=21:21:01.237
+[160689ms] stats fps= 61 kbps=  7222 queue=0 cap=0us enc=0us
+[161130ms] TICK|t=152s|frames1s=10|total=9482|gapNow=14ms|maxGap=149ms|at=21:21:02.245
+[161702ms] stats fps= 60 kbps=  7054 queue=0 cap=0us enc=0us
+[162135ms] TICK|t=153s|frames1s=10|total=9542|gapNow=15ms|maxGap=149ms|at=21:21:03.250
+[162710ms] stats fps= 58 kbps=  6843 queue=0 cap=0us enc=0us
+[163141ms] TICK|t=154s|frames1s=10|total=9603|gapNow=0ms|maxGap=149ms|at=21:21:04.256
+[163719ms] stats fps= 61 kbps=  7167 queue=0 cap=0us enc=0us
+[164147ms] TICK|t=155s|frames1s=10|total=9663|gapNow=11ms|maxGap=149ms|at=21:21:05.262
+[164730ms] stats fps= 61 kbps=  7121 queue=0 cap=0us enc=0us
+[165154ms] TICK|t=156s|frames1s=10|total=9724|gapNow=7ms|maxGap=149ms|at=21:21:06.269
+[165743ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[166158ms] TICK|t=157s|frames1s=10|total=9784|gapNow=6ms|maxGap=149ms|at=21:21:07.272
+[166752ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[167164ms] TICK|t=158s|frames1s=10|total=9842|gapNow=15ms|maxGap=149ms|at=21:21:08.278
+[167765ms] stats fps= 58 kbps=  6867 queue=0 cap=0us enc=0us
+[168169ms] TICK|t=159s|frames1s=10|total=9903|gapNow=8ms|maxGap=149ms|at=21:21:09.284
+[168776ms] stats fps= 60 kbps=  7029 queue=0 cap=0us enc=0us
+[169174ms] TICK|t=160s|frames1s=10|total=9964|gapNow=8ms|maxGap=149ms|at=21:21:10.289
+[169788ms] stats fps= 61 kbps=  7116 queue=0 cap=0us enc=0us
+[170179ms] TICK|t=161s|frames1s=10|total=10025|gapNow=4ms|maxGap=149ms|at=21:21:11.294
+[170797ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[171185ms] TICK|t=162s|frames1s=10|total=10085|gapNow=7ms|maxGap=149ms|at=21:21:12.300
+[171809ms] stats fps= 62 kbps=  7270 queue=0 cap=0us enc=0us
+[172190ms] TICK|t=163s|frames1s=10|total=10147|gapNow=7ms|maxGap=149ms|at=21:21:13.304
+[172821ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[173196ms] TICK|t=164s|frames1s=10|total=10207|gapNow=20ms|maxGap=149ms|at=21:21:14.311
+[173832ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[174201ms] TICK|t=165s|frames1s=10|total=10267|gapNow=3ms|maxGap=149ms|at=21:21:15.316
+[174842ms] stats fps= 58 kbps=  6870 queue=0 cap=0us enc=0us
+[175208ms] TICK|t=166s|frames1s=10|total=10327|gapNow=1ms|maxGap=149ms|at=21:21:16.323
+[175853ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[176215ms] TICK|t=167s|frames1s=10|total=10387|gapNow=17ms|maxGap=149ms|at=21:21:17.330
+[176866ms] stats fps= 61 kbps=  7107 queue=0 cap=0us enc=0us
+[177220ms] TICK|t=168s|frames1s=10|total=10449|gapNow=1ms|maxGap=149ms|at=21:21:18.335
+[177878ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[178224ms] TICK|t=169s|frames1s=10|total=10508|gapNow=14ms|maxGap=149ms|at=21:21:19.339
+[178892ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[179229ms] TICK|t=170s|frames1s=10|total=10568|gapNow=16ms|maxGap=149ms|at=21:21:20.344
+[179902ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[180234ms] TICK|t=171s|frames1s=10|total=10629|gapNow=7ms|maxGap=149ms|at=21:21:21.349
+[180912ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[181240ms] TICK|t=172s|frames1s=10|total=10688|gapNow=10ms|maxGap=149ms|at=21:21:22.355
+[181923ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[182244ms] TICK|t=173s|frames1s=10|total=10748|gapNow=1ms|maxGap=149ms|at=21:21:23.359
+[182934ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[183250ms] TICK|t=174s|frames1s=10|total=10809|gapNow=4ms|maxGap=149ms|at=21:21:24.365
+[183944ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[184256ms] TICK|t=175s|frames1s=10|total=10869|gapNow=2ms|maxGap=149ms|at=21:21:25.371
+[184958ms] stats fps= 61 kbps=  7114 queue=0 cap=0us enc=0us
+[185259ms] TICK|t=176s|frames1s=10|total=10930|gapNow=8ms|maxGap=149ms|at=21:21:26.374
+[185967ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[186265ms] TICK|t=177s|frames1s=10|total=10990|gapNow=12ms|maxGap=149ms|at=21:21:27.380
+[186978ms] stats fps= 61 kbps=  7107 queue=0 cap=0us enc=0us
+[187270ms] TICK|t=178s|frames1s=10|total=11050|gapNow=12ms|maxGap=149ms|at=21:21:28.385
+[187990ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[188274ms] TICK|t=179s|frames1s=10|total=11111|gapNow=8ms|maxGap=149ms|at=21:21:29.389
+[189003ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[189279ms] TICK|t=180s|frames1s=10|total=11170|gapNow=10ms|maxGap=149ms|at=21:21:30.394
+[190012ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[190284ms] TICK|t=182s|frames1s=10|total=11231|gapNow=4ms|maxGap=149ms|at=21:21:31.399
+[191025ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[191291ms] TICK|t=183s|frames1s=10|total=11292|gapNow=11ms|maxGap=149ms|at=21:21:32.405
+[192036ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[192294ms] TICK|t=184s|frames1s=10|total=11351|gapNow=17ms|maxGap=149ms|at=21:21:33.409
+[193048ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[193299ms] TICK|t=185s|frames1s=10|total=11412|gapNow=7ms|maxGap=149ms|at=21:21:34.414
+[194060ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[194302ms] TICK|t=186s|frames1s=10|total=11473|gapNow=3ms|maxGap=149ms|at=21:21:35.417
+[195073ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[195307ms] TICK|t=187s|frames1s=10|total=11532|gapNow=14ms|maxGap=149ms|at=21:21:36.421
+[196084ms] stats fps= 61 kbps=  7114 queue=0 cap=0us enc=0us
+[196313ms] TICK|t=188s|frames1s=10|total=11594|gapNow=21ms|maxGap=149ms|at=21:21:37.428
+[197094ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[197318ms] TICK|t=189s|frames1s=10|total=11653|gapNow=16ms|maxGap=149ms|at=21:21:38.432
+[198103ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[198324ms] TICK|t=190s|frames1s=10|total=11714|gapNow=11ms|maxGap=149ms|at=21:21:39.439
+[199116ms] stats fps= 59 kbps=  6945 queue=0 cap=0us enc=0us
+[199329ms] TICK|t=191s|frames1s=10|total=11774|gapNow=16ms|maxGap=149ms|at=21:21:40.444
+[200127ms] stats fps= 62 kbps=  7221 queue=0 cap=0us enc=0us
+[200335ms] TICK|t=192s|frames1s=10|total=11836|gapNow=7ms|maxGap=149ms|at=21:21:41.450
+[201140ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[201340ms] TICK|t=193s|frames1s=10|total=11896|gapNow=6ms|maxGap=149ms|at=21:21:42.455
+[202149ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[202346ms] TICK|t=194s|frames1s=10|total=11957|gapNow=5ms|maxGap=149ms|at=21:21:43.461
+[203162ms] stats fps= 58 kbps=  6870 queue=0 cap=0us enc=0us
+[203351ms] TICK|t=195s|frames1s=10|total=12016|gapNow=3ms|maxGap=149ms|at=21:21:44.466
+[204173ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[204357ms] TICK|t=196s|frames1s=10|total=12076|gapNow=13ms|maxGap=149ms|at=21:21:45.472
+[205183ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[205362ms] TICK|t=197s|frames1s=10|total=12137|gapNow=13ms|maxGap=149ms|at=21:21:46.477
+[206195ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[206368ms] TICK|t=198s|frames1s=10|total=12197|gapNow=9ms|maxGap=149ms|at=21:21:47.482
+[207209ms] stats fps= 59 kbps=  6952 queue=0 cap=0us enc=0us
+[207372ms] TICK|t=199s|frames1s=10|total=12257|gapNow=7ms|maxGap=149ms|at=21:21:48.487
+[208220ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[208378ms] TICK|t=200s|frames1s=10|total=12317|gapNow=13ms|maxGap=149ms|at=21:21:49.493
+[209230ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[209386ms] TICK|t=201s|frames1s=10|total=12378|gapNow=4ms|maxGap=149ms|at=21:21:50.500
+[210241ms] stats fps= 58 kbps=  6864 queue=0 cap=0us enc=0us
+[210390ms] TICK|t=202s|frames1s=10|total=12437|gapNow=16ms|maxGap=149ms|at=21:21:51.505
+[211256ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[211396ms] TICK|t=203s|frames1s=10|total=12498|gapNow=3ms|maxGap=149ms|at=21:21:52.511
+[212267ms] stats fps= 61 kbps=  7138 queue=0 cap=0us enc=0us
+[212401ms] TICK|t=204s|frames1s=10|total=12558|gapNow=5ms|maxGap=149ms|at=21:21:53.516
+[213278ms] stats fps= 61 kbps=  7107 queue=0 cap=0us enc=0us
+[213406ms] TICK|t=205s|frames1s=10|total=12619|gapNow=11ms|maxGap=149ms|at=21:21:54.521
+[214287ms] stats fps= 58 kbps=  6870 queue=0 cap=0us enc=0us
+[214413ms] TICK|t=206s|frames1s=10|total=12679|gapNow=1ms|maxGap=149ms|at=21:21:55.528
+[215296ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[215418ms] TICK|t=207s|frames1s=10|total=12739|gapNow=4ms|maxGap=149ms|at=21:21:56.533
+[216309ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[216424ms] TICK|t=208s|frames1s=10|total=12800|gapNow=5ms|maxGap=149ms|at=21:21:57.539
+[217323ms] stats fps= 62 kbps=  7188 queue=0 cap=0us enc=0us
+[217430ms] TICK|t=209s|frames1s=10|total=12862|gapNow=5ms|maxGap=149ms|at=21:21:58.545
+[218335ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[218436ms] TICK|t=210s|frames1s=10|total=12922|gapNow=1ms|maxGap=149ms|at=21:21:59.551
+[219345ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[219442ms] TICK|t=211s|frames1s=10|total=12982|gapNow=12ms|maxGap=149ms|at=21:22:00.557
+[220355ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[220446ms] TICK|t=212s|frames1s=10|total=13042|gapNow=9ms|maxGap=149ms|at=21:22:01.561
+[221368ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[221452ms] TICK|t=213s|frames1s=10|total=13103|gapNow=4ms|maxGap=149ms|at=21:22:02.567
+[222379ms] stats fps= 60 kbps=  7033 queue=0 cap=0us enc=0us
+[222459ms] TICK|t=214s|frames1s=10|total=13163|gapNow=20ms|maxGap=149ms|at=21:22:03.574
+[223391ms] stats fps= 60 kbps=  7056 queue=0 cap=0us enc=0us
+[223464ms] TICK|t=215s|frames1s=10|total=13223|gapNow=25ms|maxGap=149ms|at=21:22:04.579
+[224403ms] stats fps= 60 kbps=  7026 queue=0 cap=0us enc=0us
+[224469ms] TICK|t=216s|frames1s=10|total=13284|gapNow=1ms|maxGap=149ms|at=21:22:05.584
+[225414ms] stats fps= 59 kbps=  6952 queue=0 cap=0us enc=0us
+[225475ms] TICK|t=217s|frames1s=10|total=13344|gapNow=8ms|maxGap=149ms|at=21:22:06.589
+[226425ms] stats fps= 61 kbps=  7107 queue=0 cap=0us enc=0us
+[226479ms] TICK|t=218s|frames1s=10|total=13404|gapNow=13ms|maxGap=149ms|at=21:22:07.594
+[227434ms] stats fps= 84 kbps= 11161 queue=0 cap=0us enc=0us
+[227485ms] TICK|t=219s|frames1s=10|total=13490|gapNow=11ms|maxGap=149ms|at=21:22:08.600
+[228288ms] HEALSUM|baseline3s=175|maxGapMs=149|stalls=0|disc=0|conn=True
+[228407ms] heal 结束（体面断开，未注入任何输入）

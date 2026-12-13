@@ -1,0 +1,42 @@
+=== fps=30 pid=11736 exited=False ===
+2026-12-13 03:47:30.705 [INF] 画面统计：收包 30 个/s，解码 29.7 fps，显示 29.5 fps，节拍 85/s，目标 30 fps，写图 0 ms，上屏排队 0 ms，画面 31 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求2/收到21，GC2 3 / 暂停 32ms
+2026-12-13 03:47:14.968 [INF] [解码] ffmpeg stderr：[hevc @ 000002515d1e61c0] Could not find ref with POC 11
+2026-12-13 03:47:14.969 [INF] [解码] ffmpeg stderr：[hevc @ 000002515d1e61c0] Could not find ref with POC 12
+2026-12-13 03:47:15.000 [INF] [解码] 出首帧 1766ms（判据 ≤3000ms）
+2026-12-13 03:47:15.000 [INF] [解码] 首帧到达 188ms（chroma=nv12 1446×904 pid=41968）
+
+=== fps=45 pid=44972 exited=False ===
+2026-12-13 03:47:58.722 [INF] 画面统计：收包 45 个/s，解码 44.6 fps，显示 44.6 fps，节拍 90/s，目标 45 fps，写图 1 ms，上屏排队 16 ms，画面 16 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求3/收到20，GC2 4 / 暂停 38ms
+2026-12-13 03:47:42.799 [INF] [解码] ffmpeg stderr：[hevc @ 0000017cbcbcf040] Could not find ref with POC 8
+2026-12-13 03:47:42.799 [INF] [解码] ffmpeg stderr：[hevc @ 0000017cbcbcf040] Could not find ref with POC 9
+2026-12-13 03:47:42.838 [INF] [解码] 出首帧 1766ms（判据 ≤3000ms）
+2026-12-13 03:47:42.838 [INF] [解码] 首帧到达 188ms（chroma=nv12 1446×904 pid=40864）
+
+=== fps=60 pid=45692 exited=False ===
+2026-12-13 03:48:27.172 [INF] 画面统计：收包 60 个/s，解码 60.1 fps，显示 59.8 fps，节拍 100/s，目标 60 fps，写图 0 ms，上屏排队 0 ms，画面 0 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求2/收到20，GC2 2 / 暂停 32ms
+2026-12-13 03:48:11.216 [INF] [解码] ffmpeg stderr：[hevc @ 00000191ff195300] Could not find ref with POC 3
+2026-12-13 03:48:11.217 [INF] [解码] ffmpeg stderr：[hevc @ 00000191ff195300] Could not find ref with POC 4
+2026-12-13 03:48:11.258 [INF] [解码] 出首帧 1797ms（判据 ≤3000ms）
+2026-12-13 03:48:11.258 [INF] [解码] 首帧到达 219ms（chroma=nv12 1446×904 pid=9016）
+
+=== fps=90 pid=40772 exited=False ===
+2026-12-13 03:48:51.231 [INF] 画面统计：收包 60 个/s，解码 59.4 fps，显示 58.4 fps，节拍 99/s，目标 90 fps，写图 1 ms，上屏排队 16 ms，画面 32 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求2/收到16，GC2 2 / 暂停 35ms
+2026-12-13 03:48:38.609 [INF] [解码] ffmpeg stderr：[hevc @ 0000022d64876b40] Could not find ref with POC 29
+2026-12-13 03:48:38.610 [INF] [解码] ffmpeg stderr：[hevc @ 0000022d64876b40] Could not find ref with POC 30
+2026-12-13 03:48:38.648 [INF] [解码] 出首帧 1796ms（判据 ≤3000ms）
+2026-12-13 03:48:38.648 [INF] [解码] 首帧到达 218ms（chroma=nv12 1446×904 pid=13360）
+
+=== fps=120 pid=40256 exited=False ===
+2026-12-13 03:49:19.071 [INF] 画面统计：收包 60 个/s，解码 59.5 fps，显示 58.9 fps，节拍 101/s，目标 120 fps，写图 1 ms，上屏排队 0 ms，画面 15 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求1/收到16，GC2 2 / 暂停 30ms
+2026-12-13 03:49:06.424 [INF] [解码] ffmpeg stderr：[hevc @ 000002adf4acf040] Could not find ref with POC 28
+2026-12-13 03:49:06.425 [INF] [解码] ffmpeg stderr：[hevc @ 000002adf4acf040] Could not find ref with POC 29
+2026-12-13 03:49:06.463 [INF] [解码] 出首帧 1781ms（判据 ≤3000ms）
+2026-12-13 03:49:06.463 [INF] [解码] 首帧到达 188ms（chroma=nv12 1446×904 pid=43180）
+
+=== fps=144 pid=46668 exited=False ===
+2026-12-13 03:49:46.736 [INF] 画面统计：收包 136 个/s，解码 99.6 fps，显示 99.1 fps，节拍 123/s，目标 144 fps，写图 1 ms，上屏排队 0 ms，画面 16 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，关键帧=请求4/收到15，GC2 3 / 暂停 41ms
+2026-12-13 03:49:51.708 [INF] [解码] ffmpeg stderr：[rawvideo @ 000001e717d305c0] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 824 >= 824
+2026-12-13 03:49:51.728 [INF] [解码] ffmpeg stderr：    Last message repeated 1 times
+2026-12-13 03:49:51.728 [INF] [解码] ffmpeg stderr：[rawvideo @ 000001e717d305c0] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 825 >= 825
+2026-12-13 03:49:51.744 [INF] [解码] ffmpeg stderr：[rawvideo @ 000001e717d305c0] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 826 >= 826
+

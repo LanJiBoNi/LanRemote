@@ -1,20 +1,36 @@
 namespace LanRemote.TestSuite;
 
 /// <summary>
-/// 从 H.264 Annex-B 码流里解析 SPS，取出编码分辨率。
+/// 从 Annex-B 码流里解析 SPS，取出编码分辨率。
 /// 这是验证“端侧缩放是否真的生效”的硬证据：带宽和帧数都可能骗人，SPS 不会。
+/// 同时支持 H.264（NAL type 7）与 H.265/HEVC（NAL type 33）。
 /// </summary>
 public static class SpsParser
 {
     public static (int Width, int Height)? Parse(byte[] annexB)
     {
         int spsStart = -1;
+        int spsEnd = annexB.Length;
+        int codec = 0; // 0=H264, 1=HEVC
+
         for (int i = 0; i + 4 < annexB.Length; i++)
         {
             if (annexB[i] != 0 || annexB[i + 1] != 0 || annexB[i + 2] != 1) continue;
-            if ((annexB[i + 3] & 0x1F) == 7)
+
+            int nalType = annexB[i + 3] & 0x1F;
+            // HEVC：NAL 头第 1 字节高 2 位是 forbidden_zero_bit / nal_unit_type(6 bit)
+            int hevcType = (annexB[i + 3] >> 1) & 0x3F;
+
+            if (nalType == 7)
             {
                 spsStart = i + 4;
+                codec = 0;
+                break;
+            }
+            if (hevcType == 33) // HEVC SPS_NUT：NAL 头占 2 字节，RBSP 从第 3 字节起
+            {
+                spsStart = i + 5;
+                codec = 1;
                 break;
             }
         }
@@ -46,9 +62,14 @@ public static class SpsParser
             zeros = b == 0 ? zeros + 1 : 0;
         }
 
+        return codec == 1 ? ParseHevc(rbsp.ToArray()) : ParseH264(rbsp.ToArray());
+    }
+
+    private static (int, int)? ParseH264(byte[] rbsp)
+    {
         try
         {
-            var reader = new BitReader(rbsp.ToArray());
+            var reader = new BitReader(rbsp);
             reader.ReadBits(8); // nal header
             uint profile = reader.ReadBits(8);
             reader.ReadBits(8); // constraint flags
@@ -114,6 +135,49 @@ public static class SpsParser
 
             if (width <= 0 || height <= 0) return null;
             return (width, height);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static (int, int)? ParseHevc(byte[] rbsp)
+    {
+        try
+        {
+            var reader = new BitReader(rbsp);
+
+            // HEVC SPS 去掉 2 字节 NAL 头后起始：sps_video_parameter_set_id 等
+            reader.ReadBits(4); // sps_video_parameter_set_id
+            uint maxSubLayersMinus1 = reader.ReadBits(3);
+            reader.ReadBit(); // sps_temporal_id_nesting_flag
+
+            // profile_tier_level(1, maxSubLayersMinus1)
+            reader.ReadBits(2);  // profile_space
+            reader.ReadBit();    // tier_flag
+            reader.ReadBits(5);  // profile_idc
+            reader.ReadBits(32); // profile_compatibility_flag[31..0]
+            reader.ReadBit();     // progressive_source_flag
+            reader.ReadBit();     // interlaced_source_flag
+            reader.ReadBit();     // non_packed_constraint_flag
+            reader.ReadBit();     // frame_only_constraint_flag
+            reader.ReadBits(44);  // reserved_zero_44bits
+            reader.ReadBits(8);   // level_idc
+
+            // 子层 present/level 标志：单流（maxSubLayersMinus1=0）没有这段；
+            // 多子层码流结构复杂，工装不强行解析，返回 null 走 ack 尺寸兜底。
+            if (maxSubLayersMinus1 > 0) return null;
+
+            reader.ReadUe(); // sps_seq_parameter_set_id
+            uint chromaFormat = reader.ReadUe();
+            if (chromaFormat == 3) reader.ReadBit(); // separate_colour_plane_flag
+
+            uint width = reader.ReadUe();
+            uint height = reader.ReadUe();
+
+            if (width <= 0 || height <= 0) return null;
+            return ((int)width, (int)height);
         }
         catch
         {

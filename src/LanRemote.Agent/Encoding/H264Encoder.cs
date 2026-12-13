@@ -2,6 +2,8 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Text;
 using LanRemote.Shared;
+using LanRemote.Shared.Diag;
+using LanRemote.Shared.Video;
 
 namespace LanRemote.Agent.Encoding;
 
@@ -42,6 +44,32 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     private int _outHeight;
     private long _lastStartTicks;
     private readonly StringBuilder _stderrTail = new();
+
+    // ── 像素吞吐预算（单位：百万像素/秒，统一定义在 Shared\Video\PixelBudget，带单测）──
+    // 超预算就会出现"帧被丢掉/截断"，画面上就是撕裂、横条、配对失败爆表。
+    private const double BudgetGpuScale = PixelBudget.GpuScaleMps;
+    private const double BudgetCpuNv12 = PixelBudget.CpuNv12Mps;
+    private const double BudgetCpu444 = PixelBudget.Cpu444Mps;
+    private const double BudgetGdiNv12 = PixelBudget.GdiNv12Mps;
+    private const double BudgetGdi444 = PixelBudget.Gdi444Mps;
+
+    /// <summary>物理屏刷新率（0 = 未知）。ddagrab 的可持续帧率不会超过它。</summary>
+    private int _captureCapHz;
+
+    /// <summary>按预算封顶后真正起流用的帧率（可能小于请求值，见 ReportBudget）。</summary>
+    private int _effFps;
+
+    /// <summary>真正起流用的帧率（控制端要能知道"目标 120 实际按 60 起流"）。</summary>
+    public int EffectiveFps => _effFps;
+
+    /// <summary>本次实际走的缩放/色度通道，例如「GPU（ddagrab → scale_cuda → NVENC，无 CPU 回读）」。</summary>
+    public string ScalePath { get; private set; } = string.Empty;
+
+    /// <summary>GPU 路径起不来的说明（非空时写进回执，别静默降级）。</summary>
+    public string? ScaleNote { get; private set; }
+
+    /// <summary>色度降级的说明（真彩 4:4:4 因吞吐不足降成 nv12 时非空）。</summary>
+    public string? ChromaNote { get; private set; }
 
     public H264Encoder(string ffmpegPath)
     {
@@ -272,7 +300,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     /// outWidth/outHeight 交给 ffmpeg 缩放输出（虚拟分辨率），带宽与显示分辨率解耦。
     /// </summary>
     public void StartGrab(int outputIndex, int width, int height, int fps, int bitrateKbps,
-        Action<EncodedPacket> onPacket, int outWidth = 0, int outHeight = 0)
+        Action<EncodedPacket> onPacket, int outWidth = 0, int outHeight = 0, int captureCapHz = 0)
     {
         lock (_gate)
         {
@@ -281,6 +309,9 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             _width = width;
             _height = height;
             _fps = Math.Clamp(fps, 5, 240);
+            // 物理屏刷新率：ddagrab 只能在屏刷新时拿到新帧，请求比它更高的档就是"凭空补帧"，
+            // 现场 120fps 档配 60Hz 屏 = 每秒一半是重复帧，还会把配对/关键帧时机搅乱。
+            _captureCapHz = Math.Clamp(captureCapHz, 0, 240);
             _bitrateKbps = Math.Clamp(bitrateKbps, 500, 200_000);
             _onPacket = onPacket;
             _outWidth = outWidth > 0 && outWidth != width ? outWidth & ~1 : 0;
@@ -384,7 +415,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             if (!_fastGop)
             {
                 _fastGop = true; EmergencyGop = true;
-                Log.Warn($"[关键帧] 应急 GOP {Math.Max(8, _fps / 5)} 已生效（gop={CurrentGop}，目标：请求 ≤200ms 出 IDR；下次重建应用）");
+                Log.Warn($"[关键帧] 应急 GOP {Math.Max(8, StreamFps / 5)} 已生效（gop={CurrentGop}，目标：请求 ≤200ms 出 IDR；下次重建应用）");
                 Interlocked.Exchange(ref _keyframeStarvedTicks, now);   // 交给看门狗做一次受控重建
                 _keyframeRequestBurst = 0;
                 return;
@@ -447,8 +478,14 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
     private bool FastGopActive => _fastGop || EmergencyGop;
 
+    /// <summary>
+    /// 真正在跑的帧率：预算封顶后可能小于请求值（见 StartProcessLocked / ReportBudget）。
+    /// GOP 必须按它算，否则"每秒一个 IDR"会在降档后变成 2 秒一个。
+    /// </summary>
+    private int StreamFps => _effFps > 0 ? _effFps : _fps;
+
     /// <summary>当前生效的 GOP（帧）：常规 1 秒；应急档 fps/5（200ms 一个 IDR）。与 BuildArguments 同口径。</summary>
-    private int CurrentGop => Math.Max(8, FastGopActive ? _fps / 5 : _fps);
+    private int CurrentGop => Math.Max(8, FastGopActive ? StreamFps / 5 : StreamFps);
 
     /// <summary>
     /// 静音：此后这条管道的包不再交给回调（预热切换时用）。
@@ -472,30 +509,151 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     private void StartProcessLocked()
     {
         LastStartError = null;
-        if (TryStartCandidates(TrueColor))
+        ChromaNote = null;
+        ScalePath = "CPU 回读（hwdownload + CPU scale）";
+        _effectiveTrueColor = false;
+
+        // ddagrab：ffmpeg 自己在显存里抓屏；gdi：gdigrab 走 CPU BitBlt（虚拟屏那条路）。
+        bool ddagrab = _grabOutputIndex >= 0 && !_gdi;
+
+        // ── ① GPU 优先：缩放与色度转换都在显存里（scale_cuda），一帧都不回读 CPU ──
+        // 现场（2026-12-13 00:23）4K/带鱼屏切档后整屏横条 + `配对失败=122/s`。
+        // 本机实测把这口锅从 CPU 上摘了下来：同样尺寸 CPU bicubic 3440×1440→2000×1250
+        // + yuv444p + hevc_nvenc 实测 266fps（1316 MP/s），而 ddagrab 真实抓屏只有 63~65fps
+        // —— 瓶颈是抓屏/屏刷新，不是 CPU 缩放。真正的错位来源是"帧率档被采纳成 120 但抓屏
+        // 只能喂 64"造成的重复/丢帧，以及 ddagrab 在非原生 pitch 上抓屏（见 StartGdi 注释里
+        // 已经验证过的"横向斜切条纹"）。这里仍然优先尝试纯 GPU 路径，但在本机 ffmpeg 上
+        // `hwmap=derive_device=cuda` 返回 -40（D3D11→CUDA 派生未实现），所以先探测再尝试，
+        // 免得每次都白起一条失败的 ffmpeg。
+        if (ddagrab)
         {
-            _effectiveTrueColor = TrueColor;
-            return;
+            if (Ffmpeg.CanDeriveCudaFromD3d11())
+            {
+                _effFps = CapFps(_fps, BudgetGpuScale);
+                if (TryStartCandidates(TrueColor, gpuScale: true))
+                {
+                    _effectiveTrueColor = TrueColor;
+                    ScalePath = "GPU（ddagrab → scale_cuda → NVENC，无 CPU 回读）";
+                    ReportBudget("GPU scale_cuda");
+                    return;
+                }
+
+                ScaleNote = "GPU scale_cuda 路径起不来（scale_cuda 不支持该色度或驱动拒绝）→ 改走 CPU 回读";
+                Log.Warn($"[缩放] FAIL：{ScaleNote}");
+                SessionDiag.Current?.Cut("[缩放] FAIL：" + ScaleNote);
+            }
+            else
+            {
+                ScaleNote = "本机 ffmpeg 不支持 d3d11→cuda 派生（hwmap=derive_device=cuda 返回 -40），"
+                            + "GPU 内缩放/色度转换不可用 → 走 CPU 回读并按实测吞吐封顶（不是无限硬跑）";
+                Log.Warn("[缩放] " + ScaleNote);
+                SessionDiag.Current?.Cut("[缩放] " + ScaleNote);
+            }
+        }
+        else
+        {
+            // gdigrab 本来就是 CPU 抓屏，没有"显存缩放"这一说；色度按 4:4:4 的数据量另算预算。
+            _effFps = CapFps(_fps, TrueColor ? BudgetGdi444 : BudgetGdiNv12);
         }
 
-        // 4:4:4 在部分显卡上不被 NVENC/QSV 支持（只支持 4:2:0），libx26x 的 4:4:4 又会把 4K 打成幻灯片。
-        // 这种情况退 4:2:0 保住帧率：画面照常，只是色度回到抽样，绝不因为一个画质开关把远控拖死。
-        if (TrueColor && TryStartCandidates(false))
+        // ── ② 真彩 4:4:4：只有像素吞吐预算装得下才允许（否则如实降到 nv12，不硬撑） ──
+        if (TrueColor)
+        {
+            // CPU 回读 + 缩放（ddagrab 路径）比纯 gdigrab 更贵，预算分开算。
+            double budget444 = ddagrab ? BudgetCpu444 : BudgetGdi444;
+            double budgetNv12 = ddagrab ? BudgetCpuNv12 : BudgetGdiNv12;
+
+            if (WorthTrueColor(_width, _height, _fps, budget444, budgetNv12))
+            {
+                _effFps = CapFps(_fps, budget444);
+                if (TryStartCandidates(trueColor: true, gpuScale: false))
+                {
+                    _effectiveTrueColor = true;
+                    ScalePath = ddagrab ? "CPU 回读（GPU 路径不可用，仅低像素吞吐）" : "gdigrab 直采（CPU 转 yuv444p）";
+                    ReportBudget(ddagrab ? "CPU 回读 4:4:4" : "gdigrab 4:4:4");
+                    return;
+                }
+            }
+            else
+            {
+                double fps444 = FpsForBudget(_width, _height, budget444);
+                double fpsNv12 = FpsForBudget(_width, _height, budgetNv12);
+                ChromaNote = $"真彩 4:4:4 在 {_width}×{_height}@{_fps}fps 下无法持续"
+                             + $"（预算只够 {fps444:F0}fps，nv12 能到 {fpsNv12:F0}fps）→ 本次按 nv12 传输，"
+                             + "界面上的「真彩 4:4:4」会被收回";
+                Log.Warn("[色度] FAIL：" + ChromaNote);
+                SessionDiag.Current?.Cut("[色度] FAIL：" + ChromaNote);
+            }
+        }
+
+        // ── ③ 兜底：4:2:0（GUI/CPU 都可能顶不住真彩时的唯一诚实选择） ──
+        _effFps = CapFps(_fps, ddagrab ? BudgetCpuNv12 : BudgetGdiNv12);
+        if (TryStartCandidates(trueColor: false, gpuScale: false))
         {
             _effectiveTrueColor = false;
-            Log.Warn("这台机器的硬件编码器不支持真彩 4:4:4，已回退 4:2:0");
+            ScalePath = ddagrab ? "CPU 回读（nv12）" : "gdigrab 直采（nv12）";
+            ReportBudget(ddagrab ? "CPU 回读 nv12" : "gdigrab nv12");
             return;
         }
 
         throw new InvalidOperationException($"所有 {(Hevc ? "H.265" : "H.264")} 编码器均启动失败，请检查 ffmpeg 安装");
     }
 
-    private bool TryStartCandidates(bool trueColor)
+    /// <summary>按像素吞吐预算封顶帧率：不许把"目标 120"当真跑不动的档。</summary>
+    private int CapFps(int want, double budgetMps)
+    {
+        int cap = PixelBudget.Sustainable(Math.Max(1, _width), Math.Max(1, _height), want, budgetMps);
+
+        // ddagrab 拿帧的节奏跟着屏刷新走：屏只有 60Hz 时请求 120fps 只是"每秒补一半重复帧"，
+        // 现场那种整屏横条 + 配对失败 122/s 就是在这种"目标与有效帧率脱节"的状态下出现的。
+        bool ddagrab = _grabOutputIndex >= 0 && !_gdi;
+        if (ddagrab && _captureCapHz > 0 && cap > _captureCapHz)
+        {
+            Log.Warn($"[帧率] FAIL：物理屏实测 {_captureCapHz}Hz，{want}fps 抓不上来"
+                     + $"（ddagrab 只能按屏刷新出帧）→ 按 {_captureCapHz}fps 起流，界面按实际 fps 显示");
+            SessionDiag.Current?.Cut($"[帧率] FAIL：屏 {_captureCapHz}Hz < 请求 {want}fps → 起流 {_captureCapHz}fps");
+            cap = Math.Max(15, _captureCapHz);
+        }
+
+        return cap;
+    }
+
+    /// <summary>真彩 4:4:4 值不值得保留（纯函数在 Shared\Video\PixelBudget，带单测）。</summary>
+    public static bool WorthTrueColor(int w, int h, int want, double budget444, double budgetNv12) =>
+        PixelBudget.WorthTrueColor(w, h, want, budget444, budgetNv12);
+
+    private static double FpsForBudget(int w, int h, double budgetMps) => PixelBudget.FpsFor(w, h, budgetMps);
+
+    /// <summary>把"预算封顶"这件事同时写进主日志和会话诊断：用户要能一眼看到"目标 vs 实测起流"。</summary>
+    private void ReportBudget(string path)
+    {
+        if (_effFps < _fps)
+        {
+            string line = $"[帧率] FAIL：请求 {_fps}fps 超过像素吞吐预算（{path}，{_width}×{_height}）"
+                          + $" → 按 {_effFps}fps 起流（这是可持续值，不是把目标当真）";
+            Log.Warn(line);
+            SessionDiag.Current?.Cut(line);
+        }
+        else
+        {
+            SessionDiag.Current?.Note($"[帧率] 请求 {_fps}fps 在预算内（{path}，{_width}×{_height}）");
+        }
+    }
+
+
+    private bool TryStartCandidates(bool trueColor, bool gpuScale = false)
     {
         var available = Ffmpeg.GetEncoders(_ffmpegPath);
         var candidates = Hevc ? HevcCandidates : H264Candidates;
         var order = candidates.Where(c => available.Count == 0 || available.Contains(c)).ToList();
         if (order.Count == 0) order.Add(Hevc ? "libx265" : "libx264");
+
+        // GPU 缩放（scale_cuda）只有 NVENC 能直接吃显存帧，别的编码器一律降回 CPU 路径。
+        if (gpuScale && !order.Any(IsNvenc))
+        {
+            Log.Warn("[缩放] 没有可用的 NVENC，GPU scale_cuda 路径不成立 → 改走 CPU 回读");
+            gpuScale = false;
+        }
 
         foreach (var encoder in order)
         {
@@ -507,7 +665,10 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 continue;
             }
 
-            if (TryStartProcess(encoder, trueColor, out string error))
+            // 只有 NVENC 认 scale_cuda；QSV/AMF/软编走 CPU 回读分支。
+            bool useGpu = gpuScale && IsNvenc(encoder);
+
+            if (TryStartProcess(encoder, trueColor, useGpu, out string error))
             {
                 _encoderName = encoder;
                 _lastStartTicks = Environment.TickCount64;
@@ -516,19 +677,20 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 if (_gdi)
                 {
                     Log.Ok($"{family}{color} 编码器已启动：{encoder} · gdigrab {_width}×{_height} "
-                           + $"采集{Math.Min(_fps, 60)}Hz → 输出 {_fps}fps {_bitrateKbps}kbps pid={ProcessId}");
-                    if (_fps > 60)
+                           + $"采集{Math.Min(_effFps, 60)}Hz → 输出 {_effFps}fps {_bitrateKbps}kbps pid={ProcessId}");
+                    if (_effFps > 60)
                     {
-                        Log.Warn($"[帧率] gdigrab 采集上限 60Hz，{_fps}fps 档按目标帧率补帧输出（真实运动信息 60Hz，非静默降级）");
+                        Log.Warn($"[帧率] gdigrab 采集上限 60Hz，{_effFps}fps 档按目标帧率补帧输出（真实运动信息 60Hz，非静默降级）");
                     }
                 }
                 else if (_grabOutputIndex >= 0)
                 {
-                    Log.Ok($"{family}{color} 编码器已启动：{encoder} · DXGI 输出 #{_grabOutputIndex} @ {_fps}fps {_bitrateKbps}kbps pid={ProcessId}");
+                    Log.Ok($"{family}{color} 编码器已启动：{encoder} · DXGI 输出 #{_grabOutputIndex} @ {_effFps}fps {_bitrateKbps}kbps pid={ProcessId}"
+                           + $" · 缩放通道={ScalePath}");
                 }
                 else
                 {
-                    Log.Ok($"{family}{color} 编码器已启动：{encoder} @ {_width}x{_height} {_fps}fps {_bitrateKbps}kbps pid={ProcessId}");
+                    Log.Ok($"{family}{color} 编码器已启动：{encoder} @ {_width}x{_height} {_effFps}fps {_bitrateKbps}kbps pid={ProcessId}");
                 }
                 return true;
             }
@@ -540,11 +702,15 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         return false;
     }
 
-    private bool TryStartProcess(string encoder, bool trueColor, out string error)
+    private static bool IsNvenc(string encoder) =>
+        encoder.Equals("h264_nvenc", StringComparison.OrdinalIgnoreCase)
+        || encoder.Equals("hevc_nvenc", StringComparison.OrdinalIgnoreCase);
+
+    private bool TryStartProcess(string encoder, bool trueColor, bool gpuScale, out string error)
     {
         error = string.Empty;
-        var args = BuildArguments(encoder, Hevc, trueColor, _width, _height, _fps, _bitrateKbps, _grabOutputIndex, _outWidth, _outHeight,
-            _gdi, _gdiX, _gdiY, FastGopActive);
+        var args = BuildArguments(encoder, Hevc, trueColor, _width, _height, _effFps, _bitrateKbps, _grabOutputIndex, _outWidth, _outHeight,
+            _gdi, _gdiX, _gdiY, FastGopActive, gpuScale);
 
         var psi = new ProcessStartInfo(_ffmpegPath, args)
         {
@@ -597,6 +763,11 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             Interlocked.Exchange(ref _firstPacketTicks, 0);
             Interlocked.Exchange(ref _idrWantTicks, 0);
             Log.Info($"[编码] argv：{args}");
+            // ④ 排障日志要"原样带 hwdownload/scale/-g"的命令行：一行看懂本次到底走了哪条通道。
+            SessionDiag.Current?.Note($"[编码] argv（原样）：{args}");
+            SessionDiag.Current?.Note($"[编码] 通道={ScalePath} 起流={_effFps}fps（请求 {_fps}fps）"
+                                      + $" 色度={(trueColor ? "4:4:4" : "nv12/4:2:0")}"
+                                      + $" 编码器={encoder}");
 
             _stderrThread = new Thread(() => DrainStderr(proc))
             {
@@ -643,7 +814,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
     private static string BuildArguments(string encoder, bool hevc, bool trueColor, int width, int height, int fps, int kbps,
         int grabIndex = -1, int outWidth = 0, int outHeight = 0, bool gdi = false, int gdiX = 0, int gdiY = 0,
-        bool fastGop = false)
+        bool fastGop = false, bool gpuScale = false)
     {
         // 常规 GOP = 1 秒（省码率，静止桌面基本不涨流量）。
         // 应急 GOP = 200ms（fps/5，60fps → 12）：控制端一旦"要 IDR 但要不到"，就切到这一档，
@@ -693,10 +864,21 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         // 用 fast_bilinear 换速度（这一层是"虚拟分辨率"的实现点）。
         if (grabIndex >= 0 && !gdi)
         {
-            if (scaled)
+            int sw = scaled ? outWidth : width;
+            int sh = scaled ? outHeight : height;
+            if (gpuScale)
+            {
+                // ① 现场根因就在这一行：高分辨率 + 120fps 下 hwdownload+bicubic 是 CPU 回读，
+                // 2560×1600@120 的 4:4:4 直接把吞吐打穿（配对失败 122/s、整屏横条）。
+                // GPU 路径：d3d11 帧 → hwmap 到 CUDA → scale_cuda 做缩放+色度转换 → NVENC，
+                // 全程显存，一帧都不回读 CPU，4:4:4 也就不再依赖 CPU 的 bicubic。
+                sb.Append($"-vf hwmap=derive_device=cuda,scale_cuda={sw}:{sh}:interp_algo=bicubic:format={pixFmt} ");
+            }
+            else if (scaled)
             {
                 // fast_bilinear 缩出来的画面发虚、细字边发灰（两段缩放里这是最糊的一段），
                 // 改成 bicubic：同尺寸下 CPU 只多几个点，清晰度明显高一档。
+                // 注意：这条是 CPU 回读路径，只允许在像素吞吐预算内使用（见 StartProcessLocked）。
                 sb.Append($"-vf hwdownload,format=bgra,scale={outWidth}:{outHeight}:flags=bicubic,format={pixFmt} ");
             }
             else if (!gpuPassthrough)
@@ -838,11 +1020,13 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 if (t <= 200)
                 {
                     Log.Ok($"[关键帧] 请求→IDR 已下发（gop={gop} t={t}ms 方式={way}）");
+                    SessionDiag.Current?.Note($"[关键帧] 请求→IDR 已下发 gop={gop} t={t}ms 方式={way}");
                 }
                 else
                 {
                     // GOP=1s 的自然 IDR 最坏 1s 才到，这条如实记慢，不再谎报"已下发"。
                     Log.Warn($"[关键帧] 请求→IDR 慢（gop={gop} t={t}ms > 200ms 方式={way}）");
+                    SessionDiag.Current?.Note($"[关键帧] 请求→IDR 慢 gop={gop} t={t}ms 方式={way}");
                 }
             }
         }

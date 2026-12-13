@@ -1,0 +1,46 @@
+[    64ms] HelloAck: status=Ok app=1.1.10 codec=H265 fps=60 加密=True 缩放=150%
+[    66ms]   显示器[0]* 3840x2160 @(0,0) primary=True \\.\DISPLAY47
+[    88ms] **断链** 连接已断开
+[  1313ms] HelloAck: status=Ok app=1.1.10 codec=H265 fps=60 加密=True 缩放=150%
+[  1313ms]   显示器[0]* 3840x2160 @(0,0) primary=True \\.\DISPLAY47
+[  1904ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[  2992ms] HelloAck: status=Ok app=1.1.10 codec=H265 fps=60 加密=True 缩放=150%
+[  2993ms]   显示器[0]* 3840x2160 @(0,0) primary=True \\.\DISPLAY47
+[  2993ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
+[  3045ms] stats fps= 35 kbps= 20236 queue=0 cap=0us enc=0us
+22:58:31.004 [INF] [解码] 解码器已启动 chroma=nv12 out=1446×904 pid=29452 args=-hide_banner -loglevel error -nostdin -hwaccel cuda -hwaccel_output_format cuda -probesize 65536 -analyzeduration 0 -flags low_delay -threads 4 -thread_type slice -f hevc -i pipe:0 -vf scale_cuda=1446:904:interp_algo=lanczos,hwdownload,format=nv12 -fps_mode passthrough -f rawvideo -pix_fmt bgra pipe:1
+[  3210ms] idrdec：目标 60fps，原生 3840x2160，渲染 1446x904，codec=H265，ffmpeg=有
+22:58:31.082 [WRN] 解码管道积压 9 帧（上限 8），跳到下一个关键帧重新同步
+22:58:31.381 [INF] [解码] 出首帧 1969ms（判据 ≤3000ms）
+22:58:31.382 [INF] [解码] 首帧到达 375ms（chroma=nv12 1446×904 pid=29452）
+[  3599ms] idrdec：首帧 1969ms（判据 ≤3000ms）
+[  4059ms] stats fps= 69 kbps= 48003 queue=0 cap=0us enc=0us
+[  5076ms] stats fps= 59 kbps= 40233 queue=0 cap=0us enc=0us
+[  6093ms] stats fps= 60 kbps= 40291 queue=0 cap=0us enc=0us
+[  7107ms] stats fps= 60 kbps= 38812 queue=0 cap=0us enc=0us
+[  7600ms] idrdec：爬坡后不催关键帧的 1 秒解码 60 帧（基线）
+[  8125ms] stats fps= 60 kbps= 35862 queue=0 cap=0us enc=0us
+[  8610ms] IDRDEC|sec=1|dec=59|recv=59|target=60|decOk=True|ffmpeg=1|ffOk=True|reqs=1|alive=True|at=22:58:36
+[  9139ms] stats fps= 60 kbps= 40590 queue=0 cap=0us enc=0us
+[  9615ms] IDRDEC|sec=2|dec=60|recv=61|target=60|decOk=True|ffmpeg=1|ffOk=True|reqs=1|alive=True|at=22:58:37
+[ 10154ms] stats fps= 60 kbps= 34712 queue=0 cap=0us enc=0us
+[ 10621ms] IDRDEC|sec=3|dec=59|recv=60|target=60|decOk=True|ffmpeg=1|ffOk=True|reqs=1|alive=True|at=22:58:38
+[ 11173ms] stats fps= 61 kbps= 39203 queue=0 cap=0us enc=0us
+[ 11627ms] IDRDEC|sec=4|dec=59|recv=61|target=60|decOk=True|ffmpeg=1|ffOk=True|reqs=1|alive=True|at=22:58:39
+[ 12192ms] stats fps= 59 kbps= 37912 queue=0 cap=0us enc=0us
+[ 12631ms] IDRDEC|sec=5|dec=60|recv=60|target=60|decOk=True|ffmpeg=1|ffOk=True|reqs=1|alive=True|at=22:58:40
+[ 13206ms] stats fps= 60 kbps= 42328 queue=0 cap=0us enc=0us
+[ 13635ms] IDRDEC|sec=6|dec=60|recv=60|target=60|decOk=True|ffmpeg=1|ffOk=True|reqs=1|alive=True|at=22:58:41
+[ 14223ms] stats fps= 60 kbps= 41864 queue=0 cap=0us enc=0us
+[ 14640ms] IDRDEC|sec=7|dec=60|recv=60|target=60|decOk=True|ffmpeg=1|ffOk=True|reqs=1|alive=True|at=22:58:42
+[ 15238ms] stats fps= 61 kbps= 39519 queue=0 cap=0us enc=0us
+[ 15644ms] IDRDEC|sec=8|dec=61|recv=61|target=60|decOk=True|ffmpeg=1|ffOk=True|reqs=1|alive=True|at=22:58:43
+[ 16256ms] stats fps= 58 kbps= 40446 queue=0 cap=0us enc=0us
+[ 16651ms] IDRDEC|sec=9|dec=59|recv=60|target=60|decOk=True|ffmpeg=1|ffOk=True|reqs=1|alive=True|at=22:58:44
+[ 17273ms] stats fps= 61 kbps= 38955 queue=0 cap=0us enc=0us
+[ 17657ms] IDRDEC|sec=10|dec=60|recv=61|target=60|decOk=True|ffmpeg=1|ffOk=True|reqs=1|alive=True|at=22:58:45
+[ 18288ms] stats fps= 59 kbps= 41835 queue=0 cap=0us enc=0us
+[ 18661ms] IDRDEC|sec=11|dec=60|recv=60|target=60|decOk=True|ffmpeg=1|ffOk=True|reqs=1|alive=True|at=22:58:46
+[ 19307ms] stats fps= 61 kbps= 41001 queue=0 cap=0us enc=0us
+[ 19666ms] IDRDEC|sec=12|dec=60|recv=60|target=60|decOk=True|ffmpeg=1|ffOk=True|reqs=1|alive=True|at=22:58:47
+[ 19667ms] idrdec 结束：首帧 1969ms、解码最低 59/s 最高 61/s、不达标秒数 0、本次会话 ffmpeg 峰值 1、会话存活、判定=通过

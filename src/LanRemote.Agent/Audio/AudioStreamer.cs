@@ -1,0 +1,217 @@
+using LanRemote.Shared;
+using LanRemote.Shared.Audio;
+
+namespace LanRemote.Agent.Audio;
+
+/// <summary>
+/// 被控端音频发送器：loopback 采集线程 → 重采样到 48k/16bit/2ch → 20ms 成帧 →
+/// 有界环形缓冲 → 独立发送线程走 <see cref="FramedConnection.TryWrite"/>。
+/// 采集与发送分两条线程，环形缓冲满了丢最旧帧并计数，绝不阻塞视频发送。
+/// </summary>
+public sealed class AudioStreamer : IDisposable
+{
+    private readonly Func<MessageType, byte[], bool> _write;
+    private readonly Func<(long OffsetMs, bool Aligned)> _clock;
+
+    private Thread? _captureThread;
+    private Thread? _sendThread;
+    private Thread? _statsThread;
+    private volatile bool _running;
+    private volatile bool _muted;
+
+    /// <summary>发送环形缓冲：最多 12 帧（240ms），满了丢最旧。</summary>
+    private readonly JitterBuffer _ring = new(12);
+    private uint _seq;
+
+    private long _capturedFrames;
+    private long _sentFrames;
+
+    /// <summary>本统计窗口内的采样峰值（0..32767）。用来一眼分辨"链路在跑但采到的是静音"。</summary>
+    private long _peakThisWindow;
+
+    private long _lastStatsTicks;
+
+    public AudioStreamer(Func<MessageType, byte[], bool> write,
+        Func<(long OffsetMs, bool Aligned)> clock)
+    {
+        _write = write ?? throw new ArgumentNullException(nameof(write));
+        _clock = clock ?? throw new ArgumentNullException(nameof(clock));
+    }
+
+    public bool IsMuted => _muted;
+
+    public void Start()
+    {
+        _running = true;
+        _captureThread = new Thread(CaptureLoop) { IsBackground = true, Name = "audio-capture" };
+        _sendThread = new Thread(SendLoop) { IsBackground = true, Name = "audio-send" };
+        _statsThread = new Thread(StatsLoop) { IsBackground = true, Name = "audio-stats" };
+        _captureThread.Start();
+        _sendThread.Start();
+        _statsThread.Start();
+    }
+
+    /// <summary>静音：停止发音频（不是发静音包）。状态迁移由两端各打一行日志。</summary>
+    public void SetMuted(bool muted)
+    {
+        if (_muted == muted) return;
+        _muted = muted;
+        Log.Info(muted ? "音频：静音 开（来源=控制端 MuteOn）" : "音频：静音 关（来源=控制端 MuteOff）");
+    }
+
+    private ulong NowOnClientTimeline()
+    {
+        var (offset, aligned) = _clock();
+        long t = Environment.TickCount64;
+        if (aligned) t += offset;
+        return t < 0 ? 0UL : (ulong)t;
+    }
+
+    private void CaptureLoop()
+    {
+        using var capture = new LoopbackCapture();
+        if (!capture.Open(out string error))
+        {
+            Log.Warn($"音频：loopback 采集未启动：{error}");
+            return;
+        }
+
+        Log.Ok($"音频：loopback 已启动（{capture.SampleRate}Hz/{capture.Channels}ch/"
+               + $"{capture.BitsPerSample}bit{(capture.IsFloat ? " float" : string.Empty)}）"
+               + $"端点={(string.IsNullOrEmpty(capture.DeviceName) ? "未知" : capture.DeviceName)}"
+               + (capture.EndpointIndex == 0 ? "（默认播放设备）" : $"（候选#{capture.EndpointIndex}，非默认）"));
+
+        var resampler = new PcmResampler(capture.SampleRate, capture.Channels);
+        var rawBuf = new byte[32768];
+        var shortBuf = new short[16384];
+        var resampleBuf = new short[16384];
+        var accumulator = new List<short>(AudioFormat.SamplesPerFrame * 2);
+
+        while (_running)
+        {
+            int n = capture.CopyNextPacket(rawBuf, out _);
+            if (n == 0)
+            {
+                Thread.Sleep(5);
+                continue;
+            }
+
+            // 静音期间仍把设备缓冲读走（避免 loopback 缓冲溢出），只是不编码入队。
+            if (_muted)
+            {
+                // 静音也要记账：否则控制端看到"0ms/s"分不清是被控端静音还是采集坏了
+                continue;
+            }
+
+            int shorts = SampleConverter.To16Bit(
+                rawBuf.AsSpan(0, n), capture.Channels, capture.BitsPerSample, capture.IsFloat, shortBuf);
+            if (shorts == 0) continue;
+
+            int peak = 0;
+            for (int i = 0; i < shorts; i++)
+            {
+                int abs = shortBuf[i] == short.MinValue ? short.MaxValue : Math.Abs((int)shortBuf[i]);
+                if (abs > peak) peak = abs;
+            }
+
+            if (peak > Interlocked.Read(ref _peakThisWindow)) Interlocked.Exchange(ref _peakThisWindow, peak);
+
+            int outShorts = resampler.Process(shortBuf.AsSpan(0, shorts), resampleBuf);
+            if (outShorts == 0) continue;
+
+            Interlocked.Add(ref _capturedFrames, outShorts / AudioFormat.Channels);
+            for (int i = 0; i < outShorts; i++) accumulator.Add(resampleBuf[i]);
+
+            while (accumulator.Count >= AudioFormat.SamplesPerFrame)
+            {
+                var pcm = new byte[AudioFormat.BytesPerFrame];
+                for (int i = 0; i < AudioFormat.SamplesPerFrame; i++)
+                {
+                    BitConverter.TryWriteBytes(pcm.AsSpan(i * 2), accumulator[i]);
+                }
+
+                accumulator.RemoveRange(0, AudioFormat.SamplesPerFrame);
+
+                var frame = new AudioFrame
+                {
+                    Seq = unchecked(++_seq),
+                    TicksMs = NowOnClientTimeline(),
+                    Pcm = pcm,
+                };
+                _ring.Enqueue(frame);
+            }
+        }
+    }
+
+    private void SendLoop()
+    {
+        // 建流先报一次参数，控制端据此建播放格式。
+        var ctl = new AudioCtlMessage
+        {
+            SampleRate = (ushort)AudioFormat.SampleRate,
+            Channels = AudioFormat.Channels,
+            FrameMs = AudioFormat.FrameMs,
+            Seq = _seq,
+        };
+        if (!_write(MessageType.AudioCtl, ctl.Serialize())) return;
+
+        while (_running)
+        {
+            if (!_ring.TryDequeue(out var frame))
+            {
+                Thread.Sleep(3);
+                continue;
+            }
+
+            var payload = AudioFramePacket.Encode(frame.Seq, frame.TicksMs, frame.Pcm);
+            if (!_write(MessageType.AudioFrame, payload))
+            {
+                _running = false;
+                return;
+            }
+
+            Interlocked.Increment(ref _sentFrames);
+        }
+    }
+
+    private void StatsLoop()
+    {
+        _lastStatsTicks = Environment.TickCount64;
+
+        while (_running)
+        {
+            Thread.Sleep(1000);
+            if (!_running) break;
+
+            long now = Environment.TickCount64;
+            long elapsed = now - _lastStatsTicks;
+            if (elapsed < 500) continue;
+
+            long captured = Interlocked.Exchange(ref _capturedFrames, 0);
+            long sent = Interlocked.Exchange(ref _sentFrames, 0);
+            long dropped = _ring.TakeDroppedOldest();
+            _lastStatsTicks = now;
+
+            double seconds = elapsed / 1000.0;
+            int capturedMs = (int)Math.Round(captured / (double)AudioFormat.SampleRate * 1000 / seconds);
+            int packetsPerSec = (int)Math.Round(sent / seconds);
+
+            Log.Info($"音频：采集 {capturedMs} ms/s，发包 {packetsPerSec}/s，丢帧 {dropped}"
+                     + $"，峰值 {Interlocked.Exchange(ref _peakThisWindow, 0) * 100 / 32768}%");
+        }
+    }
+
+    public void Dispose()
+    {
+        _running = false;
+        TryJoin(_captureThread);
+        TryJoin(_sendThread);
+        TryJoin(_statsThread);
+        _ring.Clear();
+    }
+
+    private static void TryJoin(Thread? thread)
+    {
+        try { thread?.Join(500); } catch { /* 忽略退出路径异常 */ }
+    }
+}

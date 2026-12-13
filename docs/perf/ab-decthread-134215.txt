@@ -1,0 +1,15 @@
+=== LR_DECTHREAD=slice pid=4324 exited=True ===
+POC=118 DTS=0 重建=1
+2026-12-13 13:42:36.374 [INF] 画面统计：收包 58 个/s，解码 54.1 fps，显示 53.8 fps，节拍 96/s，目标 60 fps，写图 0 ms，上屏排队 16 ms，画面 16 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，重复pts=0，POC=106，DTS=0，关键帧=请求5/收到13，GC2 2 / 暂停 30ms
+归档：ab-decthread-slice-134215.log
+
+=== LR_DECTHREAD=single pid=2704 exited=True ===
+POC=176 DTS=0 重建=1
+2026-12-13 13:43:01.204 [INF] 画面统计：收包 59 个/s，解码 56.7 fps，显示 56.4 fps，节拍 98/s，目标 60 fps，写图 1 ms，上屏排队 15 ms，画面 30 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，重复pts=0，POC=137，DTS=0，关键帧=请求9/收到17，GC2 2 / 暂停 27ms
+归档：ab-decthread-single-134215.log
+
+=== LR_DECTHREAD=frame pid=17108 exited=True ===
+POC=135 DTS=0 重建=1
+2026-12-13 13:43:24.829 [INF] 画面统计：收包 57 个/s，解码 53.5 fps，显示 53.4 fps，节拍 97/s，目标 60 fps，写图 0 ms，上屏排队 15 ms，画面 0 ms(Live)，RTT 0 ms，编码 2560×1600，原生 2560×1600，被控采集 0 μs，被控编码 0 μs，在途 0 帧，丢帧 0+0(挤/等) 迟到 0，重复pts=0，POC=96，DTS=0，关键帧=请求7/收到17，GC2 3 / 暂停 28ms
+归档：ab-decthread-frame-134215.log
+

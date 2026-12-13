@@ -47,6 +47,12 @@ public sealed class H264Decoder : IDisposable
     /// <summary>ffmpeg 已经吐出来的帧数。</summary>
     public long Decoded => Interlocked.Read(ref _decodedFrames);
 
+    /// <summary>累计 `Could not find ref with POC` 告警数（只读快照，不清零；供突发策略与统计行观测）。</summary>
+    public long MissingRefCount => Interlocked.Read(ref _missingRefCount);
+
+    /// <summary>累计 rawvideo `non monotonically increasing dts` 告警数（只读快照，不清零；仅观测，不触发重建）。</summary>
+    public long DtsCount => Interlocked.Read(ref _dtsCount);
+
     /// <summary>待写入解码器的码流队列（收包线程只入队，写管道交给独立线程）。</summary>
     private readonly Queue<(byte[] Buffer, int Length)> _sendQueue = new();
     private readonly object _sendLock = new();
@@ -136,7 +142,14 @@ public sealed class H264Decoder : IDisposable
         // 帧级多线程会先把 N 帧扣在解码器里再开始出图（N=线程数），
         // 1080P 上就是一百多毫秒的"画面半天不来"。改成切片级并行：不攒帧、照样多核。
         // 前提是被控端编码时切了多片（-slices），两边配合才叫真低延迟。
-        sb.Append("-threads 4 -thread_type slice ");
+        // LR_DECTHREAD=frame|single 仅用于真机 A/B 对照 POC/出帧时延，默认 slice。
+        var decThread = Environment.GetEnvironmentVariable("LR_DECTHREAD");
+        switch (decThread)
+        {
+            case "frame": sb.Append("-threads 4 -thread_type frame "); break;
+            case "single": sb.Append("-threads 1 "); break;
+            default: sb.Append("-threads 4 -thread_type slice "); break;
+        }
         sb.Append($"-f {(Hevc ? "hevc" : "h264")} -i pipe:0 ");
         if (useGpuScale) sb.Append($"-vf scale_cuda={_outWidth}:{_outHeight}:interp_algo=lanczos,hwdownload,format={hwChroma} ");
         else if (needScale) sb.Append($"-vf scale={_outWidth}:{_outHeight}:flags={cpuFlags} ");
@@ -184,7 +197,21 @@ public sealed class H264Decoder : IDisposable
                             _configFailed = true;
                         }
 
-                        Log.Debug($"decoder: {line}");
+                        // 缺参考帧告警单独计数：供突发策略判断是否主动催 IDR（只读快照，不清零）。
+                        if (line.Contains("Could not find ref"))
+                        {
+                            Interlocked.Increment(ref _missingRefCount);
+                        }
+
+                        // DTS 非单调告警单独计数：仅观测（裸管道无真实 pts 可对照，客户端不据此重建）。
+                        if (line.Contains("non monotonically increasing dts"))
+                        {
+                            Interlocked.Increment(ref _dtsCount);
+                        }
+
+                        // ffmpeg 已按 -loglevel error 启动，stderr 只留错误行；进主日志便于事后核对
+                        // 色度/滤镜配置失败原文（此前仅 Debug，主日志不可见，黑屏根因无法回链）。
+                        Log.Info($"[解码] ffmpeg stderr：{line}");
                     }
                 }
                 catch
@@ -359,6 +386,8 @@ public sealed class H264Decoder : IDisposable
 
         Interlocked.Exchange(ref _pushedFrames, 0);
         Interlocked.Exchange(ref _decodedFrames, 0);
+        Interlocked.Exchange(ref _missingRefCount, 0);
+        Interlocked.Exchange(ref _dtsCount, 0);
 
         try { QueueFlushed?.Invoke(); } catch { /* 忽略 */ }
     }
@@ -411,13 +440,15 @@ public sealed class H264Decoder : IDisposable
     /// <summary>码流允许迟到多久还值得解。跟 ClientSession 的 150ms 对齐。</summary>
     private const int MaxFrameAgeMs = 150;
 
-    /// <summary>被丢掉的迟到帧数（统计行用）。</summary>
+    /// <summary>被丢掉的迟到/积压帧数（统计行用）；由管线 TakeDroppedLate 汇总并经 Interlocked.Exchange 清零。</summary>
     public long DroppedLate;
     private long _droppedPackets;
 
     /// <summary>已送进 ffmpeg 的帧数 / 已吐出来的帧数。</summary>
     private long _pushedFrames;
     private long _decodedFrames;
+    private long _missingRefCount;
+    private long _dtsCount;
 
     /// <summary>
     /// 管道里还压着多少帧（送进去但没吐出来）。

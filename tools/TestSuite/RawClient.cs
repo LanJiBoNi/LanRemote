@@ -241,7 +241,9 @@ public sealed class RawClient : IDisposable
             }
         }
 
-        bool keyframe = payload[0] == (byte)VideoCodec.H264 && (payload[1] & 1) != 0;
+        // 协议头 codec 字节历史上恒写 H264（HEVC 也带 H264 字节），工装按两种编码都认关键帧。
+        bool keyframe = (payload[0] == (byte)VideoCodec.H264 || payload[0] == (byte)VideoCodec.H265)
+            && (payload[1] & 1) != 0;
         if (!keyframe) return;
 
         Interlocked.Increment(ref _keyCount);

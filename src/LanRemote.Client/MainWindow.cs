@@ -1,7 +1,9 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -12,9 +14,13 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shell;
 using System.Windows.Threading;
+using LanRemote.Client.Diag;
+using LanRemote.Shared.Diag;
 using LanRemote.Client.Net;
 using LanRemote.Client.Ui;
 using LanRemote.Shared;
+using LanRemote.Shared.Net;
+using LanRemote.Shared.Video;
 using RButton = LanRemote.Shared.MouseButton;
 using RAction = LanRemote.Shared.MouseAction;
 using WpfMouseButton = System.Windows.Input.MouseButton;
@@ -126,6 +132,16 @@ public sealed partial class MainWindow : Window, IVideoSurface
     [StructLayout(LayoutKind.Sequential)]
     private struct CURSORPOINT { public int X, Y; }
 
+    // ── 相对模式指针锁定：ClipCursor 把系统指针限制在画面区域内，退出时必须传 null 恢复 ──
+    [DllImport("user32.dll")]
+    private static extern bool ClipCursor(ref RECT rect);
+
+    [DllImport("user32.dll")]
+    private static extern bool ClipCursor([In] IntPtr rect);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetClipCursor(out RECT rect);
+
     // ── 低级键盘钩子：绕开 WPF 的按键分发（焦点/输入法都会改流程）拿物理按键 ──
     private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -230,6 +246,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private readonly ToggleButton _lockOnExitSwitch;
     private readonly Button _lockNowButton;
     private readonly Button _configFolderButton;
+    private readonly Button _exportDiagButton;
+    private readonly Border? _reconnectOverlay;
+    private readonly TextBlock? _reconnectText;
     private readonly System.Windows.Shapes.Path _remoteCursor;
     private readonly System.Windows.Media.TranslateTransform _remoteCursorShift;
     private readonly Border _remoteControlCard;
@@ -286,6 +305,18 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private long _lastLocalHealTicks;
     private long _lastDisplayModeTicks;
 
+    /// <summary>
+    /// 本机解码预算（像素数）。约 4K：实测 3840×2160 能跑满 60fps，8K（33MP）解码端直接 0 fps。
+    /// 超过这个预算的档位在发指令前按比例截断，并在界面上如实说一句。
+    /// </summary>
+    private const long MaxDecodePixels = 8_300_000;
+
+    /// <summary>切档看门狗：发出新分辨率后若这么久还没出画面，就退回被控端原生。</summary>
+    private long _modeSwitchDeadline;
+    private int _modeSwitchWantW;
+    private int _modeSwitchWantH;
+    private long _modeSwitchBaseFrames;
+
     /// <summary>程序化改开关时置位，避免"同步界面状态"又反手给被控端发一条指令。</summary>
     private bool _syncingDisplayOff;
     private readonly TextBlock _bitrateText;
@@ -326,6 +357,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private readonly DispatcherTimer _resizeTimer;
     private readonly DispatcherTimer _qualityTimer;
 
+    /// <summary>诊断采样节拍：每 200ms 一条采样行（仅会话存活期间跑）。</summary>
+    private DispatcherTimer? _diagSampleTimer;
+
     // ── 会话状态 ──
     private ClientSession? _session;
     private VideoPipeline? _pipeline;
@@ -335,6 +369,15 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
     private int _nativeWidth;
     private int _nativeHeight;
+
+    /// <summary>被控端那块屏的<b>实际刷新率</b>（EnumDisplaySettings 实测，随 DisplayInfo 回传）。0 = 未知。</summary>
+    private int _remoteHz;
+
+    /// <summary>被控端那块屏的<b>实读系统缩放</b>（被控端 GetDpiForMonitor/注册表读出来的，这里只显示，不回写）。</summary>
+    private int _remoteScale;
+
+    /// <summary>程序内改缩放下拉时抑制 SelectionChanged，避免"显示实读值"被当成用户改选。</summary>
+    private bool _syncingScale;
     private int _encodeWidth;
     private int _encodeHeight;
     private int _renderWidth;
@@ -353,6 +396,19 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private int _outputScale = 100;
     private int _customResW = 0;
     private int _customResH = 0;
+
+    /// <summary>命令行种子：输出模式（null=走 UI 默认，不持久化、不改界面路径）。</summary>
+    private OutputMode? _seedMode;
+
+    /// <summary>命令行种子：自定义分辨率（&gt;0 生效，配 Custom 档；null=走 UI 默认）。</summary>
+    private int _seedResW;
+    private int _seedResH;
+
+    /// <summary>种子建屏指令是否已在本会话发出（一次会话只发一次；重连/新建连接复位）。</summary>
+    private bool _seedDisplaySent;
+
+    /// <summary>上一次已采纳的握手拓扑快照；二次 Ack 与之比较，未变则不重建管线/不重复强制关键帧。</summary>
+    private HandshakeKey? _handshakeKey;
 
     /// <summary>正在程序内部重排分辨率档位，别把 SelectedIndex 的变化当成用户操作。</summary>
     private bool _syncingCustomRes;
@@ -379,6 +435,12 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private double _packetRate;
     /// <summary>已经排了一次"帧到达即渲染"，同一时刻只允许一个，避免消息队列堆积。</summary>
     private volatile int _videoLatencyMs = -1;
+
+    /// <summary>两端时钟是否已对齐；null = 旧端未回传对齐标记，按已对齐的旧口径处理（与 D0 一致）。</summary>
+    private bool? _clockAligned;
+
+    /// <summary>上次清积压（<see cref="ResetVideoBacklog"/>）的时钟刻度；&lt;=0 表示尚未清过。</summary>
+    private long _lastBacklogFlushTicks;
 
     /// <summary>近期见过的画面延迟最低值：只有"比它高出很多"才算积压，稳定偏高不算。</summary>
     private int _videoLatencyFloorMs = -1;
@@ -452,11 +514,26 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private double _rawDx, _rawDy;        // 还没发出去的累计位移（浮点累加，取整误差留到下一拍）
     private double _rawSensitivity = 1.0; // 1 个设备计数 = 1 个屏幕像素；和游戏内灵敏度相乘用
 
+    // ── 相对模式指针锁定（ClipCursor）状态 ──
+    private bool _cursorClipped;          // 指针是否被 ClipCursor 钉在画面区域内
+    private bool _cursorHidden;           // 系统光标是否已被本程序隐藏（避免 ShowCursor 计数配对失衡）
+
+    // ── 全屏渲染节拍日志（5 秒一条）：证明帧耗时 ≤16ms、GC2 不增长 ──
+    private long _lastFsPerfLogTicks;
+
     // ── 自绘远端光标 ──
     private bool _selfDrawnCursor;        // 被控端已把系统光标从画面里拿掉，轮到我们画
     private double _curX, _curY;          // 远端光标位置（画面流像素）
     private bool _fullscreen;
     private bool _sidebarVisible = true;
+
+    // 画面宿主底色：非全屏用接近黑的深灰（XAML 原值 #05070A），全屏一律纯黑 #000000——
+    // 等比缩放后多出来的那一维必须是对称黑边，绝不允许露出容器底色形成白/灰空条。
+    private static readonly SolidColorBrush StageBorderDefaultBrush =
+        new(Color.FromRgb(0x05, 0x07, 0x0A));
+    private static readonly SolidColorBrush FullscreenBlackBrush =
+        new(Color.FromRgb(0x00, 0x00, 0x00));
+
     private List<FileEntry> _fileEntries = new();
     private readonly List<string> _transfers = new();
     private bool _agentSupportsQuit = true;
@@ -673,6 +750,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _lockOnExitSwitch = Find<ToggleButton>("LockOnExitSwitch");
         _lockNowButton = Find<Button>("LockNowButton");
         _configFolderButton = Find<Button>("ConfigFolderButton");
+        _exportDiagButton = Find<Button>("ExportDiagButton");
+        _reconnectOverlay = Find<Border>("ReconnectOverlay");
+        _reconnectText = Find<TextBlock>("ReconnectText");
         _remoteCursor = Find<System.Windows.Shapes.Path>("RemoteCursor");
         _remoteCursorShift = Find<System.Windows.Media.TranslateTransform>("RemoteCursorShift");
         _remoteControlCard = Find<Border>("RemoteControlCard");
@@ -811,6 +891,11 @@ public sealed partial class MainWindow : Window, IVideoSurface
             if (_session is not { IsConnected: true } || _inputReleased) return;
             if (Keyboard.FocusedElement is TextBox or PasswordBox or ComboBox) return;
             _stage.Focus();
+            // 回前台带节流清一次积压：距上次清积压不足 3s 不重复催 IDR；不重开解码器子进程。
+            bool shouldRecover = BacklogRecovery.ShouldRecoverOnForeground(
+                _lastBacklogFlushTicks, Environment.TickCount64, 3000,
+                _session is { IsConnected: true }, _inputReleased);
+            if (shouldRecover) ResetVideoBacklog("回前台恢复");
         };
 
         SourceInitialized += (_, _) => { ApplyBorderlessStyles(); ApplyDarkTitleBar(); InitHotkey(); };
@@ -822,8 +907,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
         Console.CancelKeyPress += (_, _) => SessionPanicRegistry.PanicReleaseAll();
 
         // 窗口一失焦就把"按着没抬"的键全部补齐：用户切出去时不会有 key-up 事件，
-        // 远端与本机都会留下幽灵按住状态。
-        Deactivated += (_, _) => { ReleaseRemoteKeys(); ReleaseLocalModifiers(); };
+        // 远端与本机都会留下幽灵按住状态。相对模式的指针锁定也一并解除：
+        // 失焦后指针不能再被钉在本窗口里，下次点舞台时 EnterRelativeLock 会重新钉住。
+        Deactivated += (_, _) => { ReleaseRemoteKeys(); ReleaseLocalModifiers(); ExitRelativeLock(); };
         // 最大化/还原/贴边后系统会重画非客户区，重设一次保证标题栏始终是深色，按钮图标跟着换
         StateChanged += (_, _) =>
         {
@@ -838,6 +924,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
             // 所有组合键失灵，只能重启电脑才好。
             try { ReleaseRemoteKeys(); } catch { }
             try { ReleaseLocalModifiers(); } catch { }
+            // 关窗兜底解除相对模式的指针锁定：ClipCursor(null)，别把用户指针留在钉住状态
+            try { ExitRelativeLock(); } catch { }
             RestoreRemoteScreenBeforeExit();
             Shutdown();
             ReleaseHotkey();
@@ -1101,7 +1189,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
         ReleaseRemoteKeys();
         ReleaseButtons();
         _inputReleased = true;
-        _stage.ReleaseMouseCapture();
+        // 释放输入先解开相对模式的指针锁定，再恢复本机光标，避免指针被留在钉住状态
+        ExitRelativeLock();
         ShowCursor(true);
         Mouse.OverrideCursor = null;
 
@@ -1129,8 +1218,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _stage.Focus();
         if (_relativeMouse)
         {
-            _stage.CaptureMouse();
-            ShowCursor(false);
+            // 重新锁进远控：ClipCursor 钉住指针 + 按自绘光标规则隐藏系统光标
+            EnterRelativeLock();
         }
         else
         {
@@ -1386,6 +1475,11 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _customResBox.SelectedIndex = idx;
     }
 
+    /// <summary>
+    /// 系统缩放（DPI）在这个客户端里是<b>只读</b>：只显示被控端实读出来的那一档，
+    /// 不许由控制端去"设置"它（用户硬口径：不要默认把被控端拉成 200%，要读、不要强制改）。
+    /// 列表里保留历史档位仅作参考，实际选中项永远是实读值，改选会立刻弹回并提示。
+    /// </summary>
     private void BuildScaleItems()
     {
         _scaleBox.Items.Clear();
@@ -1393,25 +1487,68 @@ public sealed partial class MainWindow : Window, IVideoSurface
         {
             _scaleBox.Items.Add(new ComboBoxItem
             {
-                Content = p == 100 ? "100%（系统缩放）" : $"{p}%（系统缩放）",
+                Content = $"{p}%（系统缩放·只读）",
                 Tag = p.ToString(),
             });
         }
-        _scaleBox.SelectedIndex = 0;
+
+        SelectScaleItem(_remoteScale > 0 ? _remoteScale : 100, silent: true);
+    }
+
+    /// <summary>把下拉选到"实读值"那一档；没有同档就先临时插一条。</summary>
+    private void SelectScaleItem(int percent, bool silent)
+    {
+        _syncingScale = true;
+        try
+        {
+            int idx = -1;
+            for (int i = 0; i < _scaleBox.Items.Count; i++)
+            {
+                if (_scaleBox.Items[i] is ComboBoxItem it && it.Tag?.ToString() == percent.ToString())
+                {
+                    idx = i;
+                    break;
+                }
+            }
+
+            if (idx < 0)
+            {
+                _scaleBox.Items.Insert(0, new ComboBoxItem
+                {
+                    Content = $"{percent}%（系统缩放·实读·只读）",
+                    Tag = percent.ToString(),
+                });
+                idx = 0;
+            }
+
+            _scaleBox.SelectedIndex = idx;
+        }
+        finally
+        {
+            _syncingScale = false;
+        }
+
+        _ = silent;
     }
 
     /// <summary>
     /// 缩放 = 被控端 Windows 的「缩放与布局 → 更改文本、应用等项目的大小」。
     /// 改的是被控端 DPI（界面真的变大），不是把画面缩小编码——
     /// 编码缩放会让文字发虚、二次缩放再糊一遍，正是之前"灰蒙蒙"的来源之一。
+    ///
+    /// 2026-12-13 硬口径改为<b>只读</b>：这个下拉只显示被控端实读值，不再下发 DisplayScale 指令。
+    /// 用户原话：「你不要默认被控端200缩放，你读取被控端的信息，不是强制改她。」
     /// </summary>
     private void OnScaleChanged()
     {
+        if (_syncingScale) return;
         if (_scaleBox.SelectedItem is not ComboBoxItem item) return;
         if (!int.TryParse(item.Tag?.ToString(), out int pct)) return;
-        if (_session == null) return;
 
-        _session.SendControl(ControlAction.DisplayScale, pct);
+        // 改选一律弹回实读值，并说清为什么（不再偷偷发指令去改被控端）
+        SelectScaleItem(_remoteScale > 0 ? _remoteScale : 100, silent: true);
+        ShowToast($"系统缩放只读：被控端实读 {(_remoteScale > 0 ? _remoteScale + "%" : "未知")}，"
+                  + "要改请在被控端「设置 → 显示 → 缩放与布局」自己改");
     }
 
     private void OnCustomResChanged()
@@ -1534,6 +1671,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _infoSwitch.Click += (_, _) => UpdateOverlayVisibility();
         SetupInfoPanelOptions();
         Find<Button>("RebuildButton").Click += (_, _) => SendControl(ControlAction.RestartVideo, "重建视频管线");
+        _exportDiagButton.Click += (_, _) => ExportDiagnostics();
         Find<Button>("QuitAgentButton").Click += (_, _) =>
         {
             var result = MessageBox.Show(
@@ -1788,8 +1926,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
     // ─────────────────────────── 连接管理 ───────────────────────────
 
-    public void Prefill(string host, int port, string? token, int fps = 0)
+    public void Prefill(string host, int port, string? token, int fps = 0, string? modeSeed = null, string? resSeed = null)
     {
+        ApplyCliSeed(modeSeed, resSeed);
         _hostBox.Text = host;
         _portBox.Text = port.ToString();
 
@@ -1818,6 +1957,104 @@ public sealed partial class MainWindow : Window, IVideoSurface
         Loaded += (_, _) => Dispatcher.BeginInvoke(new Action(() =>
             ConnectTo(host, port, token, fps > 0 ? fps : CurrentFpsSelection(), null, host)),
             DispatcherPriority.Background);
+    }
+
+    /// <summary>
+    /// 命令行可选种子：仅在参数给出时覆盖 UI 默认输出模式 / 自定义分辨率。
+    /// 不写设置持久化、不改既有界面路径；参数非法只记 Warn 并忽略。
+    /// </summary>
+    private void ApplyCliSeed(string? modeSeed, string? resSeed)
+    {
+        if (!string.IsNullOrWhiteSpace(modeSeed))
+        {
+            // 命令行短别名 → 枚举名：client 对应 ClientScreen（枚举名不等于短别名，
+            // 直接 Enum.TryParse("client") 会失败，导致 client 种子被忽略、回退 Native）。
+            var alias = modeSeed.Trim().ToLowerInvariant() switch
+            {
+                "native" => OutputMode.Native,
+                "client" => OutputMode.ClientScreen,
+                "custom" => OutputMode.Custom,
+                _ => (OutputMode?)null,
+            };
+            if (alias.HasValue)
+            {
+                _seedMode = alias.Value;
+            }
+            else if (Enum.TryParse(modeSeed, true, out OutputMode seededMode))
+            {
+                _seedMode = seededMode;
+            }
+            else
+            {
+                Log.Warn($"命令行 --mode={modeSeed} 无法识别（可选 native/client/custom），忽略");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(resSeed))
+        {
+            var (rw, rh) = ParseResolution(resSeed);
+            if (rw > 0 && rh > 0)
+            {
+                _seedResW = rw;
+                _seedResH = rh;
+            }
+            else
+            {
+                Log.Warn($"命令行 --res={resSeed} 无法解析（格式 WxH，如 1920x1080），忽略");
+            }
+        }
+
+        if (!_seedMode.HasValue) return;
+
+        // 落到下拉与内部状态：此刻会话尚未建立，OnOutputModeChanged 里的 SendQuality /
+        // SendDisplayMode 分支对空会话是空操作；真正的建屏/还原指令在握手成功后补发一次。
+        // 先选下拉触发事件（空会话空操作），再补自定义分辨率，避免事件把种子尺寸覆盖成档位默认。
+        _outputMode = _seedMode.Value;
+        _outputBox.SelectedIndex = (int)_outputMode;
+        if (_outputMode == OutputMode.Custom)
+        {
+            if (_seedResW > 0)
+            {
+                _customResW = _seedResW;
+                _customResH = _seedResH;
+            }
+            RebuildCustomResItems();
+        }
+    }
+
+    /// <summary>解析 WxH / W*H / W×H 分辨率；非法返回 (0,0)。</summary>
+    private static (int W, int H) ParseResolution(string text)
+    {
+        var parts = text.Trim().Split(new[] { 'x', 'X', '*', '×' });
+        if (parts.Length == 2 &&
+            int.TryParse(parts[0], out int w) && int.TryParse(parts[1], out int h) && w > 0 && h > 0)
+        {
+            return (w, h);
+        }
+        return (0, 0);
+    }
+
+    /// <summary>握手成功后补发命令行种子对应的显示模式指令（建超级屏 / 还原物理屏）。</summary>
+    private void SendSeededDisplayMode()
+    {
+        if (_seedMode is not { } mode) return;
+
+        if (mode == OutputMode.Custom)
+        {
+            Log.Info($"[跟随] 命令行种子：其他分辨率（{_customResW}×{_customResH}）→ 请求超级屏（物理屏保持无信号）");
+            SendDisplayMode(_customResW, _customResH, follow: 2);
+        }
+        else if (mode == OutputMode.ClientScreen)
+        {
+            var (cw, ch) = ClientScreenSize();
+            Log.Info($"[跟随] 命令行种子：跟随当前显示屏（{cw}×{ch}）→ 按本机屏尺寸建超级屏");
+            SendDisplayMode(cw, ch, follow: 1);
+        }
+        else
+        {
+            Log.Info($"[跟随] 命令行种子：跟随被控端（{_nativeWidth}×{_nativeHeight}）→ 退出超级屏，物理屏接回");
+            SendDisplayMode(0, 0, follow: 0);
+        }
     }
 
     private void ToggleConnection()
@@ -1890,6 +2127,10 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _targetFps = fps;
         _currentFps = fps;
 
+        // 新连接：种子建屏指令与握手拓扑快照复位，首份 Ack 才算首次握手。
+        _seedDisplaySent = false;
+        _handshakeKey = null;
+
         var ffmpeg = FfmpegLocator.Locate(null);
         if (ffmpeg == null)
         {
@@ -1945,6 +2186,16 @@ public sealed partial class MainWindow : Window, IVideoSurface
             // 旧会话掉线的迟到通知不能拿来拆新连接
             if (Volatile.Read(ref _sessionGeneration) != generation) return;
             Disconnect(message);
+        }));
+        session.Reconnecting += (attempt, max) => Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (Volatile.Read(ref _sessionGeneration) != generation) return;
+            OnReconnecting(attempt, max);
+        }));
+        session.Reconnected += () => Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (Volatile.Read(ref _sessionGeneration) != generation) return;
+            OnReconnected();
         }));
         session.ClipboardReceived += text => Dispatcher.BeginInvoke(new Action(() =>
         {
@@ -2016,7 +2267,14 @@ public sealed partial class MainWindow : Window, IVideoSurface
         return _session is { IsConnected: true };
     }
 
-    private void OnHandshake(HelloAckMessage ack)
+    private void OnHandshake(HelloAckMessage ack) => ApplyHandshake(ack);
+
+    /// <summary>
+    /// 握手回填（能力位 / 显示器清单 / 缩放 / 尺寸 / 最近连接 / 版本闸门）。
+    /// 首次握手与重连兜底（<see cref="OnReconnected"/> 按 <see cref="ClientSession.LastAck"/> 重放）
+    /// 共用这一份实现，不复制两套逻辑。
+    /// </summary>
+    private void ApplyHandshake(HelloAckMessage ack)
     {
         if (_pipeline == null) return;
 
@@ -2052,26 +2310,20 @@ public sealed partial class MainWindow : Window, IVideoSurface
         RebuildCustomResItems();
         _syncingCustomRes = false;
 
-        // 缩放下拉框显示被控端真实的系统缩放（以前固定选 100%，用户以为"缩放没生效"）
-        if (ack.ScalePercent >= 100)
+        // 缩放下拉框只显示被控端<b>实读</b>的系统缩放（只读，永不回写）。
+        // 以前固定选 100% 让人以为"缩放没生效"，后来改成"能改"又变成强制把被控端拉成 200%——
+        // 现在只读：显示实读值，改选会被弹回。
+        int ackScale = ack.ScalePercent >= 100
+            ? ack.ScalePercent
+            : (ack.Monitors.Count > 0 ? ack.Monitors[_remoteActiveMonitor].ScalePercent : 0);
+        if (ackScale > 0)
         {
-            foreach (ComboBoxItem si in _scaleBox.Items)
-            {
-                if (si.Tag?.ToString() == ack.ScalePercent.ToString())
-                {
-                    _scaleBox.SelectedItem = si;
-                    break;
-                }
-            }
+            _remoteScale = ackScale;
+            SelectScaleItem(ackScale, silent: true);
         }
         _videoCodec = ack.Codec;
-        _encodeWidth = 0;
-        _encodeHeight = 0;
-        _renderWidth = 0;
-        _renderHeight = 0;
-        _sentOutputW = 0;
-        _sentOutputH = 0;
-        _rescaleCount = 0;
+        // 对齐标记：旧端未回传（HasClockAlignment=false）时置 null，按已对齐的旧口径处理，不判 Unknown。
+        _clockAligned = ack.HasClockAlignment ? ack.ClockAligned : (bool?)null;
         int agentFps = ack.Fps > 0 ? ack.Fps : _targetFps;
         if (_targetFps > agentFps) _targetFps = agentFps;
         _currentFps = _targetFps;
@@ -2090,9 +2342,46 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _trueColorSwitch.IsEnabled = _agentSupportsTrueColor;
         _trueColorSwitch.ToolTip = _agentSupportsTrueColor ? null : "被控端版本较旧，不支持真彩 4:4:4";
         _trueColorSwitch.IsChecked = _trueColor && _agentSupportsTrueColor;
+
+        // 握手字段摘要落主日志：版本/设备 id/能力位/清单/缩放缺省时如实记 0/空，不省略字段。
+        int ackHz = active?.Hz ?? 0;
+        Log.Info($"[握手] HostName={ack.HostName} DeviceId={ack.DeviceId} AppVersion={ack.AppVersion} " +
+                 $"BuildTicksUtc={ack.BuildTicksUtc} Capabilities=0x{(ushort)ack.Capabilities:X4} " +
+                 $"Monitors={ack.Monitors.Count} Hz={ackHz} ScalePercent={ack.ScalePercent}");
+
         ApplyCapabilities();
 
-        ApplyVideoSize(force: true);
+        // 拓扑判定：二次补发的 HelloAck 若屏数/原生尺寸/编码/真彩都没变，只回写元数据，
+        // 不清零尺寸基线、不 force 重建解码器、不重复强制关键帧，避免「Ack→重发建屏→被控端重建→再回 Ack」乒乓。
+        bool trueColorOn = _trueColor && _agentSupportsTrueColor;
+        var currentKey = new HandshakeKey(ack.Monitors.Count, _nativeWidth, _nativeHeight, ack.Codec, trueColorOn);
+        bool firstAck = !(_session?.HandshakeCompletedOnce ?? false);
+        bool topologyChanged = firstAck || !_handshakeKey.HasValue
+            || HandshakeSyncPolicy.TopologyChanged(_handshakeKey.Value, currentKey);
+
+        if (topologyChanged)
+        {
+            _encodeWidth = 0;
+            _encodeHeight = 0;
+            _renderWidth = 0;
+            _renderHeight = 0;
+            _sentOutputW = 0;
+            _sentOutputH = 0;
+            _rescaleCount = 0;
+            ApplyVideoSize(force: true);
+            _handshakeKey = currentKey;
+        }
+        else
+        {
+            Log.Info("[握手] 二次 Ack 拓扑未变：跳过尺寸基线清零与解码器重建");
+        }
+
+        // 命令行种子指定的建超级屏 / 还原物理屏指令，一个会话只发一次；二次 Ack 不再重发。
+        if (HandshakeSyncPolicy.ShouldSendSeededDisplay(_seedMode.HasValue, _seedDisplaySent))
+        {
+            _seedDisplaySent = true;
+            SendSeededDisplayMode();
+        }
 
         if (!string.IsNullOrWhiteSpace(TestClickSpec))
         {
@@ -2108,12 +2397,11 @@ public sealed partial class MainWindow : Window, IVideoSurface
             clickTimer.Start();
         }
 
-        // 被控端默认可能跑更高帧率，这里把控制端选的帧率同步过去，避免白烧带宽。
-        // 真彩 4:4:4 也在这里一次性同步：否则重连后会被被控端的默认 4:2:0 顶掉。
-        if (_targetFps < agentFps || (_trueColor && _agentSupportsTrueColor))
+        // 帧率/真彩同步只在拓扑真变（或首次握手）时随强制关键帧一次性下发；二次 Ack 未变不重复发强制关键帧。
+        if (HandshakeSyncPolicy.ShouldSyncQuality(topologyChanged, _targetFps < agentFps || trueColorOn))
         {
             _session?.SendQuality(_targetFps, 0, forceKeyframe: true,
-                trueColor: _trueColor && _agentSupportsTrueColor);
+                trueColor: trueColorOn);
         }
 
         _placeholder.Visibility = Visibility.Collapsed;
@@ -2147,6 +2435,240 @@ public sealed partial class MainWindow : Window, IVideoSurface
         // 版本闸门：两端版本对不上就先拦下来，点一次确认后由程序自己把旧的那头换掉。
         // （以前是"手边包更新就静默推"，现在改成必须先让人点一下——换程序要断线重启，不该偷偷来）
         GateCheck(ack);
+
+        // 会话诊断：握手完成开一份会话日志；重连不重复开，同一份排障档案贯穿到断线。
+        if (ClientDiag.Path == null) ClientDiag.Start();
+        ClientDiag.Cut($"会话建立：{_connectedName} 原生 {_nativeWidth}×{_nativeHeight} 编码 {_videoCodec}");
+        StartDiagSampling();
+    }
+
+    // ─────────────────────────── 自动重连 / 会话诊断 ───────────────────────────
+
+    /// <summary>重连中：画面中央浮层 + 状态栏显示进度；保留最后一帧，不切断线界面。</summary>
+    private void OnReconnecting(int attempt, int max)
+    {
+        string progress = ReconnectPolicy.ProgressText(attempt, max);
+        if (_reconnectOverlay != null)
+        {
+            _reconnectText!.Text = progress;
+            _reconnectOverlay.Visibility = Visibility.Visible;
+        }
+        SetStatus(progress, "#F0B429");
+        ClientDiag.Cut($"界面：重连中 {attempt}/{max}");
+    }
+
+    /// <summary>
+    /// 成套清积压：丢会话队列排队包 + 催一个 IDR + 管线重对齐 + 清待绘 pts 与待绘帧。
+    /// 重连恢复、回前台恢复、改分辨率失败回退共用；不重开解码器子进程（不调 RestartDecoder）。
+    /// </summary>
+    /// <param name="reason">触发原因，进诊断记录；不打乱既有日志正则。</param>
+    private void ResetVideoBacklog(string reason)
+    {
+        var session = _session;
+        if (session != null)
+        {
+            session.FlushVideoQueue();
+            session.RequestKeyframe();
+        }
+        _pipeline?.ForceResync();
+        _pipeline?.ClearPendingPts();
+
+        // 待绘帧必须连同 ArrayPool 缓冲一起还回去（每帧 11MB 级别），
+        // 而且要在 _frameLock 里清：收包线程可能正在往这个队列里塞。
+        lock (_frameLock)
+        {
+            while (_pendingFrames.Count > 0)
+            {
+                ArrayPool<byte>.Shared.Return(_pendingFrames.Dequeue().Buffer);
+            }
+        }
+
+        _lastBacklogFlushTicks = Environment.TickCount64;
+        ClientDiag.Cut($"界面：清积压（{reason}）");
+    }
+
+    /// <summary>重连成功：重建解码管线、请求关键帧、清保帧与丢帧计数，再提示用户。</summary>
+    private void OnReconnected()
+    {
+        if (_reconnectOverlay != null)
+            _reconnectOverlay.Visibility = Visibility.Collapsed;
+
+        ResetVideoBacklog("重连恢复");
+
+        // 重连=新链路：种子建屏指令与握手拓扑快照复位，重放最近一份 Ack 按首次握手采纳。
+        _seedDisplaySent = false;
+        _handshakeKey = null;
+
+        // 清掉保帧与丢帧计数：重连后的帧率/丢包重新统计，不把旧账算到新链路上
+        _paintDropped = 0;
+        _inputDropped = 0;
+        _inputEchoSeq = 0;
+        _statsBaseTicks = Environment.TickCount64;
+        _statsBaseFrames = Interlocked.Read(ref _framesReceived);
+        _statsBasePresented = Interlocked.Read(ref _framesPresented);
+        _statsBaseTicksCount = Interlocked.Read(ref _renderTicks);
+        _statsBasePackets = Interlocked.Read(ref _videoPackets);
+
+        // 兜底重放：新一次 HandshakeCompleted 若被代次/时序丢弃，按最近一份 HelloAck 同口径回填
+        // （能力位/显示器清单/缩放/尺寸/最近连接/闸门），不依赖新一次握手回调。
+        // ApplyHandshake 内部保留 _pipeline == null 的早返回语义，这里空转也是安全的。
+        var lastAck = _session?.LastAck;
+        if (lastAck != null)
+        {
+            ClientDiag.Cut("界面：重连兜底，按最近 HelloAck 回填会话信息");
+            ApplyHandshake(lastAck);
+        }
+
+        ShowToast("已重连");
+        SetStatus($"已连接 {_connectedName}", "#3ED598");
+        ClientDiag.Cut("界面：重连成功，已重建解码管线与关键帧");
+    }
+
+    /// <summary>诊断收尾：把断线原因写进会话结论，关掉采样节拍与会话日志。</summary>
+    private void FinishSessionDiag(string reason)
+    {
+        ClientDiag.Cut($"界面：断线：{reason}");
+        ClientDiag.Finish(_fpsShow, reason);
+        StopDiagSampling();
+    }
+
+    private void StartDiagSampling()
+    {
+        if (_diagSampleTimer != null) return;
+        _diagSampleTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+        _diagSampleTimer.Tick += (_, _) => SampleDiag();
+        _diagSampleTimer.Start();
+    }
+
+    private void StopDiagSampling()
+    {
+        _diagSampleTimer?.Stop();
+        _diagSampleTimer = null;
+    }
+
+    private void SampleDiag()
+    {
+        var session = _session;
+        if (session is not { IsConnected: true }) return;
+        int inFlight = session.BufferedVideoFrames;
+        long late = _pipeline?.TakeDroppedLate() ?? 0;
+        long dupPts = _pipeline?.TakeDroppedDupPts() ?? 0;
+        int kbps = session.SampleBitrateKbps();
+
+        var p = _pipeline;
+        // 编码流尺寸（协商）与渲染面尺寸分开记；解码在途 + 管线排队两段水位都落盘，便于分清网络积压还是本机解码慢。
+        string sizes = p == null
+            ? $"渲染={_videoWidth}×{_videoHeight}"
+            : $"编码={p.StreamWidth}×{p.StreamHeight} 渲染={p.RenderWidth}×{p.RenderHeight}";
+        long decInFlight = p?.DecoderInFlight ?? 0;
+        int pipeQueued = p?.PipelineQueued ?? 0;
+        long kfReq = p?.KeyframeRequested ?? 0;
+        long kfRcv = p?.KeyframeReceived ?? 0;
+        bool resync = p?.Resyncing ?? false;
+
+        // 延迟三态与状态栏同一口径（LatencyDisplay 纯策略）：Live/Stale/Unknown。
+        long frameAge = Environment.TickCount64 - Interlocked.Read(ref _frameArriveTicks);
+        var lat = LatencyDisplay.Decide(_videoLatencyMs, (int)Math.Clamp(frameAge, 0, int.MaxValue), _clockAligned);
+        string latText = lat.State == LatencyState.Unknown
+            ? "延迟=—"
+            : $"延迟={lat.Value}ms({lat.State})";
+
+        ClientDiag.Sample($"[显示] 解码 fps={_fpsRecv:F1} 上屏 fps={_fpsShow:F1} {sizes} 在途={inFlight} 解码在途={decInFlight} 管线排队={pipeQueued} 迟到丢={late} 重复pts={dupPts} 码率={kbps}kbps {latText} RTT={session.LatencyMs}ms 关键帧=请求{kfReq}/收到{kfRcv}{(resync ? " 等IDR" : "")}");
+    }
+
+    /// <summary>导出诊断包：会话日志 + 主日志尾部 2000 行 + summary.txt，打成 diag\export-<时间戳>.zip。</summary>
+    private void ExportDiagnostics()
+    {
+        try
+        {
+            string baseDir = AppContext.BaseDirectory;
+            string diagDir = Path.Combine(baseDir, "diag");
+            Directory.CreateDirectory(diagDir);
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            string zipPath = Path.Combine(diagDir, $"export-{stamp}.zip");
+
+            var summary = new StringBuilder();
+            summary.AppendLine($"版本：{VersionStamp.Display}（{VersionStamp.Version}）");
+            summary.AppendLine($"程序 SHA256：{CurrentExeSha256()}");
+            summary.AppendLine($"导出时间：{DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            summary.AppendLine($"原生尺寸：{_nativeWidth}×{_nativeHeight}");
+            var (encW, encH) = ActualEncodeSize();
+            summary.AppendLine($"编码尺寸：{encW}×{encH}（协商值，无 SPS 实测回传）");
+            summary.AppendLine($"渲染面：{_videoWidth}×{_videoHeight}");
+            summary.AppendLine($"最近解码 fps：{_fpsRecv:F1}  显示 fps：{_fpsShow:F1}");
+            summary.AppendLine($"撕裂/重建次数：{ClientDiag.TearCount}");
+            summary.AppendLine($"会话日志：{ClientDiag.Path ?? "无"}");
+
+            using var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create);
+            // 正在写的这份会话日志被本进程以 FileShare.ReadWrite 持有：不能直接用 CreateEntryFromFile
+            // （它以 FileShare.Read 打开会冲突，整个导出直接 IOException）。先共享读到临时文件再入包。
+            foreach (var f in Directory.GetFiles(diagDir, "*-session.log"))
+            {
+                string tmp = Path.Combine(Path.GetTempPath(), $"lr-diag-{Guid.NewGuid():N}.log");
+                if (SessionDiag.CopyFileShared(f, tmp) != null)
+                {
+                    zip.CreateEntryFromFile(tmp, Path.GetFileName(f));
+                    try { File.Delete(tmp); } catch { /* 临时件删不掉无所谓 */ }
+                }
+                else
+                {
+                    ClientDiag.Note($"[诊断] FAIL：{Path.GetFileName(f)} 读不出来，未入包");
+                }
+            }
+
+            string mainLog = Path.Combine(baseDir, "LanRemote.log");
+            if (File.Exists(mainLog))
+            {
+                var tail = ReadTailLines(mainLog, 2000);
+                var entry = zip.CreateEntry("LanRemote-tail.log");
+                using (var sw = new StreamWriter(entry.Open()))
+                    sw.Write(string.Join(Environment.NewLine, tail));
+            }
+
+            var se = zip.CreateEntry("summary.txt");
+            using (var sw = new StreamWriter(se.Open()))
+                sw.Write(summary.ToString());
+
+            ShowToast($"诊断包已导出：{zipPath}");
+            try
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{zipPath}\"") { UseShellExecute = true });
+            }
+            catch { /* 目录打不开不影响包已导出 */ }
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"诊断包导出失败：{ex.Message}");
+            Log.Warn($"诊断包导出失败：{ex.Message}");
+        }
+    }
+
+    private static List<string> ReadTailLines(string path, int maxLines)
+    {
+        var lines = new List<string>();
+        try
+        {
+            foreach (var line in File.ReadLines(path))
+            {
+                lines.Add(line);
+                if (lines.Count > maxLines) lines.RemoveAt(0);
+            }
+        }
+        catch { /* 读不到就只打包已有的 */ }
+        return lines;
+    }
+
+    private static string CurrentExeSha256()
+    {
+        try
+        {
+            string? exe = Environment.ProcessPath;
+            if (string.IsNullOrEmpty(exe) || !File.Exists(exe)) return "N/A";
+            using var fs = File.OpenRead(exe);
+            var hash = System.Security.Cryptography.SHA256.HashData(fs);
+            return Convert.ToHexString(hash);
+        }
+        catch { return "N/A"; }
     }
 
     private void ApplyCapabilities()
@@ -2154,6 +2676,10 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _muteSwitch.IsEnabled = _agentSupportsMute;
         Find<Button>("QuitAgentButton").IsEnabled = _agentSupportsQuit;
         _muteSwitch.ToolTip = _agentSupportsMute ? null : "被控端已禁用音频控制";
+
+        // 息屏开关只在被控端支持 MonitorPower 时可用；老被控端不支持时置灰并注明原因。
+        _displayOffSwitch.IsEnabled = _agentSupportsSleep;
+        _displayOffSwitch.ToolTip = _agentSupportsSleep ? null : "被控端不支持息屏";
 
         // 只有被控端把系统光标从画面里拿掉了，才轮得到我们自绘；
         // 老被控端还在画面里画光标，我们再画一个就是双光标。
@@ -2227,6 +2753,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _connecting = false;
         // 代次作废：还在管道里的旧帧、旧回调从这一刻起一律不许再碰画面和状态
         _sessionGeneration++;
+        // 断线才走断线 UI：诊断收尾写结论、停采样；重连期间不会走到这里
+        FinishSessionDiag(message);
+        _reconnectOverlay?.SetCurrentValue(VisibilityProperty, Visibility.Collapsed);
         GateOnDisconnected();   // 闸门跟着会话走，断开就收掉，别把"正在更新"留在屏幕上
         RestoreRemoteScreenBeforeExit();
         // 「安全 → 结束后锁定被控端」：先把锁屏发出去并给链路一点时间，再拆会话
@@ -2247,11 +2776,11 @@ public sealed partial class MainWindow : Window, IVideoSurface
         ReleaseRemoteKeys();
         ReleaseLocalModifiers();
         UninstallKeyboardHook();   // 没连上就不该占用本机键盘
+        // 断线先解开相对模式的 ClipCursor 锁定，再恢复本机光标（ExitRelativeLock 内部会兜底释放捕获/光标）
+        ExitRelativeLock();
         if (_inputReleased)
         {
             _inputReleased = false;
-            ShowCursor(true);
-            _stage.ReleaseMouseCapture();
             UpdatePanicHint();
         }
 
@@ -2275,7 +2804,6 @@ public sealed partial class MainWindow : Window, IVideoSurface
             _relativeSwitch.IsChecked = false;
             ShowCursor(true);
         }
-
         _connectButton.Content = "连接";
         _connectButton.IsEnabled = true;
         SetConnectAppearance(false);
@@ -2311,6 +2839,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _clipboardTimer.Stop();
         _toastTimer.Stop();
         _qualityTimer.Stop();
+        StopDiagSampling();
+        // 关窗收尾：会话日志写结论并关闭（断线路径已 Finish，这里重复调用是安全的空操作）
+        ClientDiag.Finish(_fpsShow, "关窗退出");
         _gamepad?.Dispose();
         _gamepad = null;
         _fileClient?.Dispose();
@@ -2326,12 +2857,14 @@ public sealed partial class MainWindow : Window, IVideoSurface
     {
         var pipeline = _pipeline;
         if (pipeline == null || _nativeWidth <= 0) return;
+        // force 只用于绕过重缩放次数节流（首次握手/拓扑真变）；尺寸同一性判断永远生效，
+        // 尺寸没变就不重建解码器——这是二次 Ack 误触发解码器反复重建的最后一道闸。
         if (!force && _rescaleCount > 500) return;
 
         var (encW, encH, renW, renH) = ResolveVideoSize();
         bool same = encW == _encodeWidth && encH == _encodeHeight
                     && renW == _renderWidth && renH == _renderHeight;
-        if (!force && same) return;
+        if (same) return;
 
         _encodeWidth = encW;
         _encodeHeight = encH;
@@ -2341,15 +2874,19 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
         // 解码端必须按“实际到达的帧尺寸”出图：原始分辨率下由本机缩放，端侧缩放时两者一致
         pipeline.Start(encW, encH, _videoCodec, renW, renH, _trueColor);
+        // 解码管线重建骨架行：已喂帧/出帧/argv 管线未对外暴露，记 N/A，不编数字。
+        ClientDiag.Cut($"解码重建：原因=画面尺寸变更/会话建立 已喂帧=N/A 出帧=N/A argv=N/A 渲染={renW}×{renH}");
 
-        int wantW = encW == _nativeWidth && encH == _nativeHeight ? 0 : encW;
-        int wantH = encW == _nativeWidth && encH == _nativeHeight ? 0 : encH;
-        if (wantW != _sentOutputW || wantH != _sentOutputH)
+        // 用户显式选了分辨率档时，编码尺寸已经由被控端按虚拟屏实际像素决定（_nativeWidth/_nativeHeight
+        // 就是 DisplayInfo 回传的实测值）。客户端这里只发一次 0×0 把可能残留的缩放锁解开，
+        // 之后一律不再下发"更小的目标尺寸"——这是"界面标 A 实际传 B"的源头。
+        if (_sentOutputW != 0 || _sentOutputH != 0)
         {
-            _sentOutputW = wantW;
-            _sentOutputH = wantH;
-            _session?.SendOutputSize(wantW, wantH);
+            _sentOutputW = 0;
+            _sentOutputH = 0;
+            _session?.SendOutputSize(0, 0);
             _session?.RequestKeyframe();
+            Log.Info("[尺寸] 客户端不再下发缩放尺寸：编码尺寸只认被控端屏实际像素");
         }
 
         Log.Info($"画面 编码 {encW}×{encH} / 渲染 {renW}×{renH}" +
@@ -2360,58 +2897,45 @@ public sealed partial class MainWindow : Window, IVideoSurface
         UpdateOutputModeText();
     }
 
+    /// <summary>用户显式选档时请求的超级屏尺寸；跟随被控端（Native）返回 (0,0)。</summary>
+    private (int W, int H) RequestedOutputSize()
+    {
+        switch (_outputMode)
+        {
+            case OutputMode.Custom: return (_customResW, _customResH);
+            case OutputMode.ClientScreen: return ClientScreenSize();
+            default: return (0, 0);
+        }
+    }
+
     /// <summary>
     /// 编码尺寸（远端要传多少像素）与渲染尺寸（本机画多少像素）分开算。
-    /// 先按"跟谁"定基线，再乘缩放，最后卡硬件上限。
+    /// 编码尺寸取被控端当前屏实际像素；渲染面 = FitInto(enc, 画面区域) 等比 contain + 黑边。
     /// </summary>
     private (int EncW, int EncH, int RenW, int RenH) ResolveVideoSize()
     {
-        // 尺寸策略已抽到 Shared/Video/RenderSizePolicy（纯函数、有单测）：
-        // 这里只负责"取输入"和"读环境变量开关"，不再自己算缩放。
-        // 渲染上限可被环境变量顶掉，用来做"原生渲染 vs 缩到 2560"的 A/B 实测
+        // 尺寸策略已抽到 Shared/Video/RenderSizePolicy（纯函数、有单测）：这里只负责取输入。
+        // 注意（P1-7）：Resolve 返回的 RenW/RenH（pct 缩放 + 渲染上限收小）在当前主路径被旁路——
+        // 策略层 pct/像素预算收小暂未启用（Hold，缺高帧率档真机实测证据），渲染面统一由下面的
+        // FitInto(enc, 区域) 决定。这里只取它算出的编码尺寸，渲染结果丢弃。
+        // LR_MAX_RENDER 渲染上限环境变量仍透传给策略层；收小策略恢复前它不影响最终渲染面。
         int maxRender = LanRemote.Shared.Video.RenderSizePolicy.DefaultMaxRenderWidth;
         if (int.TryParse(Environment.GetEnvironmentVariable("LR_MAX_RENDER"), out int mr) && mr >= 640)
         {
             maxRender = mr;
         }
 
-        var (cw, ch) = _outputMode == OutputMode.ClientScreen ? ClientScreenSize() : (0, 0);
+        var (encW, encH, _, _) = LanRemote.Shared.Video.RenderSizePolicy.Resolve(
+            _nativeWidth, _nativeHeight, LanRemote.Shared.Video.OutputSizeMode.Native,
+            _outputScale, 0, 0, maxRender);
 
-        var mode = _outputMode switch
-        {
-            OutputMode.ClientScreen => LanRemote.Shared.Video.OutputSizeMode.ClientScreen,
-            OutputMode.Custom => LanRemote.Shared.Video.OutputSizeMode.Custom,
-            _ => LanRemote.Shared.Video.OutputSizeMode.Native,
-        };
-
-        var (encW, encH, renW, renH) = LanRemote.Shared.Video.RenderSizePolicy.Resolve(
-            _nativeWidth, _nativeHeight, mode, _outputScale, cw, ch, maxRender);
-
-        // ── 像素预算：这是"高帧率"能不能成立的硬约束 ──
-        // 每一帧都要在本机搬 4×W×H 字节（ffmpeg 出图 → 写图 → WPF 上传纹理），
-        // 实测这条链在 2560×1600（410 万像素）上能稳定到 ~90 帧，也就是每秒约
-        // 3.5 亿像素的搬运能力。目标帧率越高，单帧能画的像素就越少——这不是参数没调好，
-        // 是内存带宽和 WPF 合成路径的物理上限。所以 120/144 档必须自动收尺寸，
-        // 否则就会出现"设了 120 实际 30、画面撕裂"。
-        //
-        // 收尺寸只收"本机要画多大"（渲染）+被控端输出，两者同比例收，
-        // 保证 4×W×H×fps 不超预算；画质靠 GPU lanczos 缩放补，窗口本来就不到那么大。
-        long budgetPxPerSec = 300_000_000L;
-        long capPx = budgetPxPerSec / Math.Max(30, _effectiveFpsCap());
-        (renW, renH) = ShrinkToFit(renW, renH, capPx);
-        (encW, encH) = ShrinkToFit(encW, encH, capPx);
-
-        // 渲染尺寸不该超过画面区域的实际像素：窗口只有 1600 宽却画 2000 宽，
-        // 每帧白搬 4MB，上屏节拍直接被压到 100 以下，120 档就永远顶不上去。
-        // 卡到 1:1 之后既更清楚（不做二次缩放）也更快。
         // 渲染面必须严格等于"编码帧的宽高比"：装不下就等比缩到能装下的最大尺寸，差出来的那一维
         // 留黑边（letterbox），绝不允许宽高各自独立夹取。
-        //
-        // 旧写法两行 `renW = Math.Min(renW, vw); renH = Math.Min(renH, vh);` 就是"改分辨率变成拉宽高比"
-        // 的根：16:9 的帧被塞进 16:10 的画面盒（现场实测 编码 2560×1440 / 渲染 1448×904），
-        // 比例当场被改掉。现在渲染面直接取编码帧尺寸（1:1 不缩放，最清楚），只在装不下时按同一个 k 等比收。
-        renW = encW;
-        renH = encH;
+        // 旧写法 `renW = Math.Min(renW, vw); renH = Math.Min(renH, vh);` 是"改分辨率变成拉宽高比"
+        // 的根（现场 16:9 的帧被塞进 16:10 画面盒，比例当场被改掉）。这里先按 1:1 兜底，
+        // 再用 FitInto 按同一个 k 等比收；收小结果不超过画面区域实际像素。
+        int renW = encW;
+        int renH = encH;
         var (vw, vh) = VideoAreaPixels();
         var (fitW, fitH) = LanRemote.Shared.Video.RenderSizePolicy.FitInto(encW, encH, vw, vh);
         if (fitW > 0 && fitH > 0)
@@ -2450,20 +2974,15 @@ public sealed partial class MainWindow : Window, IVideoSurface
         return (w, h);
     }
 
-    /// <summary>这一档实际能跑到的帧率上限：目标帧率，但不会超过显示器刷新率。</summary>
-    private int _effectiveFpsCap() => Math.Max(30, _targetFps);
-
-    /// <summary>按像素总量等比收小（保持 16:9 之类的原比例，宽高都取偶数，编码器要求）。</summary>
-    private static (int W, int H) ShrinkToFit(int w, int h, long capPixels)
+    /// <summary>
+    /// 协商编码尺寸的<b>唯一事实源</b>：取 <see cref="_encodeWidth"/>/<see cref="_encodeHeight"/>
+    /// （握手/分辨率协商出的编码尺寸，以及管线回抛的流尺寸）。注意：当前没有 SPS/帧头回传路径，
+    /// 这里不是"实测到达帧尺寸"；解码输出的渲染面尺寸在 <see cref="_videoWidth"/>/<see cref="_videoHeight"/>，
+    /// 界面标「渲染/画面」时不要从这里取。状态栏 / 侧栏 / 诊断包凡标「编码」的行一律从这里取。
+    /// </summary>
+    private (int W, int H) ActualEncodeSize()
     {
-        if (w <= 0 || h <= 0) return (w, h);
-        long pixels = (long)w * h;
-        if (pixels <= capPixels) return (w, h);
-
-        double k = Math.Sqrt((double)capPixels / pixels);
-        int nw = Math.Max(320, (int)(w * k)) & ~1;
-        int nh = Math.Max(180, (int)(h * k)) & ~1;
-        return (nw, nh);
+        return (_encodeWidth, _encodeHeight);
     }
 
     /// <summary>控制端主显示器物理像素（不是 DIP，125% 缩放下也对）。</summary>
@@ -2523,16 +3042,20 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
     // ─────────────────────────── 渲染 ───────────────────────────
 
-    public void OnVideoSize(int width, int height)
+    public void OnVideoSize(int streamW, int streamH, int renderW, int renderH)
     {
         if (!Dispatcher.CheckAccess())
         {
-            Dispatcher.BeginInvoke(new Action(() => OnVideoSize(width, height)));
+            Dispatcher.BeginInvoke(new Action(() => OnVideoSize(streamW, streamH, renderW, renderH)));
             return;
         }
 
-        _videoWidth = width;
-        _videoHeight = height;
+        // 流（协商编码）尺寸：管线 _width/_height，不是实测到达帧尺寸（无 SPS 回传路径）。
+        _encodeWidth = streamW;
+        _encodeHeight = streamH;
+        // 渲染面尺寸：解码输出尺寸，画面绘制与坐标映射都走这套（渲染空间）。
+        _videoWidth = renderW;
+        _videoHeight = renderH;
 
         // P0-A 保帧：这里**不再**立刻换一张空白 WriteableBitmap。
         // 以前的做法是"尺寸一变就换图"——用户在新管道吐出第一帧之前，看到的就是一张纯黑的图，
@@ -2596,7 +3119,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         System.Windows.Media.CompositionTarget.Rendering += (_, _) => RenderPending();
 
         // 窗口拉伸/全屏后，渲染尺寸要跟着画面区域走（否则要么白搬像素、要么糊）。
-        // 但解码器重启是有代价的：只在尺寸变化超过 12% 且距上次超过 1.5 秒时才动手，
+        // 解码器重启是有代价的：只在尺寸变化超过 12% 且距上次超过 1.5 秒时才动手，
         // 拖窗口的过程里不会被猛拉几十次。
         if (_image != null)
         {
@@ -2609,6 +3132,16 @@ public sealed partial class MainWindow : Window, IVideoSurface
                 double diff = Math.Abs(vw - _renderWidth) / (double)Math.Max(1, _renderWidth);
                 if (diff < 0.12) return;
                 if (Environment.TickCount64 - _lastResizeApplyTicks < 1500) return;
+
+                // 稳定判据：目标渲染面与当前已经在跑的尺寸相差 ≤2% 就不再重入，
+                // 避免 SizeChanged → ApplyVideoSize → 换图 → SizeChanged 的来回触发死循环。
+                var (_, _, targetRenW, targetRenH) = ResolveVideoSize();
+                if (targetRenW > 0 && targetRenH > 0
+                    && Math.Abs(targetRenW - _renderWidth) / (double)Math.Max(1, _renderWidth) < 0.02
+                    && Math.Abs(targetRenH - _renderHeight) / (double)Math.Max(1, _renderHeight) < 0.02)
+                {
+                    return;
+                }
 
                 _lastResizeApplyTicks = Environment.TickCount64;
                 ApplyVideoSize();
@@ -2623,6 +3156,14 @@ public sealed partial class MainWindow : Window, IVideoSurface
         // 远端光标的绘制跟着刷新节拍走（发送在线程池，绘制必须在 UI 线程）
         PumpCursorVisual();
 
+        // 全屏节拍日志：每 5 秒一条。帧耗时取最近一帧写图实测值（_renderCostMs），
+        // GC2 次数前后对比即可看有没有每帧新建大对象；非全屏不打，免得刷日常日志。
+        if (_fullscreen && Environment.TickCount64 - _lastFsPerfLogTicks > 5000)
+        {
+            _lastFsPerfLogTicks = Environment.TickCount64;
+            Log.Info($"全屏：渲染 {_videoWidth}×{_videoHeight}，帧耗时 {_renderCostMs} ms，GC2 {GC.CollectionCount(2)}");
+        }
+
         byte[]? buffer = null;
         int x = 0, y = 0, w = 0, h = 0;
         uint pts = 0;
@@ -2635,8 +3176,22 @@ public sealed partial class MainWindow : Window, IVideoSurface
                 return;
             }
 
-            // 一次只取一帧、按到达顺序画：攒着的那几帧由后续 tick 慢慢消化，
-            // 这样成批到达的帧不会变成"一 tick 画一帧、下一 tick 空着"的顿感。
+            // 积压到 2 帧以上才算“落后”，这时只留最新一帧、其余当场还池。
+            // 2026-12-13 现场：解码稳定 59.4fps，但帧是成批到达（一次读进来 2 帧），
+            // 只要队列 >1 就跳帧，等于每批丢一帧 → 实际只上屏 44~46fps，肉眼就是"不顺"。
+            // 留 2 帧缓冲（最多 33ms）既保住顺滑，又不会像以前排 6 帧那样把延迟堆到 100ms。
+
+            // 只按帧数兜底，不再按帧龄丢帧。
+            // 试过"队头帧龄超过 2.5 个帧间隔就丢"：60fps 时阈值 25ms，而 WPF 节拍本身就 90~110/s，
+            // 正常抖动就能撞上阈值 → 显示帧率从 59 掉到 44，比延迟那点收益糟糕得多，已回退。
+            // 延迟仍由这条兜住：最多排 2 帧，超出就丢最老的。
+            while (_pendingFrames.Count > 2)
+            {
+                var stale = _pendingFrames.Dequeue();
+                ArrayPool<byte>.Shared.Return(stale.Buffer);
+                _paintDropped++;
+            }
+
             (buffer, _, x, y, w, h, pts, arriveQpc) = _pendingFrames.Dequeue();
         }
 
@@ -2893,11 +3448,22 @@ public sealed partial class MainWindow : Window, IVideoSurface
             if (_relativeMouse)
             {
                 // 一个舞台像素对应多少原生像素：这样"手上划过一个屏幕宽"就是"光标走过一个屏幕宽"，
-                // 不这么换算的话 2560 宽的远端会比 1440 宽的窗口快 1.7 倍，甩起来完全控不住
+                // 不这么换算的话 2560 宽的远端会比 1440 宽的窗口快 1.7 倍，甩起来完全控不住。
+                // 换算走纯函数 RemoteInputMath.ToNativeDelta（按屏幕占比：划过舞台一个比例，
+                // 远端光标在原生屏上走同一个比例），f 只用来取整余数回退累加器。
                 double f = NativePerStagePixel() * _rawSensitivity;
 
-                int dx = (int)Math.Round(_rawDx * f);
-                int dy = (int)Math.Round(_rawDy * f);
+                double viewW = _stage.ActualWidth;
+                double viewH = _stage.ActualHeight;
+                double drawScale = Math.Min(viewW / Math.Max(1, _videoWidth), viewH / Math.Max(1, _videoHeight));
+                double drawW = Math.Max(1, _videoWidth * drawScale);
+                double drawH = Math.Max(1, _videoHeight * drawScale);
+
+                var rel = RemoteInputMath.ToNativeDelta(
+                    _rawDx * _rawSensitivity, _rawDy * _rawSensitivity,
+                    drawW, drawH, _nativeWidth, _nativeHeight);
+                int dx = rel.Dx;
+                int dy = rel.Dy;
 
                 // 取整余数退回累加器（换算成原始计数），长距离甩动不会累积偏差
                 _rawDx -= f == 0 ? 0 : dx / f;
@@ -3060,6 +3626,10 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _stage.Focus();
 
         if (_session is not { IsConnected: true }) return;
+
+        // 失焦时已经解除了指针锁定：相对模式下再点舞台，重新把指针钉进画面区域
+        if (_relativeMouse && !_cursorClipped) EnterRelativeLock();
+
         if (!TryMapPoint(e.GetPosition(_stage), out int rx, out int ry))
         {
             if (_mouseDbg < 40) { _mouseDbg++; Log.Info("[鼠标] 映射失败（点在画面外）"); }
@@ -3167,29 +3737,30 @@ public sealed partial class MainWindow : Window, IVideoSurface
         double viewHeight = _stage.ActualHeight;
         if (viewWidth <= 1 || viewHeight <= 1) return false;
 
-        double scale = Math.Min(viewWidth / _videoWidth, viewHeight / _videoHeight);
-        double drawWidth = _videoWidth * scale;
-        double drawHeight = _videoHeight * scale;
-        double offsetX = (viewWidth - drawWidth) / 2.0;
-        double offsetY = (viewHeight - drawHeight) / 2.0;
-
-        double x = (point.X - offsetX) / scale;
-        double y = (point.Y - offsetY) / scale;
-
-        if (x < 0 || y < 0 || x >= _videoWidth || y >= _videoHeight)
+        // DPI 缩放比：物理像素 ↔ DIP 的换算下沉给 Shared 纯函数，这里只取比值。
+        double dpiX = 1.0, dpiY = 1.0;
+        try
         {
-            if (!clamp) return false;
-
-            // 拖拽中越界：夹到画面边缘，别让远端光标停住
-            x = Math.Clamp(x, 0, _videoWidth - 1);
-            y = Math.Clamp(y, 0, _videoHeight - 1);
+            var dpi = VisualTreeHelper.GetDpi(_stage);
+            dpiX = dpi.DpiScaleX;
+            dpiY = dpi.DpiScaleY;
+        }
+        catch
+        {
+            // 还没进视觉树，按 100% 算
         }
 
-        // 统一发"画面流坐标"：被控端知道自己的流尺寸和显示器尺寸，换算只做一次、且永远是最新的。
-        // 以前在这里按 _nativeWidth 换算再让被控端直接用，一旦远端改了分辨率（_nativeWidth 还没刷新）
-        // 点击就整体偏移——用户看到的"程序里点不动"。
-        remoteX = Math.Clamp((int)x, 0, Math.Max(0, _videoWidth - 1));
-        remoteY = Math.Clamp((int)y, 0, Math.Max(0, _videoHeight - 1));
+        // 映射统一走 ViewportMap 纯函数：渲染物理宽高 ÷ DPI → DIP 图幅 → contain 居中 → 归一化 → 流坐标；
+        // 不再在本方法里把 DIP（ActualWidth）和渲染物理像素直除混式计算。
+        var (mx, my, inside) = ViewportMap.MapPoint(
+            viewWidth, viewHeight, _videoWidth, _videoHeight,
+            dpiX, dpiY, point.X, point.Y, clamp);
+
+        // 旧语义保留：落在黑边/画面外且不夹取（非拖拽）时，不发送这次点击。
+        if (!inside && !clamp) return false;
+
+        remoteX = mx;
+        remoteY = my;
         return true;
     }
 
@@ -3593,6 +4164,16 @@ public sealed partial class MainWindow : Window, IVideoSurface
         int newW = Math.Max(2, active.Width & ~1);
         int newH = Math.Max(2, active.Height & ~1);
 
+        // 帧率不再按"目标 120"骗显示：上限取被控端这块屏<b>实际刷新率</b>。
+        if (active.Hz > 0) _remoteHz = active.Hz;
+
+        // 系统缩放同样是"实读显示"，不是"我们能设多少"：只更新展示，绝不下发指令。
+        if (active.ScalePercent > 0)
+        {
+            _remoteScale = active.ScalePercent;
+            SelectScaleItem(active.ScalePercent, silent: true);
+        }
+
         RefreshOutputModeLabels(newW, newH);
 
         if (newW == _nativeWidth && newH == _nativeHeight) return;
@@ -3671,6 +4252,28 @@ public sealed partial class MainWindow : Window, IVideoSurface
         //   跟随当前显示屏（W×H）   → 发本机屏尺寸，让被控端按这个尺寸建超级屏（可大于被控端原生）；
         //   其他分辨率（W×H）       → 发档位表里的尺寸。
         _prevOutputMode = mode;
+
+        // 选了非原生档（其他分辨率 / 跟随当前显示屏）就自动走超级屏，不用用户先手动勾"关闭屏幕"；
+        // 切回跟随被控端（原生）再自动收回开关、还原物理屏。开关状态全部用 _syncingDisplayOff 包住，
+        // 不触发它自己的回发逻辑；实际超级屏/物理屏由下面的 SendDisplayMode 指令落地。
+        var (reqW, reqH) = RequestedOutputSize();
+        bool needSuper = OutputPolicy.NeedsSuperScreen((int)mode, reqW, reqH, _nativeWidth, _nativeHeight);
+        bool restorePhysical = OutputPolicy.RestorePhysical((int)mode);
+        _syncingDisplayOff = true;
+        if (needSuper)
+        {
+            if (_displayOffSwitch.IsChecked != true) _displayOffSwitch.IsChecked = true;
+            ShowToast("已自动切换到超级屏（原因：所选档非物理原生）");
+            ClientDiag.Cut($"自动进超级屏：请求 {reqW}×{reqH}，原生 {_nativeWidth}×{_nativeHeight}");
+        }
+        else if (restorePhysical)
+        {
+            if (_displayOffSwitch.IsChecked == true) _displayOffSwitch.IsChecked = false;
+            ShowToast("已自动还原物理屏");
+            ClientDiag.Cut("自动还原物理屏：切回跟随被控端（原生）档");
+        }
+        _syncingDisplayOff = false;
+
         if (_session is { IsConnected: true } && !_syncingOutputMode)
         {
             if (mode == OutputMode.Custom)
@@ -3703,8 +4306,34 @@ public sealed partial class MainWindow : Window, IVideoSurface
     /// </summary>
     private void SendDisplayMode(int width, int height, byte follow = 0)
     {
+        // 解码预算截断：被控端能编 8K，本机管线却吃不下（8K 一帧 BGRA 就 132MB，
+        // 实测解码端 0 fps、画面冻在旧帧、重同步无限涨）。超预算的档位按比例缩到 4K 以内再请求，
+        // 并在界面上如实说明——不静默改档，也不让用户对着一块死不动的画面。
+        if (width > 0 && height > 0 && (long)width * height > MaxDecodePixels)
+        {
+            double k = Math.Sqrt(MaxDecodePixels / ((double)width * height));
+            int cw = Math.Max(2, ((int)(width * k)) & ~1);
+            int ch = Math.Max(2, ((int)(height * k)) & ~1);
+            Log.Warn($"解码预算截断：请求 {width}×{height}（{width * (long)height / 1_000_000.0:F1} MP）"
+                     + $" 超出本机解码上限 {MaxDecodePixels / 1_000_000.0:F1} MP → 按 {cw}×{ch} 起流");
+            ShowToast($"这个档位本机解不动（{width}×{height}），已按 {cw}×{ch} 起流");
+            width = cw;
+            height = ch;
+        }
+
         _lastDisplayModeTicks = Environment.TickCount64;
         _pipelineSlowTicks = 0;
+        if (width > 0 && height > 0)
+        {
+            _modeSwitchWantW = width;
+            _modeSwitchWantH = height;
+            _modeSwitchBaseFrames = Interlocked.Read(ref _framesReceived);
+            _modeSwitchDeadline = Environment.TickCount64 + 10_000;
+        }
+        else
+        {
+            _modeSwitchDeadline = 0;
+        }
         _session?.SendDisplayMode(width, height, follow);
     }
 
@@ -3749,9 +4378,14 @@ public sealed partial class MainWindow : Window, IVideoSurface
         string tail = "";
         if (_nativeWidth > 0)
         {
-            var (encW, encH, _, _) = ResolveVideoSize();
+            // 编码尺寸取唯一事实源 ActualEncodeSize()（协商编码尺寸，非实测到达帧尺寸）。
+            var (encW, encH) = ActualEncodeSize();
             tail = $" · 编码 {encW} × {encH}";
         }
+
+        // 系统缩放是"被控端实读"，客户端不算、不猜、不改（用户口径：读，不要强制改）
+        if (_remoteScale > 0) tail += $" · 系统缩放 {_remoteScale}%（实读·只读）";
+        else tail += " · 系统缩放 未知";
 
         text.Text = head + tail;
 
@@ -3802,9 +4436,20 @@ public sealed partial class MainWindow : Window, IVideoSurface
             _statusBar.Visibility = Visibility.Collapsed;
             _sidebar.Visibility = Visibility.Collapsed;
             _stageBorder.Margin = new Thickness(0);
+
+            // 宿主底色压成纯黑：Image 是 Stretch=Uniform 等比居中，多出来的那一维由这块黑底对称补黑边，
+            // 不允许露出深灰/白底形成空条。
+            _stageBorder.Background = FullscreenBlackBrush;
+            _stage.Background = FullscreenBlackBrush;
+
             ResizeMode = ResizeMode.NoResize;
             WindowState = WindowState.Normal;
             WindowState = WindowState.Maximized;
+
+            // 全屏瞬间画面区域尺寸变了，不能等 SizeChanged 那条 12%/1.5s 防抖闸门再重排——
+            // 否则画面会停在小尺寸帧被放大上屏，看着又糊又卡。布局走完后强制按新画面区域重算一次。
+            Dispatcher.BeginInvoke(new Action(() => ApplyVideoSize(force: true)),
+                System.Windows.Threading.DispatcherPriority.Loaded);
         }
         else
         {
@@ -3815,11 +4460,83 @@ public sealed partial class MainWindow : Window, IVideoSurface
             _statusBar.Visibility = Visibility.Visible;
             _sidebar.Visibility = _sidebarVisible ? Visibility.Visible : Visibility.Collapsed;
             _stageBorder.Margin = new Thickness(12);
+
+            // 还原宿主底色与舞台透明背景
+            _stageBorder.Background = StageBorderDefaultBrush;
+            _stage.Background = System.Windows.Media.Brushes.Transparent;
+
+            Dispatcher.BeginInvoke(new Action(() => ApplyVideoSize(force: true)),
+                System.Windows.Threading.DispatcherPriority.Loaded);
         }
 
     }
 
     // ─────────────────────────── 系统控制 ───────────────────────────
+
+    /// <summary>
+    /// 进入相对模式的指针锁定：用 ClipCursor 把系统指针钉在画面区域内，并按是否自绘光标隐藏系统光标。
+    /// 为什么要钉住：旧实现只 CaptureMouse + 藏光标，本地指针撞到屏幕边缘就被系统夹住，
+    /// Raw Input 增量随之丢失，手感就是"转不过去 / 越转越偏"。钉在区域内指针永不撞边，
+    /// 增量始终由 Raw Input 提供。
+    /// </summary>
+    private void EnterRelativeLock()
+    {
+        try
+        {
+            if (_stage.ActualWidth >= 2 && _stage.ActualHeight >= 2)
+            {
+                // 舞台四角的屏幕坐标 → ClipCursor 的裁剪矩形（指针被限制在这个矩形内）
+                var tl = _stage.PointToScreen(new Point(0, 0));
+                var br = _stage.PointToScreen(new Point(_stage.ActualWidth, _stage.ActualHeight));
+                var rect = new RECT
+                {
+                    Left = (int)Math.Round(tl.X),
+                    Top = (int)Math.Round(tl.Y),
+                    Right = (int)Math.Round(br.X),
+                    Bottom = (int)Math.Round(br.Y),
+                };
+                ClipCursor(ref rect);
+                _cursorClipped = true;
+            }
+        }
+        catch
+        {
+            // 窗口最小化 / 正在关闭时坐标换算会抛，按未锁定处理，退出路径再兜底解一次
+            _cursorClipped = false;
+        }
+
+        _stage.CaptureMouse();
+
+        // 光标隐藏只作用于舞台、只在"光标由我们画"时藏；老被控端还在画面里画光标，
+        // 藏了就两头都看不见。不用全局 ShowCursor(false) 把侧栏指针也藏掉。
+        bool ownsCursor = _selfDrawnCursor;
+        _stage.Cursor = ownsCursor ? Cursors.None : Cursors.Arrow;
+        if (ownsCursor && !_cursorHidden)
+        {
+            ShowCursor(false);
+            _cursorHidden = true;
+        }
+    }
+
+    /// <summary>
+    /// 退出相对模式的指针锁定：ClipCursor(null) 解除裁剪、恢复系统光标与鼠标捕获。
+    /// 退出相对模式 / 失焦 / 断线 / 关窗都必须走这里，不许把用户指针留在钉住状态。
+    /// </summary>
+    private void ExitRelativeLock()
+    {
+        if (_cursorClipped)
+        {
+            try { ClipCursor(IntPtr.Zero); } catch { /* 兜底：解除失败也不能留着裁剪 */ }
+            _cursorClipped = false;
+        }
+        _stage.ReleaseMouseCapture();
+        if (_cursorHidden)
+        {
+            ShowCursor(true);
+            _cursorHidden = false;
+        }
+        _stage.Cursor = Cursors.Arrow;
+    }
 
     private void ApplyRelativeMouse()
     {
@@ -3829,20 +4546,17 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _rawDy = 0;
         _movePending = false;
 
-        // 本地指针只在"光标由我们画"时藏起来，而且只作用于舞台，不再全局 ShowCursor(false)：
-        // 全局隐藏会让鼠标一进窗口就消失，连点侧栏都找不到指针。
-        bool ownsCursor = _relativeMouse && _selfDrawnCursor;
-        _stage.Cursor = ownsCursor ? Cursors.None : Cursors.Arrow;
-
         if (_relativeMouse)
         {
-            _stage.CaptureMouse();
+            // 进入相对模式：ClipCursor 钉住指针 + 隐藏系统光标（见 EnterRelativeLock）
+            EnterRelativeLock();
             _lastMousePoint = new Point(_stage.ActualWidth / 2, _stage.ActualHeight / 2);
-            if (ownsCursor) RecenterLocalCursor();
+            if (_selfDrawnCursor) RecenterLocalCursor();
         }
         else
         {
-            _stage.ReleaseMouseCapture();
+            // 退出：必须解开指针锁定、恢复光标，不许把用户指针留在钉住状态
+            ExitRelativeLock();
             // 绝对模式：落点由本地指针决定，本地指针自己就是最准的指示器，不再叠自绘
             _remoteCursor.Visibility = Visibility.Collapsed;
         }
@@ -4026,11 +4740,41 @@ public sealed partial class MainWindow : Window, IVideoSurface
             return;
         }
 
+        // 降级也算"画面尺寸真的变了"：必须按新尺寸重新对齐解码器，否则会先放完旧尺寸的积压帧，
+        // 看起来就是"切完卡一下"，和用户报的卡顿是同一现象。
+        if (!ack.Ok && ack.Action == ControlAction.DisplayMode)
+        {
+            Log.Warn($"改分辨率未生效：{ack.Detail}");
+            // 与成功分支口径对齐：先丢本地排队包、催一个 IDR，再让管线重对齐；session 空则跳过。
+            var backlogSession = _session;
+            if (backlogSession != null)
+            {
+                backlogSession.FlushVideoQueue();
+                backlogSession.RequestKeyframe();
+            }
+            _pipeline?.ForceResync();
+
+            // 被控端已把拓扑退回物理屏（Detail 含"恢复原拓扑"）：界面开关跟着收回，别让界面还亮着超级屏。
+            // 回执完整原因原样带进 toast，不许静默。
+            bool rolledBack = ack.Detail.Contains("恢复原拓扑", StringComparison.Ordinal);
+            if (rolledBack)
+            {
+                _syncingDisplayOff = true;
+                if (_displayOffSwitch.IsChecked == true) _displayOffSwitch.IsChecked = false;
+                _syncingDisplayOff = false;
+                ClientDiag.Cut($"分辨率请求被回滚，已还原物理屏：{ack.Detail}");
+            }
+            ShowToast($"分辨率没切过去：{ack.Detail}");
+            return;
+        }
+
         // 系统缩放的回执：把回执里描述的结果播报出来（用户要知道"要不要重新登录才生效"）
         if (ack.Action == ControlAction.DisplayScale)
         {
-            Log.Info($"系统缩放回执：{ack.Detail}");
-            ShowToast(ack.Ok ? ack.Detail : $"失败：{ack.Detail}");
+            // 只读口径：被控端会拒绝这类"设缩放"的指令并说明去哪改。这里如实弹出，不改下拉、不假装成功。
+            Log.Info($"系统缩放回执（只读）：{ack.Detail}");
+            ShowToast(ack.Ok ? ack.Detail : $"系统缩放只读：{ack.Detail}");
+            SelectScaleItem(_remoteScale > 0 ? _remoteScale : 100, silent: true);
             return;
         }
 
@@ -4113,6 +4857,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
                     session.FlushVideoQueue();
                     session.RequestKeyframe();
                     Log.Warn($"[视频自愈] 本机：{idleMs}ms 无新帧（链路仍在线），已丢弃积压并重开解码器");
+                    // 本机解码器卡住/出僵属于撕裂/花屏类重建：记一次 Tear，再记一条解码重建骨架行
+                    ClientDiag.Tear($"本机解码器卡住，{idleMs}ms 无新帧，重开解码器");
+                    ClientDiag.Cut("解码重建：原因=本机自愈重开解码器 已喂帧=N/A 出帧=N/A argv=N/A");
                 }
             }
 
@@ -4132,6 +4879,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         {
             _stallStage = 1;
             Log.Warn($"画面已 {idleMs} ms 没有新帧，让被控端重建视频管线");
+            ClientDiag.Cut($"解码重建：原因=被控端管线重建（{idleMs}ms 无新帧） 已喂帧=N/A 出帧=N/A argv=N/A");
             session.SendControl(ControlAction.RestartVideo);
 
             // 断流最常见的原因不是我们这边坏了：被控端弹了 UAC 授权框（Windows 安全桌面）、
@@ -4232,10 +4980,13 @@ public sealed partial class MainWindow : Window, IVideoSurface
                 {
                     healSession.FlushVideoQueue();
                     healSession.RequestKeyframe();
+                    ClientDiag.Tear($"延迟积压 {_videoLatencyMs}ms，本地丢弃积压并重开解码器");
+                    ClientDiag.Cut("解码重建：原因=积压自愈重开解码器 已喂帧=N/A 出帧=N/A argv=N/A");
                 }
                 else
                 {
                     healSession.SendControl(ControlAction.RestartVideo);
+                    ClientDiag.Cut("解码重建：原因=被控端管线重建（积压自愈） 已喂帧=N/A 出帧=N/A argv=N/A");
                 }
             }
         }
@@ -4246,6 +4997,11 @@ public sealed partial class MainWindow : Window, IVideoSurface
         if (Environment.GetEnvironmentVariable("LR_NOADAPT") == "1") return;
         if (_autoQualitySwitch.IsChecked != true) return;
         if (Environment.TickCount64 - _lastQualityChange < 6000) return;
+
+        // 改分辨率后的头十几秒画面本来就会抖（被控端重建编码器 + 补关键帧 + 本机重建解码器），
+        // 这段延迟峰值不能算"链路变差"。实测 1080p 一进去就被从 60 降到 50，
+        // 然后要再等 15 秒兜底自愈才爬回来，用户看到的就是"切个分辨率帧率莫名掉了"。
+        if (Environment.TickCount64 - _lastDisplayModeTicks < 12_000) return;
 
         long latency = session.LatencyMs;
         if (latency < 0) return;
@@ -4684,7 +5440,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
     }
 
     /// <summary>刷新画面上的叠层信息（Moonlight 那套：时长 / 协议 / 帧率 / 码率 / 延迟 / 帧耗时 / 丢包 / 分辨率）。</summary>
-    private void UpdateOverlay(int rttMs, int videoLatency, int netLatency, int kbps, long presented, int resolutionP)
+    private void UpdateOverlay(int rttMs, int videoLatency, int netLatency, int kbps, long presented, int resolutionP, bool videoStale = false)
     {
         if (_infoOverlay.Visibility != Visibility.Visible) return;
 
@@ -4698,7 +5454,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
         int net = netLatency >= 0 ? netLatency : rttMs;
         _ovLatency.Text = net >= 0 ? $"{net} ms" : "— ms";
-        _ovFrame.Text = videoLatency >= 0 ? $"{videoLatency} ms" : "— ms";
+        _ovFrame.Text = videoLatency < 0
+            ? "— ms"
+            : videoStale ? $"{videoLatency} ms（陈旧）" : $"{videoLatency} ms";
 
         double loss = _inputEchoSeq > 0 ? _inputDropped * 100.0 / _inputEchoSeq : 0;
         _ovLoss.Text = $"{loss:F1}%";
@@ -4748,17 +5506,47 @@ public sealed partial class MainWindow : Window, IVideoSurface
         long presented = (long)Math.Round(_fpsShow);
         int kbps = session.SampleBitrateKbps();
         long latency = session.LatencyMs;
+        long kfReq = _pipeline?.KeyframeRequested ?? 0;
+        long kfRcv = _pipeline?.KeyframeReceived ?? 0;
 
-        string resolution = $"{_nativeWidth}×{_nativeHeight}";
-        if (_encodeWidth > 0 && _encodeWidth != _nativeWidth)
+        // 状态栏尺寸：原生尺寸 + 协商编码尺寸（编码取唯一事实源 ActualEncodeSize()；
+        // 该值为协商编码尺寸，无 SPS 实测回传，渲染面在 _videoWidth/_videoHeight）。
+        var (actualW, actualH) = ActualEncodeSize();
+        string resolution = $"原生 {_nativeWidth}×{_nativeHeight}";
+        if (actualW > 0 && (actualW != _nativeWidth || actualH != _nativeHeight))
         {
-            resolution += $" → {_encodeWidth}×{_encodeHeight}";
+            resolution += $" → {actualW}×{actualH}";
         }
 
         _resolutionText.Text = resolution;
-        int videoLatency = Environment.TickCount64 - Interlocked.Read(ref _frameArriveTicks) > 400
-            ? -1
-            : _videoLatencyMs;
+
+        // 切档看门狗：发了新分辨率 6 秒还出不来画面（解码吃不下/被控端拒绝了这一档），
+        // 就退回被控端原生。宁可让用户看到"这一档没成、回到原样"，也不能把他冻在一块旧画面上。
+        if (_modeSwitchDeadline > 0)
+        {
+            long gotFrames = frames - _modeSwitchBaseFrames;
+            bool sizeMatched = actualW == _modeSwitchWantW && actualH == _modeSwitchWantH;
+            if ((sizeMatched && gotFrames >= 3) || gotFrames >= 15)
+            {
+                _modeSwitchDeadline = 0;
+                Log.Info($"切档确认：{actualW}×{actualH} 已出画面（{gotFrames} 帧）");
+            }
+            else if (nowTicks > _modeSwitchDeadline)
+            {
+                _modeSwitchDeadline = 0;
+                Log.Warn($"切档没出画面：请求 {_modeSwitchWantW}×{_modeSwitchWantH}，实际编码 {actualW}×{actualH}，"
+                         + $"10 秒只解出 {gotFrames} 帧 → 退回被控端原生");
+                ShowToast("这一档没出画面，已退回被控端原生");
+                if (_outputBox.Items.Count > 1) _outputBox.SelectedIndex = 1;
+            }
+        }
+        // 延迟显示判定走纯策略 LatencyDisplay：Unknown 无可信值（→ -1，文案「— ms」）；Stale 保留旧值并标陈旧；Live 正常显示。
+        // 注意：自适应/看门狗那条 liveLatency 截断口径在 :4667 一带，保持原样，不复用这里的判定。
+        long frameAge = Environment.TickCount64 - Interlocked.Read(ref _frameArriveTicks);
+        var latencyDecision = LatencyDisplay.Decide(
+            _videoLatencyMs, (int)Math.Clamp(frameAge, 0, int.MaxValue), _clockAligned);
+        int videoLatency = latencyDecision.Value ?? -1;
+        bool videoStale = latencyDecision.State == LatencyState.Stale;
 
         // 每 5 秒落一条常规统计：帧率、写图耗时一次看全，省得来回猜是网络慢还是本机画不动
         if (Environment.TickCount64 - _lastStatsLog > 5000)
@@ -4766,9 +5554,16 @@ public sealed partial class MainWindow : Window, IVideoSurface
             _lastStatsLog = Environment.TickCount64;
             // 收包与解码/显示同为速率口径（个/s）；被控采集/编码 μs 在不可测路径上为 0（见被控端心跳标注）。
             Log.Info($"画面统计：收包 {_packetRate:F0} 个/s，解码 {_fpsRecv:F1} fps，显示 {_fpsShow:F1} fps，节拍 {_tickRate:F0}/s，目标 {_targetFps} fps，" +
-                     $"写图 {_renderCostMs} ms，上屏排队 {_paintWaitMs} ms，画面 {videoLatency} ms，RTT {latency} ms，" +
-                     $"编码 {_encodeWidth}×{_encodeHeight}，被控采集 {_remoteCaptureUs} μs，被控编码 {_remoteEncodeUs} μs，在途 {_remoteQueued} 帧，" +
-                     $"丢帧 {session.TakeDroppedOldest()}+{session.TakeDroppedResync()}(挤/等) 迟到 {_pipeline?.TakeDroppedLate() ?? 0}，" +
+                     $"写图 {_renderCostMs} ms，上屏排队 {_paintWaitMs} ms，画面 {videoLatency} ms({latencyDecision.State})，RTT {latency} ms，" +
+                     $"编码 {actualW}×{actualH}，原生 {_nativeWidth}×{_nativeHeight}，" +
+                     $"被控采集 {_remoteCaptureUs} μs，被控编码 {_remoteEncodeUs} μs，在途 {_remoteQueued} 帧，" +
+                     $"丢帧 {session.TakeDroppedOldest()}+{session.TakeDroppedResync()}(挤/等) 重同步 {_pipeline?.TakeDroppedLate() ?? 0}，" +
+                     // 重复pts 现在只说明"同毫秒两帧"（TickCount64 分辨率只有 ~15.6ms），
+                     // 这类帧以前被丢掉导致花屏，现在照常送解码，计数留着做证据。
+                     $"重复pts={_pipeline?.DroppedDupPtsSnapshot ?? 0}，" +
+                     $"POC={_pipeline?.MissingRefSnapshot ?? 0}，" +
+                     $"DTS={_pipeline?.DtsSnapshot ?? 0}，" +
+                     $"关键帧=请求{kfReq}/收到{kfRcv}，" +
                      $"GC2 {GC.CollectionCount(2)} / 暂停 {GC.GetTotalPauseDuration().TotalMilliseconds:N0}ms");
 
             // 分段行单独一条：不改上面这条的字段顺序，run-bench 的既有正则不受影响。
@@ -4786,7 +5581,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
         }
         int netLatency = _netLatencyMs;
         string latencyText = latency < 0 ? "RTT —" : $"RTT {latency} ms";
-        if (videoLatency >= 0) latencyText += $" · 画面 {videoLatency} ms";
+        if (videoLatency >= 0)
+            latencyText += videoStale ? $" · 画面 {videoLatency} ms（陈旧）" : $" · 画面 {videoLatency} ms";
 
         int inputLatency = _inputLatencyMs;
         if (inputLatency >= 0)
@@ -4821,7 +5617,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         double mbPerMin = kbps / 8.0 / 1024.0 * 60.0;
         _trafficText.Text = mbPerMin < 0.1 ? "—" : $"{mbPerMin:F0} MB/分钟";
         _trafficHint.Text = _nativeWidth > 0
-            ? $"{_encodeWidth}×{_encodeHeight} · {_targetFps} fps · {CodecLabel()}" +
+            ? $"{actualW}×{actualH} · {_targetFps} fps · {CodecLabel()}" +
               (EffectiveTrueColor() ? " 4:4:4" : " 4:2:0") +
               "｜局域网内不计费，走公网/热点时按这个数估算"
             : "按当前画质与分辨率实测：一分钟大约吃掉多少流量";
@@ -4832,8 +5628,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
             ? "当前焦点在本机输入框，按键不会发给远端（点一下画面即可接管）"
             : $"上一次按键状态：{_kbLastState}";
 
-        int overlayHeight = _encodeHeight > 0 ? _encodeHeight : _nativeHeight;
-        UpdateOverlay((int)latency, videoLatency, netLatency, kbps, presented, overlayHeight);
+        // 分辨率药丸（xxxP）由协商编码尺寸的高度派生，与状态栏/侧栏/流量提示同一个事实源
+        int overlayHeight = actualH > 0 ? actualH : _nativeHeight;
+        UpdateOverlay((int)latency, videoLatency, netLatency, kbps, presented, overlayHeight, videoStale);
 
         _latencyText.Foreground = videoLatency > 220 || latency > 180
             ? new SolidColorBrush(Color.FromRgb(255, 93, 93))
@@ -4841,7 +5638,11 @@ public sealed partial class MainWindow : Window, IVideoSurface
                 ? new SolidColorBrush(Color.FromRgb(240, 180, 41))
                 : new SolidColorBrush(Color.FromRgb(183, 194, 212));
 
-        _qualityText.Text = $"目标 {_targetFps} fps · 当前 {_currentFps} fps · " +
+        // 帧率显示"实际"：目标档 / 被控端屏实际刷新率 / 我们真跑出来的值，三者分开列出来，
+        // 不再用"目标 120"冒充"正在跑 120"。「实际」取实测上屏帧率 _fpsShow（未连接/无帧时为 0），
+        // 档位变量 _currentFps 只保留给自适应升降档，展示侧不再读它。
+        var hzText = _remoteHz > 0 ? $"屏刷新 {_remoteHz}Hz" : "屏刷新 未知";
+        _qualityText.Text = $"目标 {_targetFps} fps · {hzText} · 实际 {Math.Round(_fpsShow)} fps · " +
                             $"{(_autoQualitySwitch.IsChecked == true ? "自适应开启" : "自适应关闭")} · " +
                             $"{CodecLabel()}";
     }

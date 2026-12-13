@@ -49,56 +49,29 @@ public static class RenderSizePolicy
     {
         if (nativeW <= 0 || nativeH <= 0) return (0, 0, 0, 0);
 
-        int baseW;
-        int baseH;
-
-        switch (mode)
-        {
-            case OutputSizeMode.ClientScreen:
-                {
-                    // 「跟随当前显示屏（3440×1440）」的语义是"按我本机这块屏的尺寸建超级屏"，
-                    // 所以编码基线就是本机屏像素本身。
-                    //
-                    // 旧实现用的是 contain-fit：fit = min(本机屏/原生)，再乘以原生尺寸。
-                    // 现场就是被这条坑掉的——被控端原生 2560×1600、本机屏 3440×1440：
-                    //   fit = min(3440/2560, 1440/1600) = 0.9 → 编码 2304×1440（= 2560×1600 × 0.9）。
-                    // 于是界面下拉写着「跟随当前显示屏 3440×1440」、状态栏写「2560×1600 → 2304×1440」、
-                    // 被控端真实传 2304×1440，三处数字互相打架，用户看到的就是"选了 3440×1440 画面没变化"。
-                    // 现在基线直接取本机屏；上限仍由 MaxEncodeWidth（3840）兜住，超上限才等比收，
-                    // 且收下来的结果会由被控端以「端侧缩放编码」如实写进日志，不静默。
-                    baseW = clientScreenW > 0 ? clientScreenW : nativeW;
-                    baseH = clientScreenH > 0 ? clientScreenH : nativeH;
-                    break;
-                }
-
-            case OutputSizeMode.Native:
-            case OutputSizeMode.Custom:
-            default:
-                baseW = Math.Max(320, nativeW);
-                baseH = Math.Max(180, nativeH);
-                break;
-        }
+        // ── 口径重写（2026-12-13）───────────────────────────────────────────
+        // 用户原话：改分辨率 = 真实改变被控端显示模式，绝不是编码端 scale；编码尺寸必须恒等于
+        // 虚拟屏实际像素（3440×1440 就必须 encode 3440×1440）。
+        // 所以这里 encode 一律取"被控端当前这块屏的实际像素"（nativeW/nativeH 来自被控端实测枚举，
+        // 由 DisplayInfo 回传），<b>不再乘百分比、不再卡 3840 上限、不再按本机屏 contain-fit</b>。
+        // 百分比（缩放）只作用在"本机渲染多少个像素"上——那只是本地显示，不算改分辨率。
+        int encW = Even(Math.Max(320, nativeW));
+        int encH = Even(Math.Max(180, nativeH));
 
         int pct = Math.Clamp(scalePercent, 25, 200);
-        int encW = Even(Math.Max(160, (int)Math.Round(baseW * pct / 100.0)));
-        int encH = Even(Math.Max(90, (int)Math.Round(baseH * pct / 100.0)));
+        int renW = Even(Math.Max(160, (int)Math.Round(encW * pct / 100.0)));
+        int renH = Even(Math.Max(90, (int)Math.Round(encH * pct / 100.0)));
 
-        if (encW > MaxEncodeWidth)
-        {
-            encH = Even((int)Math.Round(encH * (MaxEncodeWidth / (double)encW)));
-            encW = Even(MaxEncodeWidth);
-        }
-
-        int renW = encW;
-        int renH = encH;
         int maxRender = maxRenderWidth >= 640 ? maxRenderWidth : DefaultMaxRenderWidth;
-
         if (renW > maxRender)
         {
             renH = Even((int)Math.Round(renH * (maxRender / (double)renW)));
             renW = Even(maxRender);
         }
 
+        _ = mode;
+        _ = clientScreenW;
+        _ = clientScreenH;
         return (encW, encH, Math.Max(160, renW), Math.Max(90, renH));
     }
 

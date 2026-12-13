@@ -1,6 +1,9 @@
 using LanRemote.Shared;
+using LanRemote.Shared.Audio;
 using LanRemote.Shared.Roles;
 using LanRemote.Shared.Video;
+using LanRemote.Shared.Net;
+using LanRemote.Shared.Diag;
 using LanRemote.UnitTests;
 
 // 纯策略单元测试：不引第三方框架（构建机可能没外网），退出码 = 失败数。
@@ -83,31 +86,33 @@ Check("原生：编码宽 = 3440", native.EncW == 3440, native.EncW.ToString());
 Check("原生：渲染宽被压到 2560", native.RenW == 2560, native.RenW.ToString());
 Check("原生：渲染等比不失真", Math.Abs(native.RenH - 1072) <= 2, native.RenH.ToString());
 
-// 契约 2（P1-E 改写）：允许放大。「跟随当前显示屏（W×H）」的语义是"按我这个尺寸建超级屏"，
-// 被控端原生更小时必须给足像素，否则就是"先缩再放大"两次重采样，文字必然发虚。
-var upscaleCase = RenderSizePolicy.Resolve(1280, 720, OutputSizeMode.ClientScreen, 100, 3840, 2160);
-Check("跟随当前显示屏允许放大（1280→3840）", upscaleCase.EncW == 3840 && upscaleCase.EncH == 2160,
-    $"{upscaleCase.EncW}x{upscaleCase.EncH}");
+// 契约 2（2026-12-13 口径重写）：编码尺寸恒等于被控端屏的实际像素——
+// 不管用户选的是「跟随当前显示屏」还是「其他分辨率」，encode 都只跟 nativeW/nativeH 走，
+// 不再按本机屏 contain-fit、不再乘百分比、不再卡 3840。百分比只影响本机渲染像素。
+var upscaleCase = RenderSizePolicy.Resolve(3440, 1440, OutputSizeMode.ClientScreen, 100, 3840, 2160);
+Check("编码尺寸只认被控端实际像素（本机屏更大也不放大编码）",
+    upscaleCase.EncW == 3440 && upscaleCase.EncH == 1440, $"{upscaleCase.EncW}x{upscaleCase.EncH}");
 
-// 契约 2b：放大也不许突破编码上限（3840），5K/8K 档只能收到上限，靠被控端降级链兜底。
-var upscaleCap = RenderSizePolicy.Resolve(2560, 1440, OutputSizeMode.ClientScreen, 100, 5120, 2880);
-Check("放大档封顶 MaxEncodeWidth", upscaleCap.EncW == RenderSizePolicy.MaxEncodeWidth, upscaleCap.EncW.ToString());
+var upscaleCap = RenderSizePolicy.Resolve(5120, 2880, OutputSizeMode.Custom, 100, 0, 0);
+Check("5K 档编码原样 5120×2880（不再被 3840 上限缩掉）",
+    upscaleCap.EncW == 5120 && upscaleCap.EncH == 2880, $"{upscaleCap.EncW}x{upscaleCap.EncH}");
 
-// 契约 3：本机屏比被控端小时按屏走（3440 宽 → 2560 视觉上限内的等比结果）。
-var fitScreen = RenderSizePolicy.Resolve(3840, 2160, OutputSizeMode.ClientScreen, 100, 2560, 1440);
-Check("ClientScreen：3840 → 2560 等比", fitScreen.EncW == 2560 && Math.Abs(fitScreen.EncH - 1440) <= 2,
-    $"{fitScreen.EncW}x{fitScreen.EncH}");
+var fitScreen = RenderSizePolicy.Resolve(2560, 1600, OutputSizeMode.ClientScreen, 100, 3440, 1440);
+Check("本机屏 3440×1440 + 被控端 2560×1600 → 编码仍是 2560×1600（不再是 2304×1440）",
+    fitScreen.EncW == 2560 && fitScreen.EncH == 1600, $"{fitScreen.EncW}x{fitScreen.EncH}");
 
 // 契约 4：宽高必须偶数（4:2:0 编码器的硬要求，奇数会直接起不来）。
 var odd = RenderSizePolicy.Resolve(3441, 1441, OutputSizeMode.Native, 100, 0, 0);
 Check("奇数输入被抹成偶数", odd.EncW % 2 == 0 && odd.EncH % 2 == 0 && odd.RenW % 2 == 0 && odd.RenH % 2 == 0,
     $"{odd.EncW}x{odd.EncH} / {odd.RenW}x{odd.RenH}");
 
-// 契约 5：编码上限 3840 不被突破；百分比缩放生效。
+// 契约 5：百分比只缩"本机渲染"，编码尺寸一个字都不许动。
 var wide = RenderSizePolicy.Resolve(5120, 2880, OutputSizeMode.Native, 100, 0, 0);
-Check("超宽屏编码宽封顶 3840", wide.EncW == 3840, wide.EncW.ToString());
+Check("超宽屏编码宽不被缩（5120 原样）", wide.EncW == 5120, wide.EncW.ToString());
 var half = RenderSizePolicy.Resolve(1920, 1080, OutputSizeMode.Native, 50, 0, 0);
-Check("50% 缩放得到 960x540", half.EncW == 960 && half.EncH == 540, $"{half.EncW}x{half.EncH}");
+Check("50% 只缩渲染：编码仍 1920×1080、渲染 960×540",
+    half.EncW == 1920 && half.EncH == 1080 && half.RenW == 960 && half.RenH == 540,
+    $"enc {half.EncW}x{half.EncH} / ren {half.RenW}x{half.RenH}");
 
 // 契约 6：非法输入必须返回 0（调用方据此跳过启动，而不是拿 0 尺寸去开编码器）。
 var invalid = RenderSizePolicy.Resolve(0, 0, OutputSizeMode.Native, 100, 0, 0);
@@ -195,6 +200,284 @@ var legacyParsed = HelloAckMessage.Parse(legacyAck.ToArray());
 Check("老格式 HelloAck 解析不崩", legacyParsed.Status == HelloStatus.Ok);
 Check("老格式 HelloAck 版本号为空", legacyParsed.AppVersion.Length == 0, legacyParsed.AppVersion);
 Check("老格式 HelloAck 没有控制端包", legacyParsed.ClientPackagePath.Length == 0);
+
+// ───────────────── 对齐字段尾追兼容（D2） ─────────────────
+// 新字段只在尾部追加：旧版本短 payload 必须仍能解析（不抛异常、HasClockAlignment=false），
+// 新版本往返时 ClockAligned/ClockOffsetMs/HasClockAlignment 回填一致。
+Console.WriteLine("HelloAck 时钟对齐字段");
+
+var alignedAck = new HelloAckMessage
+{
+    Status = HelloStatus.Ok,
+    HostName = "MENGYAN",
+    DeviceId = "abc",
+    BuildTicksUtc = 123,
+    AppVersion = VersionStamp.Version,
+    ClockAligned = true,
+    ClockOffsetMs = -37,
+};
+var alignedBack = HelloAckMessage.Parse(alignedAck.Serialize());
+Check("对齐标记 ClockAligned 往返一致", alignedBack.ClockAligned, alignedBack.ClockAligned.ToString());
+Check("对齐偏移 ClockOffsetMs 往返一致", alignedBack.ClockOffsetMs == -37, alignedBack.ClockOffsetMs.ToString());
+Check("带回对齐标记 HasClockAlignment=true", alignedBack.HasClockAlignment, alignedBack.HasClockAlignment.ToString());
+
+// 截掉尾部 5 字节（1 U8 对齐位 + 4 I32 偏移），模拟旧版本只写到 ScalePercent 的短 payload。
+var alignedBytes = alignedAck.Serialize();
+var legacyTailPayload = alignedBytes[..^5];
+HelloAckMessage legacyAlign;
+try
+{
+    legacyAlign = HelloAckMessage.Parse(legacyTailPayload);
+    Check("截断 payload 解析不抛异常", true);
+}
+catch (Exception ex)
+{
+    legacyAlign = new HelloAckMessage();
+    Check("截断 payload 解析不抛异常", false, ex.Message);
+}
+Check("截断 payload 缺省 HasClockAlignment=false", !legacyAlign.HasClockAlignment);
+Check("截断 payload 对齐位缺省 false", !legacyAlign.ClockAligned);
+Check("截断 payload 偏移缺省 0", legacyAlign.ClockOffsetMs == 0, legacyAlign.ClockOffsetMs.ToString());
+
+// ───────────────── 显示器记录旧线顺序兼容（紧急阻断修复） ─────────────────
+// 记录前缀严格保持旧顺序：I32 X, I32 Y, U16 W, U16 H, U8 Primary, Str Name；
+// Hz/ScalePercent/Dpi 走消息级并行尾段，旧短载荷解析三字段缺省 0，不得把 Name 长度前缀误读成 U16。
+Console.WriteLine("MonitorInfo 旧线顺序兼容");
+
+// ① 手工按旧布局写一条记录，Read 必须把几何/主/名字读对，三新字段缺省 0。
+var legacyMon = new SpanWriter(32);
+legacyMon.I32(-1920);
+legacyMon.I32(0);
+legacyMon.U16(1920);
+legacyMon.U16(1080);
+legacyMon.U8(1);
+legacyMon.Str("\\\\.\\DISPLAY1");
+var legacyMonReader = new SpanReader(legacyMon.ToArray());
+var legacyMonInfo = MonitorInfo.Read(ref legacyMonReader);
+Check("旧布局记录：几何/主显/名字读对",
+    legacyMonInfo.X == -1920 && legacyMonInfo.Y == 0 && legacyMonInfo.Width == 1920
+    && legacyMonInfo.Height == 1080 && legacyMonInfo.Primary && legacyMonInfo.Name == @"\\.\DISPLAY1",
+    $"{legacyMonInfo.Name} {legacyMonInfo.Width}x{legacyMonInfo.Height}");
+Check("旧布局记录：Hz/Scale/Dpi 缺省 0",
+    legacyMonInfo.Hz == 0 && legacyMonInfo.ScalePercent == 0 && legacyMonInfo.Dpi == 0);
+
+// ② 新布局往返：两台显示器，尾段按索引对齐，Hz/Scale/Dpi 不串屏。
+var rtMonitors = new List<MonitorInfo>
+{
+    new() { X = 0, Y = 0, Width = 2560, Height = 1600, Primary = true, Hz = 120, ScalePercent = 200, Dpi = 192, Name = @"\\.\DISPLAY1" },
+    new() { X = 2560, Y = 0, Width = 1920, Height = 1080, Primary = false, Hz = 60, ScalePercent = 100, Dpi = 96, Name = @"\\.\DISPLAY2" },
+};
+var rtAck = new HelloAckMessage { Status = HelloStatus.Ok, HostName = "MENGYAN", Monitors = rtMonitors };
+var rtAckBack = HelloAckMessage.Parse(rtAck.Serialize());
+Check("新布局往返：两台显示器数量一致", rtAckBack.Monitors.Count == 2, rtAckBack.Monitors.Count.ToString());
+if (rtAckBack.Monitors.Count == 2)
+{
+    var m1 = rtAckBack.Monitors[0];
+    var m2 = rtAckBack.Monitors[1];
+    Check("新布局往返：首台 Hz/Scale/Dpi 一致且不串屏",
+        m1.Hz == 120 && m1.ScalePercent == 200 && m1.Dpi == 192 && m1.Name == @"\\.\DISPLAY1",
+        $"{m1.Name} {m1.Hz}/{m1.ScalePercent}/{m1.Dpi}");
+    Check("新布局往返：次台 Hz/Scale/Dpi 一致且不串屏",
+        m2.Hz == 60 && m2.ScalePercent == 100 && m2.Dpi == 96 && m2.Name == @"\\.\DISPLAY2",
+        $"{m2.Name} {m2.Hz}/{m2.ScalePercent}/{m2.Dpi}");
+}
+
+// ③ 截掉尾段（count×6 字节）模拟旧被控端：解析不抛异常，三字段缺省 0，其余字段正确。
+var rtBytes = rtAck.Serialize();
+var tailLen = rtMonitors.Count * 6;
+HelloAckMessage strippedAck;
+try
+{
+    strippedAck = HelloAckMessage.Parse(rtBytes[..^tailLen]);
+    Check("截尾段 HelloAck 解析不抛异常", true);
+}
+catch (Exception ex)
+{
+    strippedAck = new HelloAckMessage();
+    Check("截尾段 HelloAck 解析不抛异常", false, ex.Message);
+}
+Check("截尾段：显示器数量与几何保留",
+    strippedAck.Monitors.Count == 2 && strippedAck.Monitors[0].Width == 2560 && strippedAck.Monitors[1].Name == @"\\.\DISPLAY2");
+Check("截尾段：Hz/Scale/Dpi 缺省 0",
+    strippedAck.Monitors.All(m => m.Hz == 0 && m.ScalePercent == 0 && m.Dpi == 0));
+
+// ④ DisplayInfoMessage 同口径：新往返一致；截尾段旧载荷三字段缺省 0。
+var diMsg = new DisplayInfoMessage { ActiveMonitor = 1, Monitors = rtMonitors };
+var diBack = DisplayInfoMessage.Parse(diMsg.Serialize());
+Check("DisplayInfo 往返：Hz/Scale/Dpi 一致",
+    diBack.Monitors.Count == 2 && diBack.Monitors[0].Hz == 120 && diBack.Monitors[1].Dpi == 96,
+    $"{diBack.Monitors.Count} 台");
+var diBytes = diMsg.Serialize();
+DisplayInfoMessage diStripped;
+try
+{
+    diStripped = DisplayInfoMessage.Parse(diBytes[..^tailLen]);
+    Check("DisplayInfo 截尾段解析不抛异常", true);
+}
+catch (Exception ex)
+{
+    diStripped = new DisplayInfoMessage();
+    Check("DisplayInfo 截尾段解析不抛异常", false, ex.Message);
+}
+Check("DisplayInfo 截尾段：三字段缺省 0",
+    diStripped.Monitors.All(m => m.Hz == 0 && m.ScalePercent == 0 && m.Dpi == 0));
+
+// ───────────────── 记录内 2 字节旧中间态双布局回退（紧急阻断第二轮） ─────────────────
+// 线上未提交中间态：Primary 与 Name 之间写过 2 字节记录内 Hz；新端必须能回退解析，不抛越界。
+Console.WriteLine("MonitorInfo 记录内 Hz 双布局回退");
+
+// ① 候选 A：记录内 U16 Hz=60 + Str Name。
+var legacyA = new SpanWriter(32);
+legacyA.I32(0);
+legacyA.I32(0);
+legacyA.U16(2560);
+legacyA.U16(1600);
+legacyA.U8(1);
+legacyA.U16(60);
+legacyA.Str(@"\\.\DISPLAY1");
+var legacyARead = new SpanReader(legacyA.ToArray());
+var legacyAInfo = MonitorInfo.Read(ref legacyARead);
+Check("旧中间态A：几何/主显/名字读对",
+    legacyAInfo.X == 0 && legacyAInfo.Y == 0 && legacyAInfo.Width == 2560 && legacyAInfo.Height == 1600
+    && legacyAInfo.Primary && legacyAInfo.Name == @"\\.\DISPLAY1",
+    legacyAInfo.Name);
+Check("旧中间态A：Hz=60、Scale/Dpi 缺省 0",
+    legacyAInfo.Hz == 60 && legacyAInfo.ScalePercent == 0 && legacyAInfo.Dpi == 0, legacyAInfo.Hz.ToString());
+
+// ② 候选 B：记录内 U8 Hz=60 + 保留 U8=00。
+var legacyB = new SpanWriter(32);
+legacyB.I32(0);
+legacyB.I32(0);
+legacyB.U16(1920);
+legacyB.U16(1080);
+legacyB.U8(0);
+legacyB.U8(60);
+legacyB.U8(00);
+legacyB.Str(@"\\.\DISPLAY2");
+var legacyBRead = new SpanReader(legacyB.ToArray());
+var legacyBInfo = MonitorInfo.Read(ref legacyBRead);
+Check("旧中间态B：Hz=首字节 60", legacyBInfo.Hz == 60 && legacyBInfo.Name == @"\\.\DISPLAY2", legacyBInfo.Hz.ToString());
+
+// ③ 候选 B 保留字节非 0：Hz 不得被第二字节放大。
+var legacyB2 = new SpanWriter(32);
+legacyB2.I32(0);
+legacyB2.I32(0);
+legacyB2.U16(1920);
+legacyB2.U16(1080);
+legacyB2.U8(0);
+legacyB2.U8(60);
+legacyB2.U8(0x07);
+legacyB2.Str(@"\\.\DISPLAY2");
+var legacyB2Read = new SpanReader(legacyB2.ToArray());
+var legacyB2Info = MonitorInfo.Read(ref legacyB2Read);
+Check("旧中间态B：非0保留字节不放大 Hz", legacyB2Info.Hz == 60 && legacyB2Info.Hz != 0x073C, legacyB2Info.Hz.ToString());
+
+// ④ 基线 114 字节口径手工构造 HelloAck（记录内 2 字节 Hz，尾段无并行尾段、无时钟对齐块）。
+var baselineAck = new SpanWriter(128);
+baselineAck.U8(0); // Status Ok
+baselineAck.U8(1); // Encrypted
+baselineAck.Str("MENGYAN");
+baselineAck.U8((byte)VideoCodec.H265);
+baselineAck.U8(0); // ActiveMonitor
+baselineAck.U8(60); // Fps
+baselineAck.U8(1); // count
+baselineAck.I32(0);
+baselineAck.I32(0);
+baselineAck.U16(2560);
+baselineAck.U16(1600);
+baselineAck.U8(1);
+baselineAck.U16(60);
+baselineAck.Str(@"\\.\DISPLAY1");
+baselineAck.Str(""); // Message
+baselineAck.U16(0x2BFF); // Capabilities
+baselineAck.Str("46c7f6bd-1234-4567-89ab-cdef000000f3"); // DeviceId
+baselineAck.I64(0); // BuildTicksUtc
+baselineAck.Str("1.1.11"); // AppVersion
+baselineAck.Str(""); // ClientPackagePath
+baselineAck.I64(0); // ClientPackageSize
+baselineAck.U16(200); // ScalePercent
+var baselineParsed = HelloAckMessage.Parse(baselineAck.ToArray());
+Check("基线报文：HostName/Codec/Fps 读对",
+    baselineParsed.HostName == "MENGYAN" && baselineParsed.Codec == VideoCodec.H265 && baselineParsed.Fps == 60,
+    $"{baselineParsed.HostName} {baselineParsed.Codec} {baselineParsed.Fps}");
+Check("基线报文：记录内 Hz=60、消息级 ScalePercent=200",
+    baselineParsed.Monitors.Count == 1 && baselineParsed.Monitors[0].Hz == 60
+    && baselineParsed.ScalePercent == 200 && baselineParsed.Monitors[0].Name == @"\\.\DISPLAY1",
+    $"{baselineParsed.Monitors[0].Hz}/{baselineParsed.ScalePercent}");
+Check("基线报文：时钟对齐缺省 false、并行尾段缺省 0",
+    !baselineParsed.HasClockAlignment && baselineParsed.Monitors[0].ScalePercent == 0 && baselineParsed.Monitors[0].Dpi == 0);
+
+// ⑤ 两台旧中间态记录：尾段缺省下按索引对齐，不串位。
+var twoLegacy = new SpanWriter(128);
+twoLegacy.U8(0);
+twoLegacy.U8(1);
+twoLegacy.Str("MENGYAN");
+twoLegacy.U8((byte)VideoCodec.H265);
+twoLegacy.U8(0);
+twoLegacy.U8(60);
+twoLegacy.U8(2);
+twoLegacy.I32(0); twoLegacy.I32(0); twoLegacy.U16(2560); twoLegacy.U16(1600); twoLegacy.U8(1); twoLegacy.U16(60); twoLegacy.Str(@"\\.\DISPLAY1");
+twoLegacy.I32(2560); twoLegacy.I32(0); twoLegacy.U16(1920); twoLegacy.U16(1080); twoLegacy.U8(0); twoLegacy.U16(144); twoLegacy.Str(@"\\.\DISPLAY2");
+twoLegacy.Str("");
+var twoLegacyParsed = HelloAckMessage.Parse(twoLegacy.ToArray());
+Check("两台旧记录：数量与索引对齐",
+    twoLegacyParsed.Monitors.Count == 2
+    && twoLegacyParsed.Monitors[0].Name == @"\\.\DISPLAY1" && twoLegacyParsed.Monitors[0].Hz == 60
+    && twoLegacyParsed.Monitors[1].Name == @"\\.\DISPLAY2" && twoLegacyParsed.Monitors[1].Hz == 144,
+    $"{twoLegacyParsed.Monitors.Count} 台");
+
+// ⑥ DisplayInfo 旧中间态记录回退。
+var legacyDi = new SpanWriter(64);
+legacyDi.U8(1); // ActiveMonitor
+legacyDi.U8(1); // count
+legacyDi.I32(0); legacyDi.I32(0); legacyDi.U16(2560); legacyDi.U16(1600); legacyDi.U8(1); legacyDi.U16(60); legacyDi.Str(@"\\.\DISPLAY1");
+var legacyDiParsed = DisplayInfoMessage.Parse(legacyDi.ToArray());
+Check("DisplayInfo 旧中间态：记录几何/名字/Hz 正确",
+    legacyDiParsed.ActiveMonitor == 1 && legacyDiParsed.Monitors.Count == 1
+    && legacyDiParsed.Monitors[0].Name == @"\\.\DISPLAY1" && legacyDiParsed.Monitors[0].Hz == 60,
+    legacyDiParsed.Monitors[0].Name);
+
+// ⑦ 坏数据回退：直读与回退都不合法 → 抛既有 ProtocolException，窥探阶段不越界抛。
+void AssertThrowsProtocolException(byte[] payload, string label)
+{
+    try
+    {
+        var probe = new SpanReader(payload);
+        MonitorInfo.Read(ref probe);
+        Check(label, false, "未抛异常");
+    }
+    catch (ProtocolException)
+    {
+        Check(label, true);
+    }
+    catch (Exception ex)
+    {
+        Check(label, false, ex.GetType().Name);
+    }
+}
+
+// 长度前缀越界（65535），回退后仍无合法 Name。
+var badOverflow = new SpanWriter(16);
+badOverflow.I32(0); badOverflow.I32(0); badOverflow.U16(2560); badOverflow.U16(1600); badOverflow.U8(1);
+badOverflow.U16(0xFFFF);
+AssertThrowsProtocolException(badOverflow.ToArray(), "坏数据：长度越界回退后抛协议异常");
+
+// 名字字节含 NUL/控制字符，不可打印。
+var badPrintable = new SpanWriter(16);
+badPrintable.I32(0); badPrintable.I32(0); badPrintable.U16(2560); badPrintable.U16(1600); badPrintable.U8(1);
+badPrintable.U16(2); badPrintable.Bytes(new byte[] { 0x00, 0x01 });
+AssertThrowsProtocolException(badPrintable.ToArray(), "坏数据：不可打印名字被拒绝");
+
+// 非法 UTF-8 序列。
+var badUtf8 = new SpanWriter(16);
+badUtf8.I32(0); badUtf8.I32(0); badUtf8.U16(2560); badUtf8.U16(1600); badUtf8.U8(1);
+badUtf8.U16(2); badUtf8.Bytes(new byte[] { 0xFF, 0xFE });
+AssertThrowsProtocolException(badUtf8.ToArray(), "坏数据：非法 UTF-8 被拒绝");
+
+// 记录前缀截断：窥探不抛越界，最终按既有协议异常上抛。
+var badTruncated = new SpanWriter(10);
+badTruncated.I32(0); badTruncated.I32(0);
+AssertThrowsProtocolException(badTruncated.ToArray(), "坏数据：截断记录抛协议异常");
 
 var legacyHello = new SpanWriter(48);
 legacyHello.U16(ProtocolInfo.Version);
@@ -391,21 +674,21 @@ Check("画面区域未就绪（0×0）→ 保持原尺寸", RenderSizePolicy.Fit
 Console.WriteLine("RenderSizePolicy.ClientScreen（现场回归）");
 
 var cs3440 = RenderSizePolicy.Resolve(2560, 1600, OutputSizeMode.ClientScreen, 100, 3440, 1440);
-Check("跟随当前显示屏：原生 2560×1600 + 本机屏 3440×1440 → 编码 3440×1440（不再是 2304×1440）",
-    cs3440.EncW == 3440 && cs3440.EncH == 1440, $"{cs3440.EncW}x{cs3440.EncH}");
-Check("跟随当前显示屏：渲染面也按 3440×1440 等比进窗口盒，不失比例",
-    Math.Abs((double)cs3440.RenW / cs3440.RenH - 3440.0 / 1440.0) / (3440.0 / 1440.0) < 0.005,
+Check("编码跟被控端实际像素走：原生 2560×1600 时就是 2560×1600（不再拿本机屏 3440 冒充）",
+    cs3440.EncW == 2560 && cs3440.EncH == 1600, $"{cs3440.EncW}x{cs3440.EncH}");
+Check("渲染面保持编码帧的宽高比（16:10），不失比例",
+    Math.Abs((double)cs3440.RenW / cs3440.RenH - 2560.0 / 1600.0) / (2560.0 / 1600.0) < 0.005,
     $"{cs3440.RenW}x{cs3440.RenH}");
 
-// 超级屏已经按 3440×1440 建好之后，原生就等于请求尺寸：编码必须 1:1 给足，不许二次重采样。
+// 超级屏真的按 3440×1440 建好之后（native 变成 3440×1440）：编码必须 1:1 给足，不许二次重采样。
 var cs3440Native = RenderSizePolicy.Resolve(3440, 1440, OutputSizeMode.ClientScreen, 100, 3440, 1440);
-Check("跟随当前显示屏：原生已是 3440×1440 → 编码 1:1",
+Check("虚拟屏已是 3440×1440 → 编码 1:1 3440×1440",
     cs3440Native.EncW == 3440 && cs3440Native.EncH == 1440, $"{cs3440Native.EncW}x{cs3440Native.EncH}");
 
-// 本机屏是 16:10（2560×1600）、被控端原生 16:9：编码跟本机屏走，不许按原生的比例夹回去。
-var cs1610 = RenderSizePolicy.Resolve(1920, 1080, OutputSizeMode.ClientScreen, 100, 2560, 1600);
-Check("跟随当前显示屏：本机屏 2560×1600 → 编码 2560×1600",
-    cs1610.EncW == 2560 && cs1610.EncH == 1600, $"{cs1610.EncW}x{cs1610.EncH}");
+// 本机屏是 16:10（2560×1600）、被控端切到 5120×2880：编码必须 5120×2880（不许被本机屏尺寸带走）。
+var cs5120 = RenderSizePolicy.Resolve(5120, 2880, OutputSizeMode.ClientScreen, 100, 2560, 1600);
+Check("虚拟屏 5120×2880 → 编码 5120×2880（不被本机屏 2560×1600 带走）",
+    cs5120.EncW == 5120 && cs5120.EncH == 2880, $"{cs5120.EncW}x{cs5120.EncH}");
 
 // ───────────────── 驱动补档之后：3440×1440 必须精确命中，不再走降级链 ─────────────────
 // 前提：MainAgent 已在 `C:\VirtualDisplayDriver\vdd_settings.xml` 追加
@@ -444,6 +727,642 @@ Check("缺档时 Reason 写明是哪一档没支撑",
 Check("缺档时绝不放大到比请求更大的档",
     stillMissing.Degraded && (long)stillMissing.Width * stillMissing.Height <= 5120L * 2880,
     $"{stillMissing.Width}x{stillMissing.Height}");
+
+// ───────────────── 分辨率链路（R2）：缺档不拉扁 + VDD 模式表补档 ─────────────────
+// 用户口径：改分辨率 = 真改显示模式；切档失败/落下的模式≠请求值时，不许回滚物理屏，
+// 只允许"在虚拟屏上重试一次，仍不对就退到同宽高比最接近的档"，并如实回执。
+Console.WriteLine("VirtualModeLadder.PickSameAspect（缺档不拉扁）");
+
+var sameAspectPool = new List<DisplayModeEntry>
+{
+    new(2560, 1600, 60),   // 16:10
+    new(2560, 1080, 60),   // 21:9 附近（2560/1080=2.370，与 3440/1440=2.389 差 0.8%）
+    new(1920, 810, 60),    // 21:9
+    new(1280, 800, 60),    // 16:10
+};
+
+var sa3440 = VirtualModeLadder.PickSameAspect(3440, 1440, 60, sameAspectPool);
+Check("3440×1440（21:9）缺档 → 退同宽高比面积最大的 2560×1080（不拉成 16:10）",
+    sa3440.Width == 2560 && sa3440.Height == 1080, $"{sa3440.Width}x{sa3440.Height}");
+Check("同宽高比降级必须标 Degraded", sa3440.Degraded);
+
+var saOnly16x10 = VirtualModeLadder.PickSameAspect(3440, 1440, 60,
+    new List<DisplayModeEntry> { new(2560, 1600, 60), new(1920, 1200, 60) });
+Check("整张表没有同宽高比档 → 如实标「比例已变」",
+    saOnly16x10.Degraded && saOnly16x10.Reason.Contains("比例已变", StringComparison.Ordinal), saOnly16x10.Reason);
+Check("没有同比例档时也不放大到比请求更大的档",
+    (long)saOnly16x10.Width * saOnly16x10.Height <= 3440L * 1440, $"{saOnly16x10.Width}x{saOnly16x10.Height}");
+
+var sa5120 = VirtualModeLadder.PickSameAspect(5120, 2880, 60, sameAspectPool);
+Check("5120×2880（16:9）缺档 → 池里没有 16:9 ≤ 请求面积，如实标比例已变",
+    sa5120.Degraded && (long)sa5120.Width * sa5120.Height <= 5120L * 2880,
+    $"{sa5120.Width}x{sa5120.Height} {sa5120.Reason}");
+
+var saPresent = VirtualModeLadder.PickSameAspect(2560, 1080, 60, sameAspectPool);
+Check("同比例池里正好有该档 → 精确命中且不降级",
+    !saPresent.Degraded && saPresent.Width == 2560 && saPresent.Height == 1080,
+    $"{saPresent.Width}x{saPresent.Height} degraded={saPresent.Degraded}");
+
+// VDD 模式表 XML：结构认错 = 改了文件驱动读不出 = 现场又是"选了没真变"。
+Console.WriteLine("VddConfigXml（模式表补档）");
+
+const string vddXml = """
+<?xml version="1.0" encoding="utf-8"?>
+<settings>
+  <monitors>
+    <monitor>
+      <name>Virtual Display</name>
+      <resolutions>
+        <resolution width="1920" height="1080" refresh_rate="60" />
+        <resolution width="2560" height="1600" refresh_rate="60" />
+      </resolutions>
+    </monitor>
+  </monitors>
+</settings>
+""";
+
+var parsedModes = VddConfigXml.Parse(vddXml, out _);
+Check("解析出 2 条模式（不把 <monitor>/<resolutions> 误当模式）", parsedModes.Count == 2, parsedModes.Count.ToString());
+Check("解析结果仍带刷新率",
+    parsedModes.Any(m => m.W == 2560 && m.H == 1600 && m.Hz == 60),
+    string.Join(",", parsedModes.Select(m => $"{m.W}x{m.H}@{m.Hz}")));
+
+string? upgraded = VddConfigXml.EnsureMode(vddXml, 3440, 1440, 60, out bool xmlAdded, out string xmlNote);
+Check("3440×1440 不在表里 → 返回新 XML 且 added=true", upgraded != null && xmlAdded, xmlNote);
+Check("补档后新 XML 里能解析出 3440×1440",
+    upgraded != null && VddConfigXml.Contains(upgraded, 3440, 1440));
+Check("补档只加一条，不破坏原有条目",
+    upgraded != null && VddConfigXml.Parse(upgraded, out _).Count == 3,
+    upgraded == null ? "null" : VddConfigXml.Parse(upgraded, out _).Count.ToString());
+Check("补档节点挂在 <resolutions> 下（不是挂到 <settings> 根上）",
+    upgraded != null && upgraded.Contains("<resolutions>", StringComparison.Ordinal)
+    && upgraded.LastIndexOf("<resolution ", StringComparison.Ordinal)
+       < upgraded.LastIndexOf("</resolutions>", StringComparison.Ordinal));
+
+string? noChange = VddConfigXml.EnsureMode(vddXml, 2560, 1600, 60, out bool xmlAdded2, out _);
+Check("已有档 → 不重复追加（added=false、XML 原样）",
+    noChange != null && !xmlAdded2 && VddConfigXml.Parse(noChange, out _).Count == 2);
+
+Check("非法尺寸不写文件", VddConfigXml.EnsureMode(vddXml, 0, 0, 60, out _, out _) == null);
+Check("认不出模式节点时如实失败（不猜结构）",
+    VddConfigXml.EnsureMode("<settings><monitors><monitor/></monitors></settings>", 3440, 1440, 60, out _, out _) == null);
+
+// 子元素形态的宽高也要认（不同发行版写法不一）
+string subElementXml = """
+<settings><monitors><monitor><resolutions>
+  <resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution>
+</resolutions></monitor></monitors></settings>
+""";
+Check("宽高写成子元素也能解析", VddConfigXml.Contains(subElementXml, 1920, 1080));
+
+// ───────────────── 全屏黑边（RemoteInputMath.Letterbox） ─────────────────
+// 现场：全屏后画面下方留一条空白。旧实现逐轴 Math.Min 夹尺寸，宿主底色又不是纯黑，
+// 于是"装不下的那一维"露出来就是一条浅色空条。下面的契约锁死"等比铺满 + 对称黑边 + 几何闭合"。
+
+Console.WriteLine("RemoteInputMath.Letterbox");
+
+// 16:10 帧 2560×1600 装进 1920×1080（16:9）：高先撑满，左右留对称黑边
+var lb = RemoteInputMath.Letterbox(2560, 1600, 1920, 1080);
+Check("2560×1600 装进 1920×1080：绘制 1728×1080", lb.DrawW == 1728 && lb.DrawH == 1080,
+    $"实际 {lb.DrawW}×{lb.DrawH}");
+Check("左右黑边对称：各 96px", lb.BarX == 96 && lb.BarW == 192 && lb.BarY == 0 && lb.BarH == 0,
+    $"Bar=({lb.BarX},{lb.BarY},{lb.BarW},{lb.BarH})");
+Check("黑边几何闭合：2×BarX+DrawW=1920，2×BarY+DrawH=1080",
+    lb.BarX * 2 + lb.DrawW == 1920 && lb.BarY * 2 + lb.DrawH == 1080);
+
+// 9:16 竖帧装进宽屏：左右对称黑边，绘制区撑满高度
+var lb2 = RemoteInputMath.Letterbox(1080, 1920, 1920, 1080);
+Check("1080×1920 竖帧装进 1920×1080：绘制 608×1080", lb2.DrawW == 608 && lb2.DrawH == 1080,
+    $"实际 {lb2.DrawW}×{lb2.DrawH}");
+Check("竖帧左右黑边对称", lb2.BarX == 656 && lb2.BarW == 1312 && lb2.BarY == 0 && lb2.BarH == 0,
+    $"Bar=({lb2.BarX},{lb2.BarY},{lb2.BarW},{lb2.BarH})");
+
+// 画面区域未就绪：整块按黑边处理，不抛异常
+var lb0 = RemoteInputMath.Letterbox(2560, 1600, 0, 0);
+Check("区域 0×0 → 整块黑边", lb0.DrawW == 0 && lb0.DrawH == 0 && lb0.BarW == 0 && lb0.BarH == 0);
+
+// ───────────────── 相对鼠标增量换算（RemoteInputMath） ─────────────────
+
+Console.WriteLine("RemoteInputMath 相对鼠标换算");
+
+// 舞台 1448×904，远端原生 2560×1600：手上划 100 个舞台像素 → 远端原生 177px
+var rel = RemoteInputMath.ToNativeDelta(100, 0, 1448, 904, 2560, 1600);
+Check("舞台 100px → 远端原生 177px", rel.Dx == 177 && rel.Dy == 0, $"实际 ({rel.Dx},{rel.Dy})");
+
+// 100% DPI：原生 177px → 屏上位移 177px
+var p100 = RemoteInputMath.ToScreenPhysical(177, 0, 2560, 1600, 2560, 1600, 100);
+Check("DPI 100%：位移 177px", p100.Ax == 177 && p100.Ay == 0, $"实际 ({p100.Ax},{p100.Ay})");
+
+// 125% DPI：位移 = 177/1.25 ≈ 142px
+var p125 = RemoteInputMath.ToScreenPhysical(177, 0, 2560, 1600, 2560, 1600, 125);
+Check("DPI 125%：位移 ≈142px（177/1.25）", p125.Ax == 142 && p125.Ay == 0, $"实际 ({p125.Ax},{p125.Ay})");
+
+// 屏尺寸与原生基线不一致时按比例折算：原生 2560 宽 → 实际屏 3440 宽，177px → 238px
+var ps = RemoteInputMath.ToScreenPhysical(177, 0, 3440, 1440, 2560, 1600, 100);
+Check("屏 3440×1440 按比例折算", ps.Ax == 238 && ps.Ay == 0, $"实际 ({ps.Ax},{ps.Ay})");
+
+// ───────────────── 音频帧编解码（AudioFramePacket / AudioCtlMessage） ─────────────────
+// 现场：控制端完全听不到声音。整条链路（采集/发送/播放）原来是空的，本节锁死帧格式与编解码往返。
+
+Console.WriteLine("AudioFramePacket");
+
+var probePcm = new byte[AudioFormat.BytesPerFrame];
+for (int i = 0; i < probePcm.Length; i++) probePcm[i] = (byte)(i & 0xFF);
+var probePacket = AudioFramePacket.Encode(7, 123456789UL, probePcm);
+Check("音频帧头长 = 14", probePacket.Length == AudioFramePacket.HeaderSize + probePcm.Length,
+    probePacket.Length.ToString());
+Check("音频帧解包往返",
+    AudioFramePacket.TryDecode(probePacket, out var probeSeq, out var probeTicks, out var probeBack)
+    && probeSeq == 7 && probeTicks == 123456789UL && probeBack.SequenceEqual(probePcm));
+
+Check("残缺头解包失败", !AudioFramePacket.TryDecode(probePacket.AsSpan(0, 10), out _, out _, out _));
+var probeBadLen = new SpanWriter(AudioFramePacket.HeaderSize + 4);
+probeBadLen.U32(1);
+probeBadLen.U64(2);
+probeBadLen.U16(999);
+probeBadLen.Bytes(new byte[4]);
+Check("长度不符解包失败", !AudioFramePacket.TryDecode(probeBadLen.ToArray(), out _, out _, out _));
+
+var probeCtl = new AudioCtlMessage { SampleRate = 48000, Channels = 2, FrameMs = 20, Seq = 9 };
+var probeCtlBack = AudioCtlMessage.Parse(probeCtl.Serialize());
+Check("音频协商包往返", probeCtlBack.SampleRate == 48000 && probeCtlBack.Channels == 2
+    && probeCtlBack.FrameMs == 20 && probeCtlBack.Seq == 9);
+
+// 帧格式必须由采样率/帧长/位深推导，禁止写死采样数或字节数（现场踩过 40ms 帧被标成 20ms）。
+Check("帧格式常量自洽推导",
+    AudioFormat.SamplesPerChannel == AudioFormat.SampleRate * AudioFormat.FrameMs / 1000
+    && AudioFormat.SamplesPerFrame == AudioFormat.SamplesPerChannel * AudioFormat.Channels
+    && AudioFormat.BytesPerFrame == AudioFormat.SamplesPerFrame * AudioFormat.BitsPerSample / 8
+    && AudioFormat.FrameMs == 20);
+
+// ───────────────── 重采样（PcmResampler） ─────────────────
+
+Console.WriteLine("PcmResampler");
+
+// 48k 立体声直通：输出帧数 == 输入帧数，采样值保持。
+var passthrough = new short[AudioFormat.SamplesPerFrame * 2];
+for (int i = 0; i < passthrough.Length; i++) passthrough[i] = (short)(i % 1000 - 500);
+var directResampler = new PcmResampler(48000, 2);
+var directOut = new short[passthrough.Length];
+int directShorts = directResampler.Process(passthrough, directOut);
+Check("48k 立体声直通帧数一致", directShorts == passthrough.Length, $"{directShorts}/{passthrough.Length}");
+Check("直通采样值保持", directOut.AsSpan(0, directShorts).SequenceEqual(passthrough));
+
+// 单声道上混立体声：左右相等且等于原值。
+var mono = new short[AudioFormat.SamplesPerFrame];
+for (int i = 0; i < mono.Length; i++) mono[i] = (short)(i % 2000 - 1000);
+var monoResampler = new PcmResampler(48000, 1);
+var monoOut = new short[mono.Length * 2];
+int monoShorts = monoResampler.Process(mono, monoOut);
+bool upmixOk = monoShorts == mono.Length * 2;
+for (int i = 0; i < mono.Length && upmixOk; i++)
+{
+    upmixOk &= monoOut[i * 2] == mono[i] && monoOut[i * 2 + 1] == mono[i];
+}
+Check("单声道上混立体声", upmixOk);
+
+// 44100 → 48000：输出帧数 ≈ 输入帧数 × 48000/44100（允许 1.5 帧误差）。
+var cdInput = new short[44100 * 2 / 5];
+var cdResampler = new PcmResampler(44100, 2);
+var cdOut = new short[48000 * 2 / 5 + 64];
+int cdShorts = cdResampler.Process(cdInput, cdOut);
+double expectFrames = cdInput.Length / 2.0 * 48000.0 / 44100.0;
+Check("44.1k→48k 帧数比例", Math.Abs(cdShorts / 2.0 - expectFrames) <= 1.5,
+    $"{cdShorts / 2} vs {expectFrames:F1}");
+
+// 静音块重采样后仍为 0，不出直流偏移。
+var silenceInput = new short[AudioFormat.SamplesPerFrame];
+var silenceResampler = new PcmResampler(44100, 2);
+var silenceOut = new short[AudioFormat.SamplesPerFrame + 64];
+int silenceShorts = silenceResampler.Process(silenceInput, silenceOut);
+bool silenceOk = silenceShorts > 0;
+for (int i = 0; i < silenceShorts; i++) silenceOk &= silenceOut[i] == 0;
+Check("静音重采样不出直流", silenceOk);
+
+// ───────────────── 抖动缓冲（JitterBuffer） ─────────────────
+
+Console.WriteLine("JitterBuffer");
+
+var jitter = new JitterBuffer(4);
+for (uint i = 0; i < 6; i++)
+{
+    jitter.Enqueue(new AudioFrame { Seq = i, Pcm = new byte[1] });
+}
+Check("满容量只留 4 帧", jitter.Count == 4, jitter.Count.ToString());
+Check("丢旧计数 = 2", jitter.TakeDroppedOldest() == 2);
+Check("FIFO 先出最旧（seq=2）", jitter.TryDequeue(out var jf) && jf.Seq == 2, jf?.Seq.ToString());
+jitter.Clear();
+Check("清空后队列空", jitter.Count == 0);
+
+// ───────────────── A2 像素吞吐预算（4K/带鱼屏 120fps 撕裂的判据） ─────────────────
+// 现场 2026-12-13 00:23：2560×1600 请求 120fps、走 CPU 回读 4:4:4，配对失败 122/s → 整屏横条。
+Console.WriteLine("A2 像素吞吐预算");
+
+// 预算 → 可持续帧率：2560×1600（4.096M px）在 CPU 4:4:4 预算 300MP/s 下只够 73fps。
+// 实测口径（RTX 5070，3440×1440，合成源 120fps）：444 缩放链 266fps / nv12 259fps /
+// 无缩放 444 236fps / 无缩放 nv12 288fps；ddagrab 真实抓屏同尺寸只有 63~65fps
+// —— 瓶颈在抓屏与屏刷新，预算取"留一倍余量的可持续值"。
+Check("1440p 请求 120fps + CPU 4:4:4 封顶 73fps",
+    PixelBudget.Sustainable(2560, 1600, 120, PixelBudget.Cpu444Mps) == 73,
+    PixelBudget.Sustainable(2560, 1600, 120, PixelBudget.Cpu444Mps).ToString());
+// 同尺寸走 nv12（600MP/s）能原样跑 120fps：不许无脑降到 24。
+Check("1440p 请求 120fps + nv12 不降档",
+    PixelBudget.Sustainable(2560, 1600, 120, PixelBudget.CpuNv12Mps) == 120,
+    PixelBudget.Sustainable(2560, 1600, 120, PixelBudget.CpuNv12Mps).ToString());
+// 4K（8.294M px）nv12 预算 600 → 72fps：请求 120 必须降到 72，不许把目标当真。
+Check("4K 请求 120fps + nv12 封顶 72fps",
+    PixelBudget.Sustainable(3840, 2160, 120, PixelBudget.CpuNv12Mps) == 72,
+    PixelBudget.Sustainable(3840, 2160, 120, PixelBudget.CpuNv12Mps).ToString());
+// 1080p 请求 60fps 在 gdigrab nv12 预算内原样放行（不该无脑降档）。
+Check("1080p 请求 60fps 不降档",
+    PixelBudget.Sustainable(1920, 1080, 60, PixelBudget.GdiNv12Mps) == 60);
+// 预算再紧也不许低于 15fps（极低档位保住"能动"）。
+Check("极低预算下限 15fps",
+    PixelBudget.Sustainable(7680, 4320, 30, PixelBudget.Cpu444Mps) == 15,
+    PixelBudget.Sustainable(7680, 4320, 30, PixelBudget.Cpu444Mps).ToString());
+
+// 真彩 4:4:4 是否值得保留：4K@120 下 4:4:4 只够 36fps、nv12 有 72fps → 降到 nv12（帧率优先）。
+Check("4K 4:4:4 让路给 nv12", !PixelBudget.WorthTrueColor(3840, 2160, 120, PixelBudget.Gdi444Mps, PixelBudget.GdiNv12Mps));
+// 1080p@60 两者都装得下 → 保留 4:4:4（画质优先）。
+Check("1080p 4:4:4 保留", PixelBudget.WorthTrueColor(1920, 1080, 60, PixelBudget.Gdi444Mps, PixelBudget.GdiNv12Mps));
+// 1440p@60：4:4:4 预算 73fps ≥ 60 → 保留 4:4:4 且不降档。
+Check("1440p@60 保留 4:4:4 不降档",
+    PixelBudget.WorthTrueColor(2560, 1600, 60, PixelBudget.Gdi444Mps, PixelBudget.GdiNv12Mps)
+    && PixelBudget.Sustainable(2560, 1600, 60, PixelBudget.Gdi444Mps) == 60,
+    PixelBudget.Sustainable(2560, 1600, 60, PixelBudget.Gdi444Mps).ToString());
+
+// ───────────────── A3 断链重连策略（1s/2s/4s/8s，最多 8 次） ─────────────────
+Console.WriteLine("A3 重连策略");
+
+Check("第 1 次退避 1000ms", ReconnectPolicy.DelayMs(1) == 1000, ReconnectPolicy.DelayMs(1).ToString());
+Check("第 2 次退避 2000ms", ReconnectPolicy.DelayMs(2) == 2000, ReconnectPolicy.DelayMs(2).ToString());
+Check("第 3 次退避 4000ms", ReconnectPolicy.DelayMs(3) == 4000, ReconnectPolicy.DelayMs(3).ToString());
+Check("第 4 次退避 8000ms", ReconnectPolicy.DelayMs(4) == 8000);
+Check("第 8 次仍封顶 8000ms", ReconnectPolicy.DelayMs(8) == 8000, ReconnectPolicy.DelayMs(8).ToString());
+Check("次数上限 8", ReconnectPolicy.MaxAttempts == 8);
+Check("界面文案 = 重连中 3/8", ReconnectPolicy.ProgressText(3) == "重连中 3/8", ReconnectPolicy.ProgressText(3));
+Check("文案越界被夹到 1/8", ReconnectPolicy.ProgressText(0) == "重连中 1/8", ReconnectPolicy.ProgressText(0));
+Check("7 次失败仍允许重试", ReconnectPolicy.ShouldRetry(7));
+Check("8 次失败不再重试", !ReconnectPolicy.ShouldRetry(8));
+
+
+
+// === E2-TESTS BEGIN ===
+Console.WriteLine("E2 重连策略 / 输出档位");
+
+Check("重连文案 3/8", ReconnectPolicy.ProgressText(3, 8) == "重连中 3/8", ReconnectPolicy.ProgressText(3, 8));
+Check("重连文案 attempt 越界钳制到 8/8", ReconnectPolicy.ProgressText(9, 8) == "重连中 8/8", ReconnectPolicy.ProgressText(9, 8));
+Check("第 1 次等待 1s", ReconnectPolicy.DelayMs(1) == 1000);
+Check("第 2 次等待 2s", ReconnectPolicy.DelayMs(2) == 2000);
+Check("第 3 次等待 4s", ReconnectPolicy.DelayMs(3) == 4000);
+Check("退避封顶 8s", ReconnectPolicy.DelayMs(5) == 8000);
+Check("失败 7 次仍可重试", ReconnectPolicy.ShouldRetry(7));
+Check("失败 8 次不再重试", !ReconnectPolicy.ShouldRetry(8));
+
+Check("跟随被控端不需要超级屏", !OutputPolicy.NeedsSuperScreen(OutputPolicy.ModeNative, 3840, 2160, 2560, 1440));
+Check("其他分辨率 ≠ 原生需要超级屏", OutputPolicy.NeedsSuperScreen(OutputPolicy.ModeCustom, 3840, 2160, 2560, 1440));
+Check("其他分辨率 = 原生不需要超级屏", !OutputPolicy.NeedsSuperScreen(OutputPolicy.ModeCustom, 1920, 1080, 1920, 1080));
+Check("跟随当前屏 ≠ 原生需要超级屏", OutputPolicy.NeedsSuperScreen(OutputPolicy.ModeClientScreen, 3440, 1440, 2560, 1440));
+Check("尺寸非法按不需要处理", !OutputPolicy.NeedsSuperScreen(OutputPolicy.ModeCustom, 0, 0, 2560, 1440));
+Check("原生档还原物理屏", OutputPolicy.RestorePhysical(OutputPolicy.ModeNative));
+Check("非原生档不还原物理屏", !OutputPolicy.RestorePhysical(OutputPolicy.ModeCustom));
+// === E2-TESTS END ===
+// ───────────────── A4 会话排障日志（每个会话一份、保留最近 10 份） ─────────────────
+Console.WriteLine("A4 会话诊断日志");
+
+string diagRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "lanremote-diag-selftest");
+try { if (System.IO.Directory.Exists(diagRoot)) System.IO.Directory.Delete(diagRoot, true); } catch { }
+System.IO.Directory.CreateDirectory(diagRoot);
+
+var diag = SessionDiag.Open("agent", diagRoot);
+Check("会话日志已打开", diag != null && diag.Path != null && System.IO.File.Exists(diag.Path), diag?.Path);
+if (diag != null)
+{
+    diag.Cut("[切档] 请求=3840×2160 跟随=2 虚拟屏=False");
+    diag.Note("[切档] 模式表=… 共 12 档，含目标档 3840×2160=否 rc=-2");
+    diag.Note("[编码] argv（原样）：-vf hwdownload,format=bgra,scale=2000:1250:flags=bicubic,format=yuv444p -g 120");
+    diag.Sample("[采样] 采集≈0fps 编码=48fps 发送=812KB/s 在途=2");
+    diag.FailTier("切档 3840×2160");
+    diag.Tear("客户端喂 40 帧仍 0 帧输出 → 重建");
+    diag.Summarize(47.6, "结束原因=控制端断开 编码器=hevc_nvenc/48fps");
+
+    // 正在写的文件只能共享读（File.ReadAllText 会因 FileShare 冲突 IOException —— 导出诊断包的同一个坑）
+    string? body = SessionDiag.ReadTextShared(diag.Path!);
+    Check("在写状态下仍能共享读取（导出诊断包不炸）", body != null && body.Length > 0);
+    body ??= string.Empty;
+    Check("结论行自动落盘", body.Contains("本次会话结论"));
+    Check("结论含撕裂次数", body.Contains("撕裂/重建=1 次"));
+    Check("结论含失败档位", body.Contains("切档 3840×2160"));
+    Check("结论含平均 fps", body.Contains("平均有效 fps=47.6"));
+    Check("采样行带毫秒时间戳", System.Text.RegularExpressions.Regex.IsMatch(body, @"\d\d:\d\d:\d\d\.\d\d\d\s+\[采样\]"));
+    diag.Dispose();
+}
+
+// 滚动：目录里塞 12 份旧日志后再 Open，最终只保留 10 份（含刚新建的这份）。
+for (int i = 0; i < 12; i++)
+{
+    string f = System.IO.Path.Combine(diagRoot, $"20260101-0000{i:D2}-session.log");
+    System.IO.File.WriteAllText(f, "old");
+    System.IO.File.SetLastWriteTime(f, DateTime.Now.AddMinutes(-60 + i));
+}
+var diag2 = SessionDiag.Open("agent", diagRoot);
+int left = System.IO.Directory.GetFiles(diagRoot, "*-session.log").Length;
+Check("滚动后只保留最近 10 份", left <= SessionDiag.KeepFiles, left.ToString());
+diag2?.Dispose();
+try { System.IO.Directory.Delete(diagRoot, true); } catch { }
+
+// ───────────────── 视口点击映射（ViewportMap，P1-6） ─────────────────
+// 现场：TryMapPoint 以前把 DIP（ActualWidth）和渲染面物理像素直除，两套单位混式。
+// 下面四组不变量锁住：①contain 等比不变形；②居中黑边对称；③越界 clamp 口径；④DPI 换算。
+
+Console.WriteLine("ViewportMap 点击映射");
+
+// ① contain 等比缩放：stage 1000×600、render 2560×1600、dpi 1.0，图幅按比例装入、不变形
+var vmLayout = ViewportMap.ComputeLayout(1000, 600, 2560, 1600, 1.0, 1.0);
+Check("视口布局可计算（非非法输入）", vmLayout != null);
+if (vmLayout is { } vm)
+{
+    double srcRatio = 2560.0 / 1600.0;
+    double drawRatio = vm.DrawW / vm.DrawH;
+    Check("contain 后宽高比不变形（误差 <0.5%）", Math.Abs(drawRatio - srcRatio) / srcRatio < 0.005,
+        $"draw {vm.DrawW}×{vm.DrawH} ratio={drawRatio:F4}");
+    Check("contain 绘制区不超出 stage", vm.DrawW <= 1000 && vm.DrawH <= 600,
+        $"draw {vm.DrawW}×{vm.DrawH}");
+}
+
+var vmCenter = ViewportMap.MapPoint(1000, 600, 2560, 1600, 1.0, 1.0, 500, 300, false);
+Check("中心点映射到流坐标中心 (1280,800) 且在画面内",
+    vmCenter.Inside && vmCenter.X == 1280 && vmCenter.Y == 800,
+    $"({vmCenter.X},{vmCenter.Y}) inside={vmCenter.Inside}");
+
+// ② 居中黑边偏移：stage 比图幅宽 → 左右黑边对称；比图幅高 → 上下对称
+var vmWide = ViewportMap.ComputeLayout(1000, 600, 2560, 1600, 1.0, 1.0);
+if (vmWide is { } w)
+{
+    Check("宽容器：左右黑边对称（2×OffsetX + DrawW = stageW）",
+        Math.Abs(2 * w.OffsetX + w.DrawW - 1000) < 1e-9 && w.OffsetX >= 0,
+        $"OffsetX={w.OffsetX:F2} DrawW={w.DrawW:F2}");
+    Check("宽容器：上下无黑边（OffsetY=0）", Math.Abs(w.OffsetY) < 1e-9, $"OffsetY={w.OffsetY:F2}");
+}
+
+var vmTall = ViewportMap.ComputeLayout(800, 800, 2560, 1600, 1.0, 1.0);
+if (vmTall is { } tall)
+{
+    Check("高容器：上下黑边对称（2×OffsetY + DrawH = stageH）",
+        Math.Abs(2 * tall.OffsetY + tall.DrawH - 800) < 1e-9 && tall.OffsetY >= 0,
+        $"OffsetY={tall.OffsetY:F2} DrawH={tall.DrawH:F2}");
+    Check("高容器：左右无黑边（OffsetX=0）", Math.Abs(tall.OffsetX) < 1e-9, $"OffsetX={tall.OffsetX:F2}");
+}
+
+// ③ 越界 clamp：点在画面外 → Inside=false；clamp=true 夹到 [0, render-1]，clamp=false 不夹
+var vmLeftNoClamp = ViewportMap.MapPoint(1000, 600, 2560, 1600, 1.0, 1.0, -100, 300, false);
+Check("左黑边 clamp=false：Inside=false 且坐标按公式不夹",
+    !vmLeftNoClamp.Inside && vmLeftNoClamp.X == -320 && vmLeftNoClamp.Y == 800,
+    $"({vmLeftNoClamp.X},{vmLeftNoClamp.Y}) inside={vmLeftNoClamp.Inside}");
+
+var vmLeftClamp = ViewportMap.MapPoint(1000, 600, 2560, 1600, 1.0, 1.0, -100, 300, true);
+Check("左黑边 clamp=true：Inside=false 且 X 夹到左缘 0",
+    !vmLeftClamp.Inside && vmLeftClamp.X == 0 && vmLeftClamp.Y == 800,
+    $"({vmLeftClamp.X},{vmLeftClamp.Y}) inside={vmLeftClamp.Inside}");
+
+var vmBelowClamp = ViewportMap.MapPoint(1000, 600, 2560, 1600, 1.0, 1.0, 500, 700, true);
+Check("画面下方越界 clamp=true：Y 夹到下缘 1599",
+    !vmBelowClamp.Inside && vmBelowClamp.Y == 1599 && vmBelowClamp.X == 1280,
+    $"({vmBelowClamp.X},{vmBelowClamp.Y}) inside={vmBelowClamp.Inside}");
+
+var vmBelowNoClamp = ViewportMap.MapPoint(1000, 600, 2560, 1600, 1.0, 1.0, 500, 700, false);
+Check("画面下方越界 clamp=false：Y 不夹（超出 1599）",
+    !vmBelowNoClamp.Inside && vmBelowNoClamp.Y > 1599,
+    $"({vmBelowNoClamp.X},{vmBelowNoClamp.Y})");
+
+var vmOutClamp = ViewportMap.MapPoint(1000, 600, 2560, 1600, 1.0, 1.0, 3000, -200, true);
+Check("clamp=true 越界坐标恒在 [0, render-1] 内",
+    !vmOutClamp.Inside && vmOutClamp.X is >= 0 and <= 2559 && vmOutClamp.Y is >= 0 and <= 1599,
+    $"({vmOutClamp.X},{vmOutClamp.Y})");
+
+// ④ DPI 换算：dpiX=2、renderW=1446 → 图幅 DIP 宽 723；dpiY=1.25、renderH=900 → DIP 高 720
+var vmDpi = ViewportMap.ComputeLayout(1000, 800, 1446, 900, 2.0, 1.25);
+Check("dpiX=2：图幅 DIP 宽 = 1446/2 = 723", vmDpi != null && Math.Abs(vmDpi.Value.DipW - 723) < 1e-9,
+    vmDpi?.DipW.ToString());
+Check("dpiY=1.25：图幅 DIP 高 = 900/1.25 = 720", vmDpi != null && Math.Abs(vmDpi.Value.DipH - 720) < 1e-9,
+    vmDpi?.DipH.ToString());
+
+var vmDpiCenter = ViewportMap.MapPoint(1000, 600, 1446, 800, 2.0, 1.0, 500, 300, false);
+Check("DPI 非 100% 下中心点仍映射到流中心 (723,400)",
+    vmDpiCenter.Inside && vmDpiCenter.X == 723 && vmDpiCenter.Y == 400,
+    $"({vmDpiCenter.X},{vmDpiCenter.Y}) inside={vmDpiCenter.Inside}");
+
+// 防御：空/非正输入保守返回 Inside=false、坐标 0，不抛异常
+var vmBadStage = ViewportMap.MapPoint(0, 600, 2560, 1600, 1.0, 1.0, 100, 100, true);
+Check("stage 宽非正 → 保守 Inside=false", !vmBadStage.Inside && vmBadStage.X == 0 && vmBadStage.Y == 0);
+var vmBadDpi = ViewportMap.MapPoint(1000, 600, 2560, 1600, 0, 1.0, 100, 100, true);
+Check("dpiX 非正 → 保守 Inside=false", !vmBadDpi.Inside && vmBadDpi.X == 0 && vmBadDpi.Y == 0);
+var vmBadRender = ViewportMap.MapPoint(1000, 600, 0, 1600, 1.0, 1.0, 100, 100, true);
+Check("渲染宽非正 → 保守 Inside=false", !vmBadRender.Inside && vmBadRender.X == 0 && vmBadRender.Y == 0);
+
+// ───────────────── 延迟显示判定（LatencyDisplay） ─────────────────
+// 现场：样本陈旧/时钟未对齐时状态栏仍亮不可信数字。下面锁住 Unknown/Live/Stale 三态口径：
+// Unknown 渲染「—」（Value=null）；Stale 保留旧值；clockAligned=null 按已对齐处理。
+
+Console.WriteLine("LatencyDisplay 延迟判定");
+
+var latLive = LatencyDisplay.Decide(120, 100, true);
+Check("新鲜样本 120ms / 帧龄 100 → Live 且值保留 120",
+    latLive.State == LatencyState.Live && latLive.Value == 120,
+    $"{latLive.State} value={latLive.Value}");
+
+var latStale = LatencyDisplay.Decide(600, 500, true);
+Check("帧龄 500>400 → Stale，旧值 600 保留",
+    latStale.State == LatencyState.Stale && latStale.Value == 600,
+    $"{latStale.State} value={latStale.Value}");
+
+var latNeg = LatencyDisplay.Decide(-1, 100, true);
+Check("videoLatency=-1 → Unknown 且 Value=null",
+    latNeg.State == LatencyState.Unknown && latNeg.Value == null,
+    $"{latNeg.State} value={latNeg.Value}");
+
+var latUnaligned = LatencyDisplay.Decide(800, 100, false);
+Check("clockAligned=false 但样本 800 → Unknown 且 Value=null",
+    latUnaligned.State == LatencyState.Unknown && latUnaligned.Value == null,
+    $"{latUnaligned.State} value={latUnaligned.Value}");
+
+var latOutOfRange = LatencyDisplay.Decide(12000, 100, true);
+Check("样本 12000 超量程上限 → Unknown 且 Value=null",
+    latOutOfRange.State == LatencyState.Unknown && latOutOfRange.Value == null,
+    $"{latOutOfRange.State} value={latOutOfRange.Value}");
+
+var latNullAlign = LatencyDisplay.Decide(120, 100, null);
+Check("clockAligned=null（旧端未回传）→ 按已对齐判 Live",
+    latNullAlign.State == LatencyState.Live && latNullAlign.Value == 120,
+    $"{latNullAlign.State} value={latNullAlign.Value}");
+
+var latBoundaryAge = LatencyDisplay.Decide(120, 400, true);
+Check("帧龄恰等于 400 不算超阈 → Live",
+    latBoundaryAge.State == LatencyState.Live && latBoundaryAge.Value == 120,
+    $"{latBoundaryAge.State} value={latBoundaryAge.Value}");
+
+// ───────────────── 前台回拉判定（BacklogRecovery） ─────────────────
+// 纯时钟间隔判定：未连接/输入已释放不恢复；首次 flush 直接允许；间隔内不重复触发。
+
+Console.WriteLine("BacklogRecovery 回拉判定");
+
+Check("未连接 → 不恢复",
+    !BacklogRecovery.ShouldRecoverOnForeground(1000, 1500, 100, false, false));
+Check("输入已释放 → 不恢复",
+    !BacklogRecovery.ShouldRecoverOnForeground(1000, 1500, 100, true, true));
+Check("距上次 flush 不足间隔 → 不恢复",
+    !BacklogRecovery.ShouldRecoverOnForeground(1000, 1050, 100, true, false));
+Check("超过最小间隔 → 允许恢复",
+    BacklogRecovery.ShouldRecoverOnForeground(1000, 1100, 100, true, false));
+Check("lastFlushTicks<=0 首次 → 允许恢复",
+    BacklogRecovery.ShouldRecoverOnForeground(0, 500, 100, true, false));
+
+// ───────────────── 预热回退帧率（FpsPlan） ─────────────────
+// 预热成功且未按旧参数顶住 → 新档；预热失败或旧参数恢复 → 旧档；不做 fps 钳制。
+
+Console.WriteLine("FpsPlan 帧率落点");
+
+Check("预热成功未回退 → 取 requested 120",
+    FpsPlan.ResolveWarmRollback(120, 60, false, true) == 120);
+Check("预热成功但 recoveredOnOldParams=true → 回旧档 60",
+    FpsPlan.ResolveWarmRollback(120, 60, true, true) == 60);
+Check("warmSucceeded=false → 回旧档 60",
+    FpsPlan.ResolveWarmRollback(120, 60, false, false) == 60);
+
+// ───────────────── 单调 pts 保护（PtsGuard） ─────────────────
+// 未对齐时钟不判；首样本立基线；IDR 重置基线；并列/回退拒绝；正常递增通过。
+
+Console.WriteLine("PtsGuard 单调时间戳");
+
+var pgUnaligned = PtsGuard.Check(5000u, 0u, false);
+Check("pts=0 未对齐 → 接受且基线不动",
+    pgUnaligned.Accept && pgUnaligned.Reason == PtsRejectReason.Unaligned && pgUnaligned.Baseline == 5000u);
+
+var pgFirst = PtsGuard.Check(0u, 4200u, false);
+Check("首个已对齐样本 → 接受并立基线",
+    pgFirst.Accept && pgFirst.Reason == PtsRejectReason.First && pgFirst.Baseline == 4200u);
+
+var pgForward = PtsGuard.Check(4200u, 4217u, false);
+Check("正常递增 → 接受并推进基线",
+    pgForward.Accept && pgForward.Reason == PtsRejectReason.Ok && pgForward.Baseline == 4217u);
+
+var pgDup = PtsGuard.Check(4217u, 4217u, false);
+Check("并列（相同）pts → 拒绝 Duplicate",
+    !pgDup.Accept && pgDup.Reason == PtsRejectReason.Duplicate && pgDup.Baseline == 4217u);
+
+var pgBack = PtsGuard.Check(4217u, 4201u, false);
+Check("回退（更小）pts → 拒绝 Backward",
+    !pgBack.Accept && pgBack.Reason == PtsRejectReason.Backward && pgBack.Baseline == 4217u);
+
+var pgKeyDup = PtsGuard.Check(4217u, 4217u, true);
+Check("关键帧并列 pts → 接受并重置基线",
+    pgKeyDup.Accept && pgKeyDup.Reason == PtsRejectReason.KeyframeReset && pgKeyDup.Baseline == 4217u);
+
+var pgKeyBack = PtsGuard.Check(4217u, 4100u, true);
+Check("关键帧回退 pts → 接受并重置基线",
+    pgKeyBack.Accept && pgKeyBack.Reason == PtsRejectReason.KeyframeReset && pgKeyBack.Baseline == 4100u);
+
+var pgDupAfterReset = PtsGuard.Check(4100u, 4100u, false);
+Check("IDR 重置后再次并列 → 拒绝 Duplicate",
+    !pgDupAfterReset.Accept && pgDupAfterReset.Reason == PtsRejectReason.Duplicate);
+
+// ───────────────── 握手防乒乓（HandshakeSyncPolicy） ─────────────────
+// 二次 Ack 拓扑未变 → 不重建；种子指令一会话一次；二次 Ack 不重复强制关键帧。
+
+Console.WriteLine("HandshakeSyncPolicy 防乒乓");
+
+var hsFirst = new HandshakeKey(1, 3840, 2160, VideoCodec.H265, true);
+var hsSame = new HandshakeKey(1, 3840, 2160, VideoCodec.H265, true);
+Check("二次 Ack 同屏数/尺寸/编码/真彩 → 拓扑未变（不重建）",
+    !HandshakeSyncPolicy.TopologyChanged(hsFirst, hsSame));
+
+Check("屏数变化 → 拓扑变化",
+    HandshakeSyncPolicy.TopologyChanged(hsFirst, new HandshakeKey(2, 3840, 2160, VideoCodec.H265, true)));
+Check("原生宽度变化 → 拓扑变化",
+    HandshakeSyncPolicy.TopologyChanged(hsFirst, new HandshakeKey(1, 2560, 2160, VideoCodec.H265, true)));
+Check("原生高度变化 → 拓扑变化",
+    HandshakeSyncPolicy.TopologyChanged(hsFirst, new HandshakeKey(1, 3840, 1600, VideoCodec.H265, true)));
+Check("编码格式变化 → 拓扑变化",
+    HandshakeSyncPolicy.TopologyChanged(hsFirst, new HandshakeKey(1, 3840, 2160, VideoCodec.H264, true)));
+Check("真彩开关变化 → 拓扑变化",
+    HandshakeSyncPolicy.TopologyChanged(hsFirst, new HandshakeKey(1, 3840, 2160, VideoCodec.H265, false)));
+Check("空快照（首次握手）→ 视为拓扑变化",
+    HandshakeSyncPolicy.TopologyChanged(default, hsFirst));
+
+Check("种子：配置了且未发过 → 应发",
+    HandshakeSyncPolicy.ShouldSendSeededDisplay(seedConfigured: true, alreadySent: false));
+Check("种子：已发过 → 不再发",
+    !HandshakeSyncPolicy.ShouldSendSeededDisplay(seedConfigured: true, alreadySent: true));
+Check("种子：未配置 → 不发",
+    !HandshakeSyncPolicy.ShouldSendSeededDisplay(seedConfigured: false, alreadySent: false));
+
+Check("质量：拓扑未变且需同步 → 不重复发强制关键帧",
+    !HandshakeSyncPolicy.ShouldSyncQuality(topologyChanged: false, fpsOrColorNeedsSync: true));
+Check("质量：拓扑变但无需同步 → 不发",
+    !HandshakeSyncPolicy.ShouldSyncQuality(topologyChanged: true, fpsOrColorNeedsSync: false));
+Check("质量：拓扑变且需同步 → 发强制关键帧",
+    HandshakeSyncPolicy.ShouldSyncQuality(topologyChanged: true, fpsOrColorNeedsSync: true));
+Check("质量：首次握手且需同步 → 发",
+    HandshakeSyncPolicy.ShouldSyncQuality(topologyChanged: true, fpsOrColorNeedsSync: true));
+
+// ───────────────── 缺参考帧突发（RefBurstPolicy） ─────────────────
+
+Console.WriteLine("RefBurstPolicy 缺参考帧突发");
+
+// 契约 1：增量不足阈值，不触发。
+var rb1 = new RefBurstPolicy();
+Check("增量 3 < 12 → 不催 IDR", !rb1.ShouldRequestIdr(3, 1000));
+
+// 契约 2：窗口内累计超阈值 → 触发，并记下冷却起点。
+var rb2 = new RefBurstPolicy();
+Check("累计 15 ≥ 12 → 催 IDR", rb2.ShouldRequestIdr(15, 1000));
+
+// 契约 3：冷却期内再次超阈值也不重复催。
+Check("冷却期内 → 不重复催 IDR", !rb2.ShouldRequestIdr(30, 1800));
+
+// 契约 4：超过冷却期后再达阈值 → 允许再次催。
+Check("冷却期外 → 再次催 IDR", rb2.ShouldRequestIdr(45, 2600));
+
+// 契约 5：计数被重建归零（负增量）→ 不构成突发，累计窗口复位。
+var rb5 = new RefBurstPolicy();
+rb5.ShouldRequestIdr(10, 1000);
+Check("重建后计数归零 → 不催 IDR", !rb5.ShouldRequestIdr(0, 1200));
+Check("归零后零散增量不触发", !rb5.ShouldRequestIdr(4, 1400));
+
+// 契约 6：窗口过期后累计数重新起算，旧窗口的盈余不带入新窗口。
+var rb6 = new RefBurstPolicy();
+Check("首段 10（窗口内 < 12）→ 不催", !rb6.ShouldRequestIdr(10, 1000));
+Check("窗口过期后再来 3 → 累计重起，不催", !rb6.ShouldRequestIdr(13, 2200));
+
+// 契约 7：Reset 后基线清零，策略回到初始态。
+var rb7 = new RefBurstPolicy();
+rb7.ShouldRequestIdr(20, 1000);
+rb7.Reset();
+Check("Reset 后零散增量不触发", !rb7.ShouldRequestIdr(5, 1000));
+Check("Reset 后超阈值可触发", rb7.ShouldRequestIdr(15, 1100));
+
+// ───────────────── 码流尺寸自检（SpsSize） ─────────────────
+// 解码器按固定帧字节数读 stdout，真实分辨率变了就必须重建，判据只能是 SPS。
+// 下面这段是现场 ffmpeg/x264 编码 320×180 真实输出的 SPS（含基准码流起始码）。
+
+Console.WriteLine("SpsSize");
+
+var sps320x180 = Convert.FromHexString("000000016742C00BD901419F9F011000000300100000030140F142A480");
+Check("320×180 的 SPS 解析正确", SpsSize.Parse(sps320x180) == (320, 180),
+    $"实际 {SpsSize.Parse(sps320x180)}");
+
+// 三字节起始码（码流中段常见）与四字节起始码必须给出同一个答案
+var sps3Byte = Convert.FromHexString("0000016742C00BD901419F9F011000000300100000030140F142A480");
+Check("三字节起始码同样解析为 320×180", SpsSize.Parse(sps3Byte) == (320, 180),
+    $"实际 {SpsSize.Parse(sps3Byte)}");
+
+Check("空数据返回 null", SpsSize.Parse(ReadOnlySpan<byte>.Empty) == null);
+Check("没有起始码返回 null", SpsSize.Parse(new byte[] { 0x67, 0x42, 0xC0, 0x0B }) == null);
+Check("只有 PPS 没有 SPS 返回 null",
+    SpsSize.Parse(Convert.FromHexString("0000000168CB83CB20")) == null);
+Check("SPS 被截断返回 null",
+    SpsSize.Parse(Convert.FromHexString("000000016742C0")) == null);
+
 
 Console.WriteLine();
 Console.WriteLine(failed == 0 ? "全部通过" : $"失败 {failed} 项");

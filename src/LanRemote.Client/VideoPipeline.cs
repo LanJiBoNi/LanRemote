@@ -2,15 +2,21 @@ using System.Buffers;
 using System.Diagnostics;
 using LanRemote.Client.Decoding;
 using LanRemote.Shared;
+using LanRemote.Shared.Video;
 
 namespace LanRemote.Client;
 
 /// <summary>接收解码后的 BGRA 帧（缓冲区由调用方移交，实现方负责归还 ArrayPool）。</summary>
 public interface IVideoSurface
 {
-    void OnVideoSize(int width, int height);
+    /// <summary>
+    /// 尺寸双上报。
+    /// <para>streamW/streamH：协商编码尺寸（管线 _width/_height，握手/档位协商得到，不是实测到达帧尺寸）；</para>
+    /// <para>renderW/renderH：解码输出的渲染面尺寸（管线 _outWidth/_outHeight，画面绘制与坐标映射用）。</para>
+    /// </summary>
+    void OnVideoSize(int streamW, int streamH, int renderW, int renderH);
 
-    /// <summary>一帧 BGRA。ptsMs 是被控端采集时刻（已对齐到本机时钟），0 表示没有时间戳。</summary>
+    /// <summary>一帧 BGRA。ptsMs 是被控端采集时刻（已对齐到本机时钟），0 表示没有时间戳。宽高沿用渲染面尺寸（画面绘制用）。</summary>
     void OnFrame(byte[] bgra, int length, int x, int y, int width, int height, uint ptsMs);
 
     /// <summary>端到端画面延迟（毫秒）：被控端采集 → 本机收到。旧被控端不打时间戳，不会调用。</summary>
@@ -53,6 +59,21 @@ public sealed class VideoPipeline : IDisposable
     /// <summary>迟到被丢的帧数（超过 150ms 才到，解出来只会是"旧画面"）。</summary>
     private long _droppedLate;
 
+    /// <summary>上一条被接受的已对齐 pts（单调基线；0=本会话还没有基线）。</summary>
+    private uint _lastAcceptedPts;
+
+    /// <summary>被单调 pts 保护挡下的帧数（重复并列 / 回退陈旧）。</summary>
+    private long _droppedDupPts;
+
+    /// <summary>已向被控端请求关键帧（IDR）的次数（矩阵观测用）。</summary>
+    private long _keyframeRequested;
+
+    /// <summary>已收到的关键帧（IDR）包数（矩阵观测用）。</summary>
+    private long _keyframeReceived;
+
+    /// <summary>缺参考帧突发策略：窗口内 POC 告警密集时主动催 IDR。</summary>
+    private readonly RefBurstPolicy _refBurst = new();
+
     /// <summary>
     /// 解码管道里允许压着的帧数。压着 = 固定延迟，所以这个数要小；
     /// 太小又会因为正常抖动频繁重同步（每次都要等一帧关键帧），8 帧是实测的平衡点。
@@ -91,11 +112,63 @@ public sealed class VideoPipeline : IDisposable
     /// <summary>需要一帧关键帧时回调（由 MainWindow 接到会话的 RequestKeyframe）。</summary>
     public Action? NeedKeyframe { get; set; }
 
-    /// <summary>取出并清零"迟到帧被丢"计数。</summary>
-    public long TakeDroppedLate() => Interlocked.Exchange(ref _droppedLate, 0);
+    /// <summary>取出并清零"迟到帧被丢"计数：管线本地迟到/积压丢弃 + 解码器侧迟到丢弃合计。</summary>
+    public long TakeDroppedLate()
+    {
+        long late = Interlocked.Exchange(ref _droppedLate, 0);
+        var decoder = _decoder;
+        if (decoder != null)
+        {
+            // 解码器侧丢弃计数一并汇总，保证统计行拿到的是两端合计值。
+            late += Interlocked.Exchange(ref decoder.DroppedLate, 0);
+        }
+        return late;
+    }
+
+    /// <summary>取出并清零"重复/回退 pts 被单调保护挡下"的计数（矩阵观测用）。</summary>
+    public long TakeDroppedDupPts() => Interlocked.Exchange(ref _droppedDupPts, 0);
+
+    /// <summary>只读快照：被单调保护挡下的累计帧数（不清零，供主统计行观测）。</summary>
+    public long DroppedDupPtsSnapshot => Interlocked.Read(ref _droppedDupPts);
 
     /// <summary>解码器建起→第一帧出图的毫秒数（-1=本次 Start 后还没出帧）。现场验收首帧看这个。</summary>
     public int FirstFrameLatencyMs => (int)Interlocked.Read(ref _firstFrameLatencyMs);
+
+    /// <summary>协商编码流尺寸（管线 _width/_height，握手/档位协商得到，非实测到达帧尺寸）。</summary>
+    public int StreamWidth => _width;
+    public int StreamHeight => _height;
+
+    /// <summary>解码输出渲染面尺寸（_outWidth/_outHeight，画面绘制与坐标映射用）。</summary>
+    public int RenderWidth => _outWidth;
+    public int RenderHeight => _outHeight;
+
+    /// <summary>是否处于等关键帧重新对齐状态。</summary>
+    public bool Resyncing => _resync;
+
+    /// <summary>已请求关键帧次数。</summary>
+    public long KeyframeRequested => Interlocked.Read(ref _keyframeRequested);
+
+    /// <summary>已收到关键帧包数。</summary>
+    public long KeyframeReceived => Interlocked.Read(ref _keyframeReceived);
+
+    /// <summary>管线 pts 待配对队列长度（在途水位之一）。</summary>
+    public int PipelineQueued { get { lock (_ptsLock) return _ptsQueue.Count; } }
+
+    /// <summary>解码器输入在途帧数（pushed - decoded）。</summary>
+    public long DecoderInFlight => _decoder?.InFlight ?? 0;
+
+    /// <summary>只读快照：解码器累计缺参考帧（POC）告警数（不清零，供主统计行观测）。</summary>
+    public long MissingRefSnapshot => _decoder?.MissingRefCount ?? 0;
+
+    /// <summary>只读快照：解码器累计 DTS 非单调告警数（不清零，仅观测）。</summary>
+    public long DtsSnapshot => _decoder?.DtsCount ?? 0;
+
+    /// <summary>请求一帧关键帧：计数 + 回调（会话可能已断，回调异常吞掉）。</summary>
+    private void RaiseNeedKeyframe()
+    {
+        Interlocked.Increment(ref _keyframeRequested);
+        try { NeedKeyframe?.Invoke(); } catch { /* 会话可能正好断了 */ }
+    }
 
     public VideoPipeline(IVideoSurface surface, string? ffmpegPath)
     {
@@ -143,7 +216,10 @@ public sealed class VideoPipeline : IDisposable
             _height = height;
             _codec = codec;
             _fullChroma = fullChroma;
-            _resync = false;
+            // 换尺寸 = 新码流从头开始，必须等一张 IDR 起头。
+            // 以前这里是 false：新解码器一上来就吃 P 帧，参考帧根本不存在，
+            // 解出来就是成块的坏画面（用户说的"切完分辨率花屏"）。
+            _resync = true;
             _outWidth = outWidth;
             _outHeight = outHeight;
 
@@ -172,21 +248,25 @@ public sealed class VideoPipeline : IDisposable
         }
         else
         {
-            // 复用路径：参数未变，刷新 SPS/PPS 靠下一关键帧；先丢掉管道里的旧积压。
-            // 回退条件：复用期间若出现尺寸错配（新 Start 带不同编码尺寸），会走上面的非复用分支重建；
-            // 花屏 / 解码假活由 RestartDecoder 与积压 resync 兜底（见 FeedCore 的在途帧数判定）。
+            // 复用路径：参数未变（典型是只改了帧率/码率），但被控端那条编码管道已经被重启，
+            // 码流是从一张新 IDR 重新开始的。必须和重建一样等 IDR：继续吃旧 GOP 的 P 帧，
+            // 参考帧属于上一条管道，解出来就是花屏。
             _width = width;
             _height = height;
             _codec = codec;
             _fullChroma = fullChroma;
             _outWidth = outWidth;
             _outHeight = outHeight;
-            _resync = false;
+            _resync = true;
             _decoder!.FlushInput();
         }
 
         StartWatchdog();
-        _surface.OnVideoSize(outWidth, outHeight);
+        // 流尺寸填协商编码尺寸 _width/_height（非实测到达帧尺寸）；渲染面填 outWidth/outHeight。
+        _surface.OnVideoSize(_width, _height, outWidth, outHeight);
+
+        // 新起/复用的解码器都在等 IDR：主动催一帧，别干等被控端那条 GOP 走到底（最多 1 秒空白）。
+        if (_resync && _decoder != null) RaiseNeedKeyframe();
     }
 
     /// <summary>建一个解码器子进程；失败时 _decoder 保持 null。</summary>
@@ -233,9 +313,12 @@ public sealed class VideoPipeline : IDisposable
 
         // 解码器整队清空后，pts 表里的旧条目全对不上号了，一起清掉，
         // 否则"画面延迟"会永久偏掉几百毫秒，看着像管线坏了。
+        // 同时必须重对齐：队列是被"丢掉一半"才清空的，参考帧链已经断了，
+        // 后面那些 P 帧照样喂进去只会出一片子块（花屏），必须等下一张 IDR。
         decoder.QueueFlushed += () =>
         {
-                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
+            _resync = true;
+            lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
         };
 
         // 失活（僵尸/退出）必须立刻被管线看见：以前这个信号只有 Start 的 1.5 秒窗口会读，
@@ -271,7 +354,7 @@ public sealed class VideoPipeline : IDisposable
 
             _decoder?.Dispose();
             _decoder = null;
-                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
+                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
 
             CreateDecoder(_outWidth, _outHeight);
             if (_decoder == null)
@@ -280,6 +363,7 @@ public sealed class VideoPipeline : IDisposable
                 return false;
             }
 
+            _refBurst.Reset();
             _resync = false;
             return true;
         }
@@ -298,8 +382,8 @@ public sealed class VideoPipeline : IDisposable
 
             _resync = true;
             _decoder.FlushInput();
-                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
-            try { NeedKeyframe?.Invoke(); } catch { /* 会话可能正好断了 */ }
+                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
+            RaiseNeedKeyframe();
         }
     }
 
@@ -343,6 +427,14 @@ public sealed class VideoPipeline : IDisposable
                 H264Decoder? cur = _decoder;
                 long now = Environment.TickCount64;
 
+                // 缺参考帧突发：独立于僵尸/失活判定。窗口内 POC 告警密集说明当前 GOP 已被打断，
+                // 靠后续 P 帧救不回来，主动催一帧 IDR 重新起头；零散告警不触发（策略内有阈值+冷却）。
+                if (cur != null && _refBurst.ShouldRequestIdr(cur.MissingRefCount, now))
+                {
+                    Log.Warn($"[解码] 缺参考帧突发（累计 POC={cur.MissingRefCount}），主动请求关键帧");
+                    RaiseNeedKeyframe();
+                }
+
                 // 僵尸判据：喂进去 30 帧以上、一帧没吐出来、而且已经过了 1.2 秒。
                 // 2 分钟黑屏现场就是这个形状：ffmpeg 活着、读码流、滤镜链死在配置阶段、
                 // 客户端只看到"积压 9 帧 → 跳关键帧 → 再来一次"，解码始终 0。
@@ -367,13 +459,13 @@ public sealed class VideoPipeline : IDisposable
 
                 try { cur?.Dispose(); } catch { /* 已经死了 */ }
                 _decoder = null;
-                lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
+                lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
 
                 CreateDecoder(_outWidth, _outHeight);
                 if (_decoder != null)
                 {
                     _resync = true;                 // 新解码器必须从一张 IDR 起头
-                    try { NeedKeyframe?.Invoke(); } catch { /* 会话可能正好断了 */ }
+                    RaiseNeedKeyframe();
                     Log.Info($"[解码] 重建完成：chroma={_decoder.Chroma} out={_outWidth}×{_outHeight}");
                 }
                 else
@@ -393,7 +485,6 @@ public sealed class VideoPipeline : IDisposable
     }
 
     /// <summary>处理一条视频消息（在收包线程同步调用）。</summary>
-
     public void Feed(ReadOnlySpan<byte> payload)
     {
         lock (_gate)
@@ -410,7 +501,8 @@ public sealed class VideoPipeline : IDisposable
 
         if (header.PtsMs != 0)
         {
-            // 两端的毫秒时钟已在握手时对齐，这里直接相减就是"采集→到达"的真实延迟
+            // 延迟差按 pts 与本机时钟相减；对齐状态由 ack 带回（HasClockAlignment），未回传时按旧口径处理。
+            // 量程保护：负值/超 10000ms 不当可信样本，交给上层 _videoLatencyMs 汇总与显示判定。
             int latency = unchecked((int)((uint)Environment.TickCount64 - header.PtsMs));
             if (latency >= 0 && latency < 10_000)
             {
@@ -423,19 +515,18 @@ public sealed class VideoPipeline : IDisposable
 
         if (header.Codec == VideoCodec.H264)
         {
-            // 迟到帧直接丢，连 pts 一起不登记：解码器里垫一套旧帧，等于给画面加固定延迟。
-            // 实测 60fps 下只要堆满一次，之后画面就稳定慢 300~800ms（帧率数字却还是 60）。
-            // 局域网正常 15~40ms，超过 150ms 就是积压，扔掉才是"实时"。
-            if (!header.Keyframe && header.PtsMs != 0)
-            {
-                int age = unchecked((int)((uint)Environment.TickCount64 - header.PtsMs));
-                if (age > 150)
-                {
-                    Interlocked.Increment(ref _droppedLate);
-                    return;
-                }
-            }
+            if (header.Keyframe) Interlocked.Increment(ref _keyframeReceived);
 
+            // 码流尺寸自检（每张 IDR 一次）：解码器是按固定帧字节数读 stdout 的，
+            // 真实分辨率变了却不重建 = 读指针永久错位 = 持续花屏。这里不依赖 DisplayInfo 是否到达。
+            if (header.Keyframe) TryAdoptStreamSize(payload[header.DataOffset..]);
+
+            // 迟到帧**不再**按 pts 年龄丢弃。理由（2026-12-13 现场）：
+            // 1) 丢一个 P 帧，后面整段 GOP 的参考链就断了，解出来是成块的坏画面——花屏就是这么来的；
+            // 2) pts 是两边时钟对齐后的差，MENGYAN 这条链路一旦对齐基差偏了百来毫秒，
+            //    175% 的帧会被判"迟到"全扔掉，画面只剩每秒一张 IDR，看起来就是"卡成幻灯片 + 花屏"。
+            // 延迟控制改由下面"在途帧数"那条本地判据负责（那个数不依赖任何时钟），
+            // 触发时是整段重对齐等 IDR，不会留下半条参考链。
             if (_decoder != null)
             {
                 // ★ 核心：管道里压着几帧，画面就固定慢几帧。
@@ -464,7 +555,7 @@ public sealed class VideoPipeline : IDisposable
                         Log.Warn($"解码管道积压 {inFlight} 帧（上限 {MaxInFlightFrames}），跳到下一个关键帧重新同步"
                                  + $"（已解码 {_decoder.Decoded} 帧、解码器存活 {age}ms）");
                     }
-                    try { NeedKeyframe?.Invoke(); } catch { /* 会话可能正好断了 */ }
+                    RaiseNeedKeyframe();
                 }
 
                 if (_resync)
@@ -476,8 +567,24 @@ public sealed class VideoPipeline : IDisposable
                     }
 
                     _resync = false;
-                                lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
+                    // 重同步后旧时间戳映射全废，单调基线随配对队列一起清零，由这张 IDR 重新立住
+                    _lastAcceptedPts = 0;
+                    lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
                 }
+
+                // 单调 pts 只用于观测，**不再拦帧**。
+                // 2026-12-13 现场：被控端 pts 取自 Environment.TickCount64，Windows 上这个时钟
+                // 只有 ~15.6ms 的分辨率，60fps 帧间隔 16.7ms，一半以上的相邻帧会落在同一个刻度里。
+                // 以前这里判"并列=重复"就 return，等于把每一对里的后一帧丢掉——参考链当场断，
+                // 画面成块花屏、帧率显示 60 实际只解一半。裸 Annex-B 码流没有 pts，
+                // 解码器吃的是纯字节（H264Decoder.Push 里 ptsMs 根本没被用到），
+                // 丢掉这一帧对 ffmpeg 毫无帮助，唯一的后果就是花屏。
+                var ptsDec = PtsGuard.Check(_lastAcceptedPts, header.PtsMs, header.Keyframe);
+                if (ptsDec.Reason is PtsRejectReason.Duplicate or PtsRejectReason.Backward)
+                {
+                    Interlocked.Increment(ref _droppedDupPts);   // 只记账，照常送解码
+                }
+                if (ptsDec.Accept) _lastAcceptedPts = ptsDec.Baseline;
 
                 lock (_ptsLock)
                 {
@@ -509,6 +616,44 @@ public sealed class VideoPipeline : IDisposable
         _surface.OnFrame(buffer, size, header.X, header.Y, header.Width, header.Height, header.PtsMs);
     }
 
+    /// <summary>
+    /// 用 IDR 里自带的 SPS 核对真实编码尺寸；和当前解码器口径不一致就当场重建。
+    /// 调用方已持有 _gate（只在 FeedCore 里调）。
+    /// </summary>
+    private void TryAdoptStreamSize(ReadOnlySpan<byte> accessUnit)
+    {
+        if (_decoder == null) return;
+
+        var dims = SpsSize.Parse(accessUnit);
+        if (dims == null) return;
+        var (nw, nh) = dims.Value;
+        if (nw == _width && nh == _height) return;
+        if (nw < 16 || nh < 16) return;
+
+        // 原来走端侧缩放（out != stream）就保持渲染面不变，让 scale 继续吃新尺寸；
+        // 原来是 1:1 就跟着码流放大，否则渲染面会和码流比例打架。
+        bool wasScaling = _width != _outWidth || _height != _outHeight;
+        int newOutW = wasScaling ? _outWidth : nw;
+        int newOutH = wasScaling ? _outHeight : nh;
+
+        Log.Warn($"[尺寸] 码流实测 {_width}×{_height} → {nw}×{nh}（SPS 核对），重建解码器"
+                 + $"（渲染面 {newOutW}×{newOutH}）");
+
+        try { _decoder.Dispose(); } catch { /* 正在收就收掉 */ }
+        _decoder = null;
+        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
+
+        _width = nw;
+        _height = nh;
+        _outWidth = newOutW;
+        _outHeight = newOutH;
+        CreateDecoder(newOutW, newOutH);
+        _resync = true;
+        _surface.OnVideoSize(_width, _height, _outWidth, _outHeight);
+
+        if (_decoder == null) RaiseNeedKeyframe();
+    }
+
     public void Stop()
     {
         lock (_gate)
@@ -516,8 +661,9 @@ public sealed class VideoPipeline : IDisposable
             _decoder?.Dispose();
             _decoder = null;
             _resync = false;
+            _refBurst.Reset();
 
-                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
+                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
         }
     }
 
@@ -526,7 +672,7 @@ public sealed class VideoPipeline : IDisposable
     {
         lock (_gate)
         {
-                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
+                        lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
         }
     }
 
