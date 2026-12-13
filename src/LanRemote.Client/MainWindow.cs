@@ -415,6 +415,10 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private int _targetFps = 60;
     private int _currentFps = 60;
     private int _rescaleCount;
+    /// <summary>握手早于布局时"延后启动解码器"的轮数，防止布局永远不结果就拖着不起解码器。</summary>
+    private int _sizeDeferCount;
+    /// <summary>启动静默期截止时刻（TickCount64）：期内只变渲染尺寸不重建解码器，先让首帧上屏。</summary>
+    private long _videoSettleUntil;
     private long _lastResizeApplyTicks;
 
     private long _framesReceived;
@@ -2872,11 +2876,47 @@ public sealed partial class MainWindow : Window, IVideoSurface
         // 尺寸没变就不重建解码器——这是二次 Ack 误触发解码器反复重建的最后一道闸。
         if (!force && _rescaleCount > 500) return;
 
+        // 握手比窗口布局早到：此时画面区域还是 0×0，ResolveVideoSize 会退回 1:1 全分辨率，
+        // 解码器就先按 2560×1600 起一次；布局一稳（约 1.4 秒后）又按实际尺寸重建一次。
+        // 两次 ffmpeg 启动叠起来就是"连接要等 5~7 秒才出第一帧"。
+        // 这里先不起解码器，等布局完成（Dispatcher Loaded 优先级）再一次成型。
+        // 最多让两轮：万一布局迟迟没有结果，第三轮照旧按原逻辑启动，绝不留下黑屏。
+        var (areaW, areaH) = VideoAreaPixels();
+        if ((areaW <= 0 || areaH <= 0) && _sizeDeferCount < 2)
+        {
+            _sizeDeferCount++;
+            Log.Info($"[尺寸] 画面区域尚未布局完成（{areaW}×{areaH}），延后启动解码器，避免启动期重建两次");
+            Dispatcher.BeginInvoke(new Action(() => ApplyVideoSize(true)),
+                System.Windows.Threading.DispatcherPriority.Loaded);
+            return;
+        }
+        _sizeDeferCount = 0;
+
         var (encW, encH, renW, renH) = ResolveVideoSize();
         bool same = encW == _encodeWidth && encH == _encodeHeight
                     && renW == _renderWidth && renH == _renderHeight;
         if (same) return;
 
+        // 启动静默期：会话刚起来这会儿，窗口布局还没定型（先 0×0、再 1448×904），
+        // 渲染尺寸会跟着变一次。编码尺寸没变就只是"本机画多大"的问题，没必要为了它
+        // 把解码器推倒重建——重建要重新等关键帧，用户看到的就是"连接要等五六秒"。
+        // 静默期内先沿用当前解码面（界面按比例拉伸显示，画面照样能看），
+        // 等静默期结束再一次性按最终尺寸重对齐（那时画面已在，旧画面保留到新帧）。
+        long nowTicks = Environment.TickCount64;
+        bool encSame = encW == _encodeWidth && encH == _encodeHeight && _encodeWidth > 0;
+        if (encSame && nowTicks < _videoSettleUntil)
+        {
+            int waitMs = (int)Math.Min(_videoSettleUntil - nowTicks, 8000);
+            Log.Info($"[尺寸] 启动静默期内渲染尺寸 {_renderWidth}×{_renderHeight} → {renW}×{renH}："
+                     + $"先不重建解码器（{waitMs}ms 后按最终尺寸重对齐，期间界面拉伸显示）");
+            _ = Task.Delay(waitMs).ContinueWith(_ =>
+                Dispatcher.BeginInvoke(new Action(() => ApplyVideoSize(true))));
+            return;
+        }
+
+        // 第一次给这个会话起解码器，就是"连接开始"。从这里往后 4.5 秒算启动静默期：
+        // 比布局定型（约 1.4 秒）+ 首帧（约 2.2 秒）都长，足够让第一帧先上屏。
+        if (_encodeWidth == 0) _videoSettleUntil = nowTicks + 4500;
         _encodeWidth = encW;
         _encodeHeight = encH;
         _renderWidth = renW;
