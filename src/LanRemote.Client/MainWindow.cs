@@ -2267,7 +2267,18 @@ public sealed partial class MainWindow : Window, IVideoSurface
         return _session is { IsConnected: true };
     }
 
-    private void OnHandshake(HelloAckMessage ack) => ApplyHandshake(ack);
+    private void OnHandshake(HelloAckMessage ack)
+    {
+        ApplyHandshake(ack);
+
+        // 连接从干净状态起步：显式把被控端置为"不静音"，本机开关同步为关。
+        // 不继承上一次会话的静音，也不让上一次遗留的系统静音把这一路声音掐掉。
+        if ((ack.Capabilities & AgentCapabilities.AudioMute) != 0)
+        {
+            _muteSwitch.IsChecked = false;
+            _session?.SendControl(ControlAction.MuteOff);
+        }
+    }
 
     /// <summary>
     /// 握手回填（能力位 / 显示器清单 / 缩放 / 尺寸 / 最近连接 / 版本闸门）。

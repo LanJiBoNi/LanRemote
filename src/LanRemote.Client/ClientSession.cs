@@ -272,6 +272,10 @@ public sealed class ClientSession : IDisposable
             Interlocked.Exchange(ref _diagBytes, 0);
             _diagSampleTicks = 0;
 
+            // 首次连接也必须武装音频：此前只有"二次 HelloAck / 重连"才建接收器，
+            // 正常首连时 _audio 为 null，AudioFrame 全被丢弃 → 控制端全程无声。
+            ArmAudio(ack);
+
             HandshakeCompleted?.Invoke(ack);
             HandshakeCompletedOnce = true;
 
@@ -644,14 +648,17 @@ public sealed class ClientSession : IDisposable
     /// <summary>重连成功后重新武装音频：换一个新接收器（旧抖动缓冲里的残帧随实例一起丢弃）。</summary>
     private void ReArmAudio()
     {
+        if (_lastAck != null) ArmAudio(_lastAck);
+    }
+
+    /// <summary>按握手回执武装音频接收器：首连、二次 Ack、重连三条路径统一走这里。</summary>
+    private void ArmAudio(HelloAckMessage ack)
+    {
         try { _audio?.Dispose(); } catch { /* 退出路径异常忽略 */ }
         _audio = null;
 
         _audio = new ClientAudioReceiver();
-        if (_lastAck != null)
-        {
-            _audio.SetPeerSupported((_lastAck.Capabilities & AgentCapabilities.Audio) != 0);
-        }
+        _audio.SetPeerSupported((ack.Capabilities & AgentCapabilities.Audio) != 0);
         _audio.Start();
     }
 

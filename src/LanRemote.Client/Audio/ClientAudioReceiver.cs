@@ -25,6 +25,9 @@ public sealed class ClientAudioReceiver : IDisposable
     private long _droppedLate;
     /// <summary>本统计窗口内实际送进播放设备的采样峰值（0..32767）：0% 说明收到的是静音。</summary>
     private long _peakThisWindow;
+    private long _dcSumThisWindow;
+    private long _sqSumThisWindow;
+    private long _sampleCountThisWindow;
     private long _lastStatsTicks;
 
     private readonly List<long> _latencies = new(120);
@@ -121,14 +124,23 @@ public sealed class ClientAudioReceiver : IDisposable
     private void TrackPeak(byte[] pcm)
     {
         int peak = 0;
+        long sum = 0;
+        long sq = 0;
+        int count = 0;
         for (int i = 0; i + 1 < pcm.Length; i += 2)
         {
             int s = (short)(pcm[i] | (pcm[i + 1] << 8));
             int abs = s == short.MinValue ? short.MaxValue : Math.Abs(s);
             if (abs > peak) peak = abs;
+            sum += s;
+            sq += (long)s * s;
+            count++;
         }
 
         if (peak > Interlocked.Read(ref _peakThisWindow)) Interlocked.Exchange(ref _peakThisWindow, peak);
+        Interlocked.Add(ref _dcSumThisWindow, sum);
+        Interlocked.Add(ref _sqSumThisWindow, sq);
+        Interlocked.Add(ref _sampleCountThisWindow, count);
     }
 
     private void RecordLatency(long ms)
@@ -161,9 +173,16 @@ public sealed class ClientAudioReceiver : IDisposable
         int bufferedMs = _jitter.BufferedMs;
         _lastStatsTicks = now;
 
+        long peakWindow = Interlocked.Exchange(ref _peakThisWindow, 0);
+        long dcSum = Interlocked.Exchange(ref _dcSumThisWindow, 0);
+        long sqSum = Interlocked.Exchange(ref _sqSumThisWindow, 0);
+        long sampleCount = Interlocked.Exchange(ref _sampleCountThisWindow, 0);
+        int dcPct = sampleCount == 0 ? 0 : (int)(Math.Abs(dcSum / (double)sampleCount) * 100 / 32768);
+        int rmsPct = sampleCount == 0 ? 0 : (int)(Math.Sqrt(sqSum / (double)sampleCount) * 100 / 32768);
+
         Log.Info($"音频：采集 {Math.Round(receivedMs / seconds)} ms/s，发包 {Math.Round(received / seconds)}/s，"
                + $"播放 {Math.Round(playedMs / seconds)} ms/s，缓冲 {bufferedMs} ms，"
-               + $"峰值 {Interlocked.Exchange(ref _peakThisWindow, 0) * 100 / 32768}%"
+               + $"峰值 {peakWindow * 100 / 32768}%，直流 {dcPct}%，有效值 {rmsPct}%"
                + (droppedLate > 0 ? $"，迟到丢帧 {droppedLate}" : string.Empty));
 
         int p50 = Percentile(50);

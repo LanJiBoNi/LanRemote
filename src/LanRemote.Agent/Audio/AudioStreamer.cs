@@ -29,6 +29,11 @@ public sealed class AudioStreamer : IDisposable
     /// <summary>本统计窗口内的采样峰值（0..32767）。用来一眼分辨"链路在跑但采到的是静音"。</summary>
     private long _peakThisWindow;
 
+    /// <summary>本窗口直流偏移与平方和：峰值恒定但直流≈峰值 → 采到的是直流噪声，不是真实声音。</summary>
+    private long _dcSumThisWindow;
+    private long _sqSumThisWindow;
+    private long _sampleCountThisWindow;
+
     private long _lastStatsTicks;
 
     public AudioStreamer(Func<MessageType, byte[], bool> write,
@@ -108,13 +113,21 @@ public sealed class AudioStreamer : IDisposable
             if (shorts == 0) continue;
 
             int peak = 0;
+            long sum = 0;
+            long sq = 0;
             for (int i = 0; i < shorts; i++)
             {
-                int abs = shortBuf[i] == short.MinValue ? short.MaxValue : Math.Abs((int)shortBuf[i]);
-                if (abs > peak) peak = abs;
+                int v = shortBuf[i];
+                long abs = v == short.MinValue ? short.MaxValue : Math.Abs((long)v);
+                if (abs > peak) peak = (int)abs;
+                sum += v;
+                sq += (long)v * v;
             }
 
             if (peak > Interlocked.Read(ref _peakThisWindow)) Interlocked.Exchange(ref _peakThisWindow, peak);
+            Interlocked.Add(ref _dcSumThisWindow, sum);
+            Interlocked.Add(ref _sqSumThisWindow, sq);
+            Interlocked.Add(ref _sampleCountThisWindow, shorts);
 
             int outShorts = resampler.Process(shortBuf.AsSpan(0, shorts), resampleBuf);
             if (outShorts == 0) continue;
@@ -196,8 +209,15 @@ public sealed class AudioStreamer : IDisposable
             int capturedMs = (int)Math.Round(captured / (double)AudioFormat.SampleRate * 1000 / seconds);
             int packetsPerSec = (int)Math.Round(sent / seconds);
 
+            long peakWindow = Interlocked.Exchange(ref _peakThisWindow, 0);
+            long dcSum = Interlocked.Exchange(ref _dcSumThisWindow, 0);
+            long sqSum = Interlocked.Exchange(ref _sqSumThisWindow, 0);
+            long count = Interlocked.Exchange(ref _sampleCountThisWindow, 0);
+            int dcPct = count == 0 ? 0 : (int)(Math.Abs(dcSum / (double)count) * 100 / 32768);
+            int rmsPct = count == 0 ? 0 : (int)(Math.Sqrt(sqSum / (double)count) * 100 / 32768);
+
             Log.Info($"音频：采集 {capturedMs} ms/s，发包 {packetsPerSec}/s，丢帧 {dropped}"
-                     + $"，峰值 {Interlocked.Exchange(ref _peakThisWindow, 0) * 100 / 32768}%");
+                     + $"，峰值 {peakWindow * 100 / 32768}%，直流 {dcPct}%，有效值 {rmsPct}%");
         }
     }
 
