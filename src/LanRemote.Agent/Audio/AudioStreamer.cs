@@ -25,6 +25,9 @@ public sealed class AudioStreamer : IDisposable
     /// <summary>true = 采集源是虚拟音频设备（音色干净），控制端不做补偿均衡。</summary>
     private volatile bool _cleanSource;
 
+    /// <summary>被控端本地回放：把同一份 PCM 渲染回切换前的物理端点，本机也能听见。</summary>
+    private LocalAudioMonitor? _monitor;
+
     /// <summary>发送环形缓冲：最多 12 帧（240ms），满了丢最旧。</summary>
     private readonly JitterBuffer _ring = new(12);
     private uint _seq;
@@ -63,7 +66,29 @@ public sealed class AudioStreamer : IDisposable
                 _router = router;
                 _cleanSource = true;
                 Log.Ok($"音频：默认输出已切到虚拟音频设备「{router.DeviceName}」"
-                       + "（本地不再发声，端点静音也照常采集；断开时自动还原）");
+                       + "（端点静音也照常采集；断开时自动还原）");
+
+                // 本机也要出声：把同一份 PCM 渲染回切换前的物理端点。
+                // 只有在虚拟路由生效时才开——否则采集源就是物理端点，回放会自激。
+                if (LocalAudioMonitor.Enabled)
+                {
+                    var monitor = new LocalAudioMonitor();
+                    if (monitor.Open(router.OriginalMultimediaId, out string monitorError))
+                    {
+                        _monitor = monitor;
+                        Log.Ok($"音频：本地回放已挂到「{router.OriginalMultimediaName}」"
+                               + "（被控端本机照常发声；静音/音量归零后本地同样不出声，控制端不受影响）");
+                    }
+                    else
+                    {
+                        monitor.Dispose();
+                        Log.Warn($"音频：本地回放未启动（{monitorError}），被控端本机听不到声音");
+                    }
+                }
+                else
+                {
+                    Log.Info("音频：本地回放被 LANREMOTE_AUDIO_MONITOR=0 关闭");
+                }
             }
             else
             {
@@ -178,6 +203,7 @@ public sealed class AudioStreamer : IDisposable
                     Pcm = pcm,
                 };
                 _ring.Enqueue(frame);
+                _monitor?.Enqueue(pcm);
             }
         }
     }
@@ -258,6 +284,19 @@ public sealed class AudioStreamer : IDisposable
 
         // 会话收尾必须还原默认音频端点：用户规则是"每次退出，所有东西恢复原状"，
         // 不能把被控端的声音留在虚拟设备上（那样本地会一直没声音）。
+        try
+        {
+            _monitor?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"音频：关闭本地回放异常：{ex.Message}");
+        }
+        finally
+        {
+            _monitor = null;
+        }
+
         try
         {
             _router?.Dispose();

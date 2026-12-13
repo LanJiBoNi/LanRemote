@@ -34,6 +34,12 @@ internal sealed class VirtualAudioRouter : IDisposable
     public string DeviceId { get; private set; } = string.Empty;
     public string DeviceName { get; private set; } = string.Empty;
 
+    /// <summary>切换前 eMultimedia 的默认端点 id：被控端本地回放要往这个端点写，才能真正出声。</summary>
+    public string OriginalMultimediaId { get; private set; } = string.Empty;
+
+    /// <summary>切换前默认端点的名字（本地回放失败时打日志用）。</summary>
+    public string OriginalMultimediaName { get; private set; } = string.Empty;
+
     public static bool Enabled =>
         !string.Equals(Environment.GetEnvironmentVariable("LANREMOTE_AUDIO_VIRTUAL"), "0",
             StringComparison.Ordinal);
@@ -113,6 +119,11 @@ internal sealed class VirtualAudioRouter : IDisposable
                     if (current.GetId(out string currentId) == 0 && !string.IsNullOrEmpty(currentId))
                     {
                         _saved.Add(((int)role, currentId));
+                        if (role == WasapiInterop.ERole.eMultimedia)
+                        {
+                            OriginalMultimediaId = currentId;
+                            OriginalMultimediaName = WasapiInterop.FriendlyName(current);
+                        }
                     }
                 }
                 finally

@@ -13,6 +13,11 @@ internal static class WasapiInterop
     public static readonly Guid CLSID_MMDeviceEnumerator = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
     public static readonly Guid IID_IAudioClient = new("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2");
     public static readonly Guid IID_IAudioCaptureClient = new("C8ADBD64-E71E-48A0-A4DE-185C395CD317");
+    public static readonly Guid IID_IAudioRenderClient = new("F294ACFC-3146-4483-A7BF-ADDCA7C260E2");
+
+    /// <summary>共享模式下允许客户端用非混音格式，由系统做 SRC 转换（本地回放用）。</summary>
+    public const int AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = unchecked((int)0x80000000);
+    public const int AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000;
 
     public const int AUDCLNT_SHAREMODE_SHARED = 0;
     public const int AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000;
@@ -191,6 +196,16 @@ internal static class WasapiInterop
             out long devicePosition, out long qpcPosition);
         [PreserveSig] int ReleaseBuffer(int numFrames);
         [PreserveSig] int GetNextPacketSize(out int numFrames);
+    }
+
+    /// <summary>渲染端：往端点写 PCM（被控端本地回放）。vtable 只有取缓冲/交缓冲两个槽位。</summary>
+    [ComImport]
+    [Guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IAudioRenderClient
+    {
+        [PreserveSig] int GetBuffer(int numFramesRequested, out IntPtr data);
+        [PreserveSig] int ReleaseBuffer(int numFramesWritten, int flags);
     }
 
     /// <summary>
