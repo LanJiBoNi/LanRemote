@@ -19,6 +19,7 @@ public sealed class RenderPlayback : IDisposable
     private WasapiInterop.WAVEFORMATEX _format;
     private bool _isFloat;
     private bool _open;
+    private int _bufferFrames;
     private bool _disposed;
 
     private PcmResampler? _resampler;
@@ -26,18 +27,43 @@ public sealed class RenderPlayback : IDisposable
     private readonly short[] _mixShort = new short[8192];
     private readonly byte[] _mixBytes = new byte[32768];
 
+    /// <summary>一阶高通状态（左右声道各一套），用于去掉直流/次声。</summary>
+    private float _hpX1, _hpY1, _hpX2, _hpY2;
+
+    /// <summary>一阶高通（约 20Hz）：y[n] = a·(y[n-1] + x[n] - x[n-1])。</summary>
+    private static short HighPass(ref float x1, ref float y1, short sample)
+    {
+        const float a = 0.9973f;
+        float x = sample;
+        float y = a * (y1 + x - x1);
+        x1 = x;
+        y1 = y;
+        if (y > short.MaxValue) return short.MaxValue;
+        if (y < short.MinValue) return short.MinValue;
+        return (short)y;
+    }
+
     public bool IsOpen => _open;
     public int Channels => _format.nChannels;
     public int SampleRate => (int)_format.nSamplesPerSec;
 
+    /// <summary>设备混合格式的位深与是否 float：用于确认写缓冲的转换路径没走错。</summary>
+    public int BitsPerSample => _format.wBitsPerSample;
+    public bool IsFloatFormat => _isFloat;
+
+    /// <summary>实际打开的端点名（日志与排查用）。</summary>
+    public string DeviceName { get; private set; } = string.Empty;
+
+    /// <summary>实际打开的端点 ID，用于检测用户中途切换默认播放设备。</summary>
+    public string DeviceId { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// 打开默认播放设备。必须先取默认端点：多声卡机器上"枚举第一个"往往是
+    /// 麦克风耳机口 / HDMI / 虚拟声卡，声音播进去用户一点也听不到。
+    /// </summary>
     public bool Open(out string error)
     {
         error = string.Empty;
-        object? enumeratorObject = null;
-        object? collectionObject = null;
-        WasapiInterop.IMMDevice? winnerDevice = null;
-        WasapiInterop.IAudioClient? winnerClient = null;
-        WasapiInterop.IAudioRenderClient? winnerRender = null;
         string lastError = "无活动渲染端点";
 
         try
@@ -49,125 +75,204 @@ public sealed class RenderPlayback : IDisposable
                 return false;
             }
 
-            enumeratorObject = Activator.CreateInstance(type);
-            var enumerator = (WasapiInterop.IMMDeviceEnumerator)enumeratorObject!;
+            object? enumeratorObject = Activator.CreateInstance(type);
+            if (enumeratorObject is not WasapiInterop.IMMDeviceEnumerator enumerator)
+            {
+                error = "MMDeviceEnumerator 类型不匹配";
+                return false;
+            }
 
+            // 1) 默认播放设备优先：多媒体角色（浏览器/播放器/游戏）→ 控制台角色（旧接口/系统音效）
+            foreach (var role in new[] { WasapiInterop.ERole.eMultimedia, WasapiInterop.ERole.eConsole })
+            {
+                WasapiInterop.IMMDevice? device = null;
+                try
+                {
+                    if (enumerator.GetDefaultAudioEndpoint(WasapiInterop.EDataFlow.eRender, role, out device) != 0
+                        || device == null)
+                    {
+                        continue;
+                    }
+
+                    if (TryBind(device))
+                    {
+                        _enumeratorObject = enumeratorObject;
+                        Finish(device);
+                        return true;
+                    }
+
+                    lastError = $"默认设备（{role}）不可用";
+                    Release(ref device);
+                }
+                catch (Exception ex)
+                {
+                    lastError = $"默认设备（{role}）异常：{ex.Message}";
+                    Release(ref device);
+                }
+            }
+
+            // 2) 兜底：枚举所有活动端点
             int hr = enumerator.EnumAudioEndpoints(
                 WasapiInterop.EDataFlow.eRender, 0x1 /* DEVICE_STATE_ACTIVE */,
                 out WasapiInterop.IMMDeviceCollection? collection);
             if (hr != 0 || collection == null)
             {
-                error = $"枚举渲染端点失败（0x{hr:X8}）";
+                error = $"{lastError}；枚举渲染端点失败（0x{hr:X8}）";
                 return false;
             }
 
-            collectionObject = collection;
-            collection.GetCount(out int count);
-
-            for (int i = 0; i < count; i++)
+            try
             {
-                WasapiInterop.IMMDevice? device = null;
-                WasapiInterop.IAudioClient? client = null;
-                WasapiInterop.IAudioRenderClient? render = null;
-                IntPtr mixPtr = IntPtr.Zero;
-
-                try
+                collection.GetCount(out int count);
+                for (int i = 0; i < count; i++)
                 {
-                    if (collection.Item(i, out device) != 0 || device == null) continue;
-
-                    var iidClient = WasapiInterop.IID_IAudioClient;
-                    hr = device.Activate(ref iidClient, 23, IntPtr.Zero, out object clientInstance);
-                    if (hr != 0 || clientInstance is not WasapiInterop.IAudioClient activatedClient)
+                    WasapiInterop.IMMDevice? device = null;
+                    try
                     {
-                        lastError = $"端点 {i} 激活失败（0x{hr:X8}）";
-                        continue;
-                    }
+                        if (collection.Item(i, out device) != 0 || device == null) continue;
+                        if (TryBind(device))
+                        {
+                            _enumeratorObject = enumeratorObject;
+                            _collectionObject = collection;
+                            Finish(device);
+                            return true;
+                        }
 
-                    client = activatedClient;
-                    hr = client.GetMixFormat(out mixPtr);
-                    if (hr != 0 || mixPtr == IntPtr.Zero)
+                        lastError = $"端点 {i} 不可用";
+                        Release(ref device);
+                    }
+                    catch (Exception ex)
                     {
-                        lastError = $"端点 {i} 混合格式不可用（mix=0x{hr:X8}）";
-                        if (mixPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(mixPtr);
-                        continue;
+                        lastError = $"端点 {i} 异常：{ex.Message}";
+                        Release(ref device);
                     }
-
-                    long bufferHns = 200 * 10_000;
-                    var sessionGuid = Guid.Empty;
-                    hr = client.Initialize(WasapiInterop.AUDCLNT_SHAREMODE_SHARED, 0, bufferHns, 0,
-                        mixPtr, ref sessionGuid);
-                    if (hr != 0)
-                    {
-                        lastError = $"端点 {i} 初始化失败（0x{hr:X8}）";
-                        Marshal.FreeCoTaskMem(mixPtr);
-                        continue;
-                    }
-
-                    var iidRender = WasapiInterop.IID_IAudioRenderClient;
-                    hr = client.GetService(ref iidRender, out object renderInstance);
-                    if (hr != 0 || renderInstance is not WasapiInterop.IAudioRenderClient activatedRender)
-                    {
-                        lastError = $"端点 {i} 渲染服务失败（0x{hr:X8}）";
-                        continue;
-                    }
-
-                    render = activatedRender;
-                    hr = client.Start();
-                    if (hr != 0)
-                    {
-                        lastError = $"端点 {i} 启动播放失败（0x{hr:X8}）";
-                        continue;
-                    }
-
-                    winnerDevice = device;
-                    winnerClient = client;
-                    winnerRender = render;
-                    _mixFormatPtr = mixPtr;
-                    _format = Marshal.PtrToStructure<WasapiInterop.WAVEFORMATEX>(mixPtr);
-                    _isFloat = DetectFloat(mixPtr, _format.wFormatTag);
-                    break;
                 }
-                catch (Exception ex)
+            }
+            finally
+            {
+                if (_collectionObject == null && Marshal.IsComObject(collection))
                 {
-                    lastError = $"端点 {i} 异常：{ex.Message}";
-                    Release(ref render);
-                    Release(ref client);
-                    Release(ref device);
-                    if (mixPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(mixPtr);
+                    Marshal.ReleaseComObject(collection);
                 }
             }
 
-            if (winnerClient == null)
-            {
-                error = lastError;
-                return false;
-            }
-
-            _resampler = new PcmResampler(AudioFormat.SampleRate, AudioFormat.Channels, SampleRate);
-            _enumeratorObject = enumeratorObject;
-            _collectionObject = collectionObject;
-            _device = winnerDevice;
-            _client = winnerClient;
-            _render = winnerRender;
-            _open = true;
-            return true;
-        }
-        catch (Exception ex)
-        {
-            error = $"{ex.GetType().Name}: {ex.Message}";
-            Release(ref winnerRender);
-            Release(ref winnerClient);
-            Release(ref winnerDevice);
-            if (collectionObject != null && Marshal.IsComObject(collectionObject))
-            {
-                Marshal.ReleaseComObject(collectionObject);
-            }
+            error = lastError;
             if (enumeratorObject != null && Marshal.IsComObject(enumeratorObject))
             {
                 Marshal.ReleaseComObject(enumeratorObject);
             }
 
             return false;
+        }
+        catch (Exception ex)
+        {
+            error = $"{ex.GetType().Name}: {ex.Message}";
+            return false;
+        }
+    }
+
+    private void Finish(WasapiInterop.IMMDevice device)
+    {
+        DeviceName = WasapiInterop.FriendlyName(device) ?? "未知设备";
+        DeviceId = WasapiInterop.DeviceId(device) ?? string.Empty;
+        _device = device;
+        _open = true;
+    }
+
+    /// <summary>把一个端点初始化成可用的共享模式渲染客户端；失败时自行释放，不污染字段。</summary>
+    private bool TryBind(WasapiInterop.IMMDevice device)
+    {
+        WasapiInterop.IAudioClient? client = null;
+        WasapiInterop.IAudioRenderClient? render = null;
+        IntPtr mixPtr = IntPtr.Zero;
+        bool ok = false;
+
+        try
+        {
+            var iidClient = WasapiInterop.IID_IAudioClient;
+            if (device.Activate(ref iidClient, 23, IntPtr.Zero, out object clientInstance) != 0
+                || clientInstance is not WasapiInterop.IAudioClient activatedClient)
+            {
+                return false;
+            }
+
+            client = activatedClient;
+
+            if (client.GetMixFormat(out mixPtr) != 0 || mixPtr == IntPtr.Zero) return false;
+
+            long bufferHns = 200 * 10_000;
+            var sessionGuid = Guid.Empty;
+            if (client.Initialize(WasapiInterop.AUDCLNT_SHAREMODE_SHARED, 0, bufferHns, 0,
+                    mixPtr, ref sessionGuid) != 0)
+            {
+                return false;
+            }
+
+            var iidRender = WasapiInterop.IID_IAudioRenderClient;
+            if (client.GetService(ref iidRender, out object renderInstance) != 0
+                || renderInstance is not WasapiInterop.IAudioRenderClient activatedRender)
+            {
+                return false;
+            }
+
+            render = activatedRender;
+
+            if (client.Start() != 0) return false;
+
+            if (client.GetBufferSize(out int bufferFrames) == 0) _bufferFrames = bufferFrames;
+
+            _client = client;
+            _render = render;
+            _mixFormatPtr = mixPtr;
+            _format = Marshal.PtrToStructure<WasapiInterop.WAVEFORMATEX>(mixPtr);
+            _isFloat = DetectFloat(mixPtr, _format.wFormatTag);
+            _resampler = new PcmResampler(AudioFormat.SampleRate, AudioFormat.Channels, (int)_format.nSamplesPerSec);
+            ok = true;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (!ok)
+            {
+                Release(ref render);
+                Release(ref client);
+                if (mixPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(mixPtr);
+            }
+        }
+    }
+
+    /// <summary>用户中途把默认播放设备换掉时返回 true，交由调用方重开。</summary>
+    public bool DefaultDeviceChanged()
+    {
+        if (!_open || string.IsNullOrEmpty(DeviceId)
+            || _enumeratorObject is not WasapiInterop.IMMDeviceEnumerator enumerator)
+        {
+            return false;
+        }
+
+        WasapiInterop.IMMDevice? device = null;
+        try
+        {
+            if (enumerator.GetDefaultAudioEndpoint(WasapiInterop.EDataFlow.eRender,
+                    WasapiInterop.ERole.eMultimedia, out device) != 0 || device == null)
+            {
+                return false;
+            }
+
+            string? id = WasapiInterop.DeviceId(device);
+            return id != null && !string.Equals(id, DeviceId, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            Release(ref device);
         }
     }
 
@@ -178,7 +283,10 @@ public sealed class RenderPlayback : IDisposable
 
         try
         {
-            int subFormatOffset = Marshal.SizeOf<WasapiInterop.WAVEFORMATEX>() + 6;
+            // WAVEFORMATEX 在内存里恒为 18 字节，不能用 Marshal.SizeOf（会补到 20，偏移算成 26，
+            // 读到垃圾 GUID，float 判 false，于是把 int 当 float 写进设备缓冲 → 出去的是静音）。
+            // 正确偏移 = 18 + wValidBitsPerSample(2) + dwChannelMask(4) = 24。
+            const int subFormatOffset = 18 + 6;
             var subFormat = Marshal.PtrToStructure<Guid>(formatPtr + subFormatOffset);
             return subFormat == WasapiInterop.SUBFORMAT_IEEE_FLOAT;
         }
@@ -216,6 +324,12 @@ public sealed class RenderPlayback : IDisposable
         {
             short l = _mixShort[f * 2];
             short r = _mixShort[f * 2 + 1];
+
+            // 远程音频里常带次声/直流（游戏低频、采集端点音量后的偏移）。这类能量占满峰值余量，
+            // 但人耳几乎听不到，主观上就是"闷"、还容易让功放/耳机发出嗡嗡声，先做一级 20Hz 高通。
+            l = HighPass(ref _hpX1, ref _hpY1, l);
+            r = HighPass(ref _hpX2, ref _hpY2, r);
+
             for (int c = 0; c < ch; c++)
             {
                 short s = ch == 1 ? (short)((l + r) / 2) : c == 0 ? l : r;
@@ -235,13 +349,24 @@ public sealed class RenderPlayback : IDisposable
             }
         }
 
-        int hr = _render.GetBuffer(stereoFrames, out IntPtr ptr);
+        int frames = stereoFrames;
+
+        // 设备缓冲剩余空间不足时按"能写多少写多少"处理：直接要整帧会被拒（GetBuffer 返回非 0），
+        // 那一帧就整段丢掉，听感就是周期性爆音。
+        if (_client != null && _bufferFrames > 0 && _client.GetCurrentPadding(out int padding) == 0)
+        {
+            int available = _bufferFrames - padding;
+            if (available <= 0) return;
+            if (frames > available) frames = available;
+        }
+
+        int hr = _render.GetBuffer(frames, out IntPtr ptr);
         if (hr != 0) return;
 
         try
         {
-            Marshal.Copy(_mixBytes, 0, ptr, frameBytes * stereoFrames);
-            _render.ReleaseBuffer(stereoFrames, 0);
+            Marshal.Copy(_mixBytes, 0, ptr, frameBytes * frames);
+            _render.ReleaseBuffer(frames, 0);
         }
         catch
         {

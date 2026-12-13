@@ -9,9 +9,16 @@ namespace LanRemote.Client.Audio;
 /// </summary>
 public sealed class ClientAudioReceiver : IDisposable
 {
-    /// <summary>抖动缓冲目标深度 60ms；容量按帧长推导，迟到 >150ms 的帧在播放侧再丢一道。</summary>
-    private const int TargetBufferMs = 60;
-    private readonly JitterBuffer _jitter = new(Math.Max(1, TargetBufferMs / AudioFormat.FrameMs));
+    /// <summary>开播前先攒 60ms（3 帧）再出流：一上来说喂就喂会让设备缓冲反复饿死，听感是"滋滋"爆音。</summary>
+    private const int PrerollMs = 60;
+
+    /// <summary>抖动缓冲容量取 300ms，必须明显大于 preroll，否则永远攒不够、每帧都在丢。</summary>
+    private const int CapacityMs = 300;
+
+    private readonly JitterBuffer _jitter = new(Math.Max(1, CapacityMs / AudioFormat.FrameMs));
+
+    /// <summary>设备饿死时补的静音帧（保持出流节奏，避免台阶式断点）。</summary>
+    private static readonly byte[] SilenceFrame = new byte[AudioFormat.BytesPerFrame];
     private Thread? _playThread;
     private volatile bool _running;
     private bool _supported;
@@ -29,6 +36,7 @@ public sealed class ClientAudioReceiver : IDisposable
     private long _sqSumThisWindow;
     private long _sampleCountThisWindow;
     private long _lastStatsTicks;
+    private long _tickCount;
 
     private readonly List<long> _latencies = new(120);
     private readonly object _latLock = new();
@@ -62,6 +70,10 @@ public sealed class ClientAudioReceiver : IDisposable
 
     private void PlayLoop()
     {
+        long nextDueMs = 0;
+        long emptySinceMs = 0;
+        bool prerolled = false;
+
         while (_running)
         {
             if (!_supported)
@@ -77,9 +89,42 @@ public sealed class ClientAudioReceiver : IDisposable
                 continue;
             }
 
+            // 攒够 preroll 再开播：设备拿到第一帧之前属于"未武装"状态
+            if (!prerolled)
+            {
+                if (_jitter.BufferedMs < PrerollMs)
+                {
+                    Thread.Sleep(5);
+                    MaybeLogStats();
+                    continue;
+                }
+
+                prerolled = true;
+                nextDueMs = Environment.TickCount64;
+                emptySinceMs = 0;
+            }
+
+            // 固定 20ms 节拍出流：网络是突发的，设备是按时的，这里必须由时钟驱动
+            long now = Environment.TickCount64;
+            if (now < nextDueMs)
+            {
+                int wait = (int)Math.Min(5, nextDueMs - now);
+                Thread.Sleep(wait > 0 ? wait : 1);
+                MaybeLogStats();
+                continue;
+            }
+
+            nextDueMs += AudioFormat.FrameMs;
+            if (nextDueMs < now - 500)
+            {
+                // 线程被长时间挂起（休眠/调页/断线）后不要一次补一大串，直接从当前时间续上
+                nextDueMs = now;
+            }
+
+            byte[] pcm = SilenceFrame;
+            bool hasData = false;
             if (_jitter.TryDequeue(out var frame))
             {
-                long now = Environment.TickCount64;
                 long age = now - (long)frame.TicksMs;
                 if (age is > 150 or < -1000)
                 {
@@ -87,17 +132,32 @@ public sealed class ClientAudioReceiver : IDisposable
                 }
                 else
                 {
-                    _player.FeedFrame(frame.Pcm);
+                    pcm = frame.Pcm;
+                    hasData = true;
                     TrackPeak(frame.Pcm);
-                    Interlocked.Increment(ref _playedFrames);
-                    Interlocked.Add(ref _playedMs, AudioFormat.FrameMs);
                     if (age >= 0 && age < 1000) RecordLatency(age);
                 }
             }
+
+            if (hasData)
+            {
+                emptySinceMs = 0;
+                Interlocked.Increment(ref _playedFrames);
+                Interlocked.Add(ref _playedMs, AudioFormat.FrameMs);
+            }
             else
             {
-                Thread.Sleep(5);
+                // 没数据也要按节拍补静音，否则设备缓冲出现断点 → 爆音/滋滋
+                if (emptySinceMs == 0) emptySinceMs = now;
+                if (now - emptySinceMs > 200)
+                {
+                    // 断流太久（静音/切设备/网络抖动）：重新走一次 preroll，避免半空缓冲一路跑
+                    prerolled = false;
+                    emptySinceMs = 0;
+                }
             }
+
+            _player.FeedFrame(pcm);
 
             MaybeLogStats();
         }
@@ -111,7 +171,8 @@ public sealed class ClientAudioReceiver : IDisposable
         if (player.Open(out string error))
         {
             _player = player;
-            Log.Ok($"音频：播放已打开（{player.SampleRate}Hz/{player.Channels}ch）");
+            Log.Ok($"音频：播放已打开（{player.SampleRate}Hz/{player.Channels}ch/{player.BitsPerSample}bit"
+                   + $"{(player.IsFloatFormat ? " float" : string.Empty)}，端点={player.DeviceName}）");
         }
         else
         {
@@ -163,6 +224,14 @@ public sealed class ClientAudioReceiver : IDisposable
 
         long elapsed = now - _lastStatsTicks;
         if (elapsed < 1000) return;
+
+        // 用户中途把默认播放设备换掉（插耳机/切 HDMI）时跟着换，否则下一秒就听不见了
+        if (++_tickCount % 5 == 0 && _player != null && _player.DefaultDeviceChanged())
+        {
+            Log.Info("音频：默认播放设备已变化，重新打开播放端点");
+            try { _player.Dispose(); } catch { /* 忽略 */ }
+            _player = null;
+        }
 
         double seconds = elapsed / 1000.0;
         long received = Interlocked.Exchange(ref _receivedFrames, 0);

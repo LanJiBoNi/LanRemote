@@ -237,8 +237,11 @@ public sealed class LoopbackCapture : IDisposable
 
         try
         {
-            // WAVEFORMATEXTENSIBLE：wValidBitsPerSample(2) + dwChannelMask(4) 之后是 SubFormat(16)。
-            int subFormatOffset = Marshal.SizeOf<WasapiInterop.WAVEFORMATEX>() + 6;
+            // WAVEFORMATEXTENSIBLE：WAVEFORMATEX 在内存里恒为 18 字节。这里不能用 Marshal.SizeOf：
+            // 它会按 4 字节对齐把结构体补到 20，偏移算成 26，读到的是垃圾 GUID，float 永远判 false，
+            // 于是 32bit float 被当成 32bit int 截断，采到的是噪声、播出去的是静音。
+            // 正确偏移 = 18 + wValidBitsPerSample(2) + dwChannelMask(4) = 24。
+            const int subFormatOffset = 18 + 6;
             var subFormat = Marshal.PtrToStructure<Guid>(formatPtr + subFormatOffset);
             return subFormat == WasapiInterop.SUBFORMAT_IEEE_FLOAT;
         }

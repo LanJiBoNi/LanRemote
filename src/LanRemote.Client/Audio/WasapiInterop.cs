@@ -24,6 +24,72 @@ internal static class WasapiInterop
     public static readonly Guid SUBFORMAT_PCM = new("00000001-0000-0010-8000-00AA00389B71");
     public static readonly Guid SUBFORMAT_IEEE_FLOAT = new("00000003-0000-0010-8000-00AA00389B71");
 
+    /// <summary>PKEY_Device_FriendlyName：端点显示名，日志里一眼看出播到了哪个设备。</summary>
+    public static readonly PROPERTYKEY PKEY_Device_FriendlyName = new()
+    {
+        fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"),
+        pid = 14,
+    };
+
+    [DllImport("ole32.dll")]
+    private static extern int PropVariantClear(ref PROPVARIANT pvar);
+
+    /// <summary>读端点友好名；失败返回 null。</summary>
+    public static string? FriendlyName(IMMDevice? device)
+    {
+        if (device == null) return null;
+
+        IPropertyStore? store = null;
+        try
+        {
+            if (device.OpenPropertyStore(0 /* STGM_READ */, out store) != 0 || store == null) return null;
+
+            var key = PKEY_Device_FriendlyName;
+            if (store.GetValue(ref key, out PROPVARIANT value) != 0) return null;
+
+            try
+            {
+                return value.pointerValue == IntPtr.Zero ? null : Marshal.PtrToStringUni(value.pointerValue);
+            }
+            finally
+            {
+                PropVariantClear(ref value);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (store != null && Marshal.IsComObject(store)) Marshal.ReleaseComObject(store);
+        }
+    }
+
+    /// <summary>读端点 ID；失败返回 null。</summary>
+    public static string? DeviceId(IMMDevice? device)
+    {
+        if (device == null) return null;
+
+        try
+        {
+            if (device.GetId(out IntPtr id) != 0 || id == IntPtr.Zero) return null;
+
+            try
+            {
+                return Marshal.PtrToStringUni(id);
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(id);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     internal enum EDataFlow
     {
         eRender = 0,
@@ -76,6 +142,34 @@ internal static class WasapiInterop
         [PreserveSig]
         int Activate(ref Guid iid, uint clsCtx, IntPtr activationParams,
             [MarshalAs(UnmanagedType.IUnknown)] out object instance);
+
+        [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore store);
+        [PreserveSig] int GetId(out IntPtr id);
+        [PreserveSig] int GetState(out int state);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct PROPERTYKEY
+    {
+        public Guid fmtid;
+        public int pid;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    internal struct PROPVARIANT
+    {
+        [FieldOffset(0)] public short vt;
+        [FieldOffset(8)] public IntPtr pointerValue;
+    }
+
+    [ComImport]
+    [Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int GetAt(int index, out PROPERTYKEY key);
+        [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
     }
 
     [ComImport]
