@@ -651,6 +651,13 @@ public sealed class AudioCtlMessage
     /// <summary>Flags 的 bit0：音色干净，控制端不要补偿。</summary>
     public const byte FlagCleanSource = 0x1;
 
+    /// <summary>
+    /// Flags 的 bit1：被控端开着 Windows「单声道音频」辅助功能。
+    /// 这会把左右声道在系统层混成一个，控制端听到的就不再是真立体声——提示用户去关掉，
+    /// 关掉后要重启音频服务/重启电脑才生效。
+    /// </summary>
+    public const byte FlagMonoMixDown = 0x2;
+
     public byte[] Serialize()
     {
         var w = new SpanWriter(11);

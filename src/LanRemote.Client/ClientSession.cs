@@ -22,6 +22,9 @@ public sealed class ClientSession : IDisposable
 
     /// <summary>音频接收/播放链路（方向 B）：收包分发挂在本类，不进 MainWindow。</summary>
     private ClientAudioReceiver? _audio;
+
+    /// <summary>单声道音频的提醒每场会话只弹一次。</summary>
+    private bool _monoWarned;
     private volatile bool _running;
 
     /// <summary>用户主动断开（点断开/关窗/切换连接）：置位后任何掉线都不再进入重连循环。</summary>
@@ -108,6 +111,9 @@ public sealed class ClientSession : IDisposable
     public event Action<string>? ClipboardReceived;
     public event Action<string>? Disconnected;
     public event Action<ControlAckMessage>? ControlAckReceived;
+
+    /// <summary>被控端自查出来的、需要让用户知道一句的音频状况（例如开了单声道音频）。每场会话只报一次。</summary>
+    public event Action<string>? AudioNotice;
 
     /// <summary>被控端回报的当前显示器与分辨率（QueryDisplay 的回答）。</summary>
     public event Action<DisplayInfoMessage>? DisplayInfoReceived;
@@ -493,6 +499,22 @@ public sealed class ClientSession : IDisposable
                             Log.Info(clean
                                 ? "音频：被控端音源取自音效链之前（进程回环），控制端不做音色补偿"
                                 : "音频：被控端走物理端点，控制端启用音色补偿");
+                        }
+
+                        // 单声道音频：系统会把左右合并成一路。每场会话只提醒一次，
+                        // 不然每次重连都弹一次会很烦。
+                        if ((audioCtl.Flags & AudioCtlMessage.FlagMonoMixDown) != 0)
+                        {
+                            if (!_monoWarned)
+                            {
+                                _monoWarned = true;
+                                Log.Warn("音频：被控端开着「单声道音频」，立体声被系统合并成一路");
+                                AudioNotice?.Invoke("被控端开着「单声道音频」，立体声会被合并成单声道。在那边设置→辅助功能→音频里关掉，再重启一次电脑才彻底生效");
+                            }
+                        }
+                        else
+                        {
+                            _monoWarned = false;
                         }
                     }
                     break;

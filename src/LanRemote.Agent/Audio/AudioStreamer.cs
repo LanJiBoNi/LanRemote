@@ -289,6 +289,14 @@ public sealed class AudioStreamer : IDisposable
 
     private void SendLoop()
     {
+        byte flags = (byte)(_cleanSource ? AudioCtlMessage.FlagCleanSource : 0);
+        if (MonoMixProbe.IsEnabled())
+        {
+            flags |= AudioCtlMessage.FlagMonoMixDown;
+            Log.Warn("音频：被控端开着「单声道音频」，左右声道会被系统合并成一路（不是链路问题）；" +
+                     "关掉后需重启音频服务或重启电脑才生效");
+        }
+
         // 建流先报一次参数，控制端据此建播放格式。
         var ctl = new AudioCtlMessage
         {
@@ -296,7 +304,7 @@ public sealed class AudioStreamer : IDisposable
             Channels = AudioFormat.Channels,
             FrameMs = AudioFormat.FrameMs,
             Seq = _seq,
-            Flags = (byte)(_cleanSource ? AudioCtlMessage.FlagCleanSource : 0),
+            Flags = flags,
         };
         if (!_write(MessageType.AudioCtl, ctl.Serialize())) return;
 

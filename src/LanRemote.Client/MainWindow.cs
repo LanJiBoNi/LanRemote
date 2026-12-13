@@ -2243,6 +2243,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
             if (Volatile.Read(ref _sessionGeneration) != generation) return;
             ApplyRemoteStats(stats);
         }));
+        // 被控端自查出的音频状况（单声道音频等）：直接提示一句，别让用户以为是我们链路坏了
+        session.AudioNotice += text => Dispatcher.BeginInvoke(new Action(() => ShowToast(text)));
         session.FileXferReceived += payload =>
         {
             if (Volatile.Read(ref _sessionGeneration) != generation) return;
