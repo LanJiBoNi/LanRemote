@@ -38,6 +38,9 @@ public sealed class AudioStreamer : IDisposable
     private long _localGateNextTicks;
     private volatile bool _localSilenced;
 
+    /// <summary>true = 控制端静音时必须停发（采集源就是端点，静音后只能采到 0）。</summary>
+    private bool _muteStopsUpload = true;
+
     /// <summary>发送环形缓冲：最多 12 帧（240ms），满了丢最旧。</summary>
     private readonly JitterBuffer _ring = new(12);
     private uint _seq;
@@ -130,6 +133,9 @@ public sealed class AudioStreamer : IDisposable
             }
         }
 
+        // 采集源在静音之前（进程回环）时，控制端按静音只影响被控端本机，上行必须继续。
+        _muteStopsUpload = _capture is not ProcessLoopbackCapture;
+
         _running = true;
         _captureThread = new Thread(CaptureLoop) { IsBackground = true, Name = "audio-capture" };
         _sendThread = new Thread(SendLoop) { IsBackground = true, Name = "audio-send" };
@@ -139,12 +145,19 @@ public sealed class AudioStreamer : IDisposable
         _statsThread.Start();
     }
 
-    /// <summary>静音：停止发音频（不是发静音包）。状态迁移由两端各打一行日志。</summary>
+    /// <summary>
+    /// 控制端的"静音"按钮：语义是**让被控端本机不出声**，不是掐断上行。
+    /// 端点静音本身由 AudioControl.SetMute 完成；这里只在旧路径（端点回环）下停发，
+    /// 因为那时静音会把采集源一起变成 0，发上去就是一片静音。
+    /// 进程回环采的是静音之前的数据，所以上行照常——用户要的"关掉被控端声音、控制端照样能听到"就是这个。
+    /// </summary>
     public void SetMuted(bool muted)
     {
         if (_muted == muted) return;
         _muted = muted;
-        Log.Info(muted ? "音频：静音 开（来源=控制端 MuteOn）" : "音频：静音 关（来源=控制端 MuteOff）");
+
+        string tail = _muteStopsUpload ? "（本例采集依赖端点，上行随之中断）" : "（进程回环，上行照常，控制端不受影响）";
+        Log.Info((muted ? "音频：被控端本机静音 开" : "音频：被控端本机静音 关") + tail);
     }
 
     private ulong NowOnClientTimeline()
@@ -187,7 +200,8 @@ public sealed class AudioStreamer : IDisposable
             }
 
             // 静音期间仍把设备缓冲读走（避免 loopback 缓冲溢出），只是不编码入队。
-            if (_muted)
+            // 只有"采集源就是端点"时才需要停发；进程回环照常上行。
+            if (_muted && _muteStopsUpload)
             {
                 // 静音也要记账：否则控制端看到"0ms/s"分不清是被控端静音还是采集坏了
                 continue;

@@ -44,7 +44,7 @@ internal static class Program
 
         for (int i = 3; i < args.Length; i++)
         {
-            if (args[i] is "--deny" or "--quit" or "--full" or "--ping" or "--mute" or "--input" or "--latency" or "--discover" or "--parse" or "--probe" or "--update") _mode = args[i][2..];
+            if (args[i] is "--deny" or "--quit" or "--full" or "--ping" or "--mute" or "--input" or "--latency" or "--discover" or "--parse" or "--probe" or "--update" or "--audiomute") _mode = args[i][2..];
             else if (args[i].StartsWith("--drive=")) { _mode = "drive"; _drive = args[i]["--drive=".Length..]; }
             else if (args[i].StartsWith("--update=")) { _mode = "update"; _updatePath = args[i]["--update=".Length..]; }
             else if (args[i].StartsWith("--list=")) _listPath = args[i]["--list=".Length..];
@@ -101,6 +101,9 @@ internal static class Program
                     break;
                 case "parse":
                     RunParseSuite();
+                    break;
+                case "audiomute":
+                    RunAudioMuteSuite();
                     break;
                 case "drive":
                     RunDriveSuite(_drive);
@@ -275,6 +278,71 @@ internal static class Program
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint MapVirtualKey(uint code, uint mapType);
+
+    /// <summary>
+    /// 静音语义回归（用户硬要求）：控制端按"静音被控端"后，只让被控端本机闭嘴，
+    /// 上行音频必须照常到达控制端。判据是逐秒统计收到的音频帧数与电平——
+    /// 早期版本一按静音就掐上行，控制端立刻没声，这条用例专门盯这个回退。
+    /// 用法：tools\TestSuite --audiomute 192.168.31.8 8765 LAN2026
+    /// </summary>
+    private static void RunAudioMuteSuite()
+    {
+        ConnectFresh(30);
+        Console.WriteLine("等被控端音频链路起播（4 秒）…");
+        Thread.Sleep(4000);
+
+        (double fps, double rms) Sample(int seconds)
+        {
+            _c.ResetAudioCounters();
+            Thread.Sleep(seconds * 1000);
+            return (_c.AudioFrames / (double)seconds, _c.AudioRms);
+        }
+
+        var before = Sample(3);
+        Console.WriteLine($"静音前　　：{before.fps:F0} 帧/s，RMS {before.rms:F4}");
+
+        lock (AckLock) Acks.Clear();
+        _c.SendControl(ControlAction.MuteOn);
+        var onAck = WaitAck(ControlAction.MuteOn, 6000);
+        Thread.Sleep(900);
+        var muted = Sample(3);
+        Console.WriteLine($"被控端静音：{muted.fps:F0} 帧/s，RMS {muted.rms:F4}");
+
+        lock (AckLock) Acks.Clear();
+        _c.SendControl(ControlAction.MuteOff);
+        var offAck = WaitAck(ControlAction.MuteOff, 6000);
+        Thread.Sleep(900);
+        var after = Sample(3);
+        Console.WriteLine($"取消静音　：{after.fps:F0} 帧/s，RMS {after.rms:F4}");
+        Console.WriteLine();
+
+        Run("静音指令被被控端接受", () =>
+        {
+            Check(onAck.Ok, $"MuteOn 被拒：{onAck.Detail}");
+            Check(offAck.Ok, $"MuteOff 被拒：{offAck.Detail}");
+            return "MuteOn / MuteOff 均回执成功";
+        });
+
+        Run("静音中被控端上行不断", () =>
+        {
+            Check(muted.fps >= 45, $"静音后只收到 {muted.fps:F0} 帧/s（应约 50），上行被掐了");
+            return $"{muted.fps:F0} 帧/s";
+        });
+
+        Run("静音中控制端仍有声音", () =>
+        {
+            Check(muted.rms > 0.002, $"静音后 RMS 只有 {muted.rms:F4}，等于没声");
+            if (before.rms > 0.002) Check(muted.rms >= before.rms * 0.3, $"静音前后电平差太多：{before.rms:F4} → {muted.rms:F4}");
+            return $"{before.rms:F4} → {muted.rms:F4}";
+        });
+
+        Run("取消静音后照样出声", () =>
+        {
+            Check(after.fps >= 45, $"恢复后只收到 {after.fps:F0} 帧/s");
+            Check(after.rms > 0.002, $"恢复后 RMS 只有 {after.rms:F4}");
+            return $"{after.fps:F0} 帧/s，RMS {after.rms:F4}";
+        });
+    }
 
     /// <summary>
     /// 两台电脑联调用：只负责"发"，不在这里断言。被控端画面上的 CursorHud 会显示

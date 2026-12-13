@@ -1012,8 +1012,11 @@ internal static class MainLayout
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                   </Grid.ColumnDefinitions>
-                  <TextBlock Grid.Column="0" Text="静音被控端" Foreground="{StaticResource TextBrush}" FontSize="13"
-                             VerticalAlignment="Center"/>
+                  <StackPanel Grid.Column="0" Margin="0,0,12,0">
+                    <TextBlock Text="静音被控端" Foreground="{StaticResource TextBrush}" FontSize="13"/>
+                    <TextBlock Text="只关被控端扬声器，这边照常听" Foreground="{StaticResource CaptionBrush}"
+                               FontSize="10.5" TextWrapping="Wrap"/>
+                  </StackPanel>
                   <ToggleButton Grid.Column="1" x:Name="MuteSwitch" Style="{StaticResource Switch}"/>
                 </Grid>
                 <Grid x:Name="RelativeRow" Background="Transparent" Cursor="Hand" Margin="0,2,0,6">

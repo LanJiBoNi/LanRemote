@@ -827,8 +827,8 @@ public sealed class ClientSession : IDisposable
         if (action is ControlAction.MuteOn or ControlAction.MuteOff)
         {
             Log.Info(action == ControlAction.MuteOn
-                ? "音频：静音 开（来源=本机开关 MuteOn）"
-                : "音频：静音 关（来源=本机开关 MuteOff）");
+                ? "音频：已请求被控端本机静音（控制端照常播放）"
+                : "音频：已请求被控端本机取消静音");
         }
 
         var message = new ControlMessage { Action = action, Value = value };

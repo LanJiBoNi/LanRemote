@@ -29,6 +29,9 @@ public sealed class RawClient : IDisposable
     private long _videoCount;
     private long _keyCount;
     private long _bytes;
+    private long _audioFrames;
+    private long _audioSamples;
+    private long _audioSumSqMicro;
 
     public HelloAckMessage Ack { get; private set; } = new();
     public bool Connected => _running && _conn != null;
@@ -36,6 +39,29 @@ public sealed class RawClient : IDisposable
     public long VideoMessages => Interlocked.Read(ref _videoCount);
     public long KeyFrames => Interlocked.Read(ref _keyCount);
     public long BytesReceived => Interlocked.Read(ref _bytes);
+
+    /// <summary>收到并解码成功的音频帧数（含被控端本机静音期间）。</summary>
+    public long AudioFrames => Interlocked.Read(ref _audioFrames);
+
+    /// <summary>累计音频采样点数（左右声道各算一个）。</summary>
+    public long AudioSamples => Interlocked.Read(ref _audioSamples);
+
+    /// <summary>累计平方和（放大 1e6 存整数），配合 AudioSamples 算 RMS。</summary>
+    public double AudioRms
+    {
+        get
+        {
+            long n = Interlocked.Read(ref _audioSamples);
+            return n == 0 ? 0 : Math.Sqrt(Interlocked.Read(ref _audioSumSqMicro) / 1e6 / n);
+        }
+    }
+
+    public void ResetAudioCounters()
+    {
+        Interlocked.Exchange(ref _audioFrames, 0);
+        Interlocked.Exchange(ref _audioSamples, 0);
+        Interlocked.Exchange(ref _audioSumSqMicro, 0);
+    }
 
     /// <summary>最近一个关键帧的裸 NAL 数据（去掉 6 字节包头），用来解析 SPS。</summary>
     public byte[] LastKeyFrame { get; private set; } = Array.Empty<byte>();
@@ -197,6 +223,26 @@ public sealed class RawClient : IDisposable
 
                 case MessageType.FileXfer:
                     FileRaw?.Invoke(_buffer.Span.ToArray());
+                    break;
+
+                case MessageType.AudioFrame:
+                    {
+                        if (!AudioFramePacket.TryDecode(_buffer.Span, out _, out _, out ReadOnlySpan<byte> pcm)) break;
+                        Interlocked.Increment(ref _audioFrames);
+
+                        double sum = 0;
+                        int count = pcm.Length / 2;
+                        for (int i = 0; i < count; i++)
+                        {
+                            short s = (short)(pcm[i * 2] | (pcm[i * 2 + 1] << 8));
+                            double v = s / 32768.0;
+                            sum += v * v;
+                        }
+
+                        Interlocked.Add(ref _audioSamples, count);
+                        Interlocked.Add(ref _audioSumSqMicro, (long)(sum * 1e6));
+                    }
+
                     break;
 
                 case MessageType.HelloAck:
