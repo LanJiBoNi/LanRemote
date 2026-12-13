@@ -19,6 +19,12 @@ public sealed class AudioStreamer : IDisposable
     private volatile bool _running;
     private volatile bool _muted;
 
+    /// <summary>虚拟音频路由：把默认输出切到虚拟设备，静音也能采到、音色不过音效链。</summary>
+    private VirtualAudioRouter? _router;
+
+    /// <summary>true = 采集源是虚拟音频设备（音色干净），控制端不做补偿均衡。</summary>
+    private volatile bool _cleanSource;
+
     /// <summary>发送环形缓冲：最多 12 帧（240ms），满了丢最旧。</summary>
     private readonly JitterBuffer _ring = new(12);
     private uint _seq;
@@ -47,6 +53,26 @@ public sealed class AudioStreamer : IDisposable
 
     public void Start()
     {
+        // 先确定采集源再开线程：AudioCtl 里的"音色干净"标志要在建流那一刻就定下来，
+        // 否则控制端会先按补偿模式建播放器、后面再纠正，听起来就是"开头闷一下"。
+        if (VirtualAudioRouter.Enabled)
+        {
+            var router = new VirtualAudioRouter();
+            if (router.TryPrepare(out string routerError))
+            {
+                _router = router;
+                _cleanSource = true;
+                Log.Ok($"音频：默认输出已切到虚拟音频设备「{router.DeviceName}」"
+                       + "（本地不再发声，端点静音也照常采集；断开时自动还原）");
+            }
+            else
+            {
+                router.Dispose();
+                _cleanSource = false;
+                Log.Info($"音频：虚拟音频未启用（{routerError}），沿用物理端点 loopback");
+            }
+        }
+
         _running = true;
         _captureThread = new Thread(CaptureLoop) { IsBackground = true, Name = "audio-capture" };
         _sendThread = new Thread(SendLoop) { IsBackground = true, Name = "audio-send" };
@@ -75,7 +101,7 @@ public sealed class AudioStreamer : IDisposable
     private void CaptureLoop()
     {
         using var capture = new LoopbackCapture();
-        if (!capture.Open(out string error))
+        if (!capture.Open(_router?.DeviceId, out string error))
         {
             Log.Warn($"音频：loopback 采集未启动：{error}");
             return;
@@ -165,6 +191,7 @@ public sealed class AudioStreamer : IDisposable
             Channels = AudioFormat.Channels,
             FrameMs = AudioFormat.FrameMs,
             Seq = _seq,
+            Flags = (byte)(_cleanSource ? AudioCtlMessage.FlagCleanSource : 0),
         };
         if (!_write(MessageType.AudioCtl, ctl.Serialize())) return;
 
@@ -228,6 +255,22 @@ public sealed class AudioStreamer : IDisposable
         TryJoin(_sendThread);
         TryJoin(_statsThread);
         _ring.Clear();
+
+        // 会话收尾必须还原默认音频端点：用户规则是"每次退出，所有东西恢复原状"，
+        // 不能把被控端的声音留在虚拟设备上（那样本地会一直没声音）。
+        try
+        {
+            _router?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"音频：还原默认端点异常：{ex.Message}");
+        }
+        finally
+        {
+            _router = null;
+            _cleanSource = false;
+        }
     }
 
     private static void TryJoin(Thread? thread)

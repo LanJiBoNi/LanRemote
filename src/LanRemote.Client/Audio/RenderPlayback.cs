@@ -182,7 +182,7 @@ public sealed class RenderPlayback : IDisposable
         _open = true;
 
         // 音色补偿按设备混合采样率建系数；重开设备（换默认端点）时会重建，状态不串。
-        _toneEq = ToneEq.Enabled ? new ToneEq(SampleRate) : null;
+        _toneEq = ToneEq.Enabled && !ToneEq.SourceIsClean ? new ToneEq(SampleRate) : null;
         _hpX1 = _hpY1 = _hpX2 = _hpY2 = 0;   // 换端点后旧滤波状态没意义，清零避免爆音
     }
 

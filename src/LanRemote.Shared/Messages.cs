@@ -642,13 +642,23 @@ public sealed class AudioCtlMessage
     /// <summary>流内递增序号，控制端据此判断是不是新的一条音频流（重连后序号回绕也能对上）。</summary>
     public uint Seq { get; init; }
 
+    /// <summary>
+    /// 音频源标志。bit0=1 表示被控端走的是虚拟音频设备（不经系统音效处理链），
+    /// 控制端必须按"原始音色"播放、不做任何补偿均衡。
+    /// </summary>
+    public byte Flags { get; init; }
+
+    /// <summary>Flags 的 bit0：音色干净，控制端不要补偿。</summary>
+    public const byte FlagCleanSource = 0x1;
+
     public byte[] Serialize()
     {
-        var w = new SpanWriter(10);
+        var w = new SpanWriter(11);
         w.U16(SampleRate);
         w.U8(Channels);
         w.U8(FrameMs);
         w.U32(Seq);
+        w.U8(Flags);
         return w.ToArray();
     }
 
@@ -661,6 +671,7 @@ public sealed class AudioCtlMessage
             Channels = r.U8(),
             FrameMs = r.U8(),
             Seq = r.Remaining >= 4 ? r.U32() : 0,
+            Flags = r.Remaining >= 1 ? r.U8() : (byte)0,
         };
     }
 }

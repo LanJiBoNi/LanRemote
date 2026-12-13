@@ -34,7 +34,13 @@ public sealed class LoopbackCapture : IDisposable
     public bool IsFloat => _isFloat;
     public int BlockAlign => _format.nBlockAlign;
 
-    public bool Open(out string error)
+    public bool Open(out string error) => Open(null, out error);
+
+    /// <summary>
+    /// 打开 loopback 采集。<paramref name="preferredDeviceId"/> 非空时优先采该端点
+    /// （虚拟音频路由把默认输出切过去之后，按 id 精确指定，别被"默认端点"的枚举顺序带偏）。
+    /// </summary>
+    public bool Open(string? preferredDeviceId, out string error)
     {
         error = string.Empty;
         object? enumeratorObject = null;
@@ -74,6 +80,18 @@ public sealed class LoopbackCapture : IDisposable
             // "采集时长正常、发包正常，但抓的是静音虚拟端点"——控制端听起来就是没声音。
             var candidates = new List<WasapiInterop.IMMDevice>();
             var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 指定端点排最前：虚拟音频模式下默认输出已经切过去，这里按 id 精确锁定，
+            // 避免"默认端点"取到的是另一个牌子的虚拟设备（这台机器上装了不止一个）。
+            if (!string.IsNullOrEmpty(preferredDeviceId))
+            {
+                if (enumerator.GetDevice(preferredDeviceId!, out WasapiInterop.IMMDevice? wanted) == 0 && wanted != null)
+                {
+                    candidates.Add(wanted);
+                    seenIds.Add(preferredDeviceId!);
+                }
+            }
+
             try
             {
                 if (enumerator.GetDefaultAudioEndpoint(WasapiInterop.EDataFlow.eRender,

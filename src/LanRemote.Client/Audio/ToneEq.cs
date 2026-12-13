@@ -26,6 +26,13 @@ public sealed class ToneEq
     public static bool Enabled { get; set; } =
         Environment.GetEnvironmentVariable("LANREMOTE_NO_TONEEQ") != "1";
 
+    /// <summary>
+    /// 被控端声明音频源干净时置 true（走虚拟音频设备、不过系统音效链）。
+    /// 此时补偿必须关掉：本来平坦的信号再压低频、抬中频，就是"越修越闷"。
+    /// 每场会话由 AudioCtl 的 FlagCleanSource 刷新。
+    /// </summary>
+    public static bool SourceIsClean { get; set; }
+
     public ToneEq(int sampleRate)
     {
         // RBJ cookbook 系数。sampleRate 是设备混合格式的采样率（通常 48k）。

@@ -482,7 +482,19 @@ public sealed class ClientSession : IDisposable
                     break;
 
                 case MessageType.AudioCtl:
-                    // 建流参数协商包：格式固定 48k/16bit/2ch，这里只接收入队，不阻塞收包线程。
+                    // 建流参数协商包：格式固定 48k/16bit/2ch。顺手接一下音源标志 ——
+                    // 被控端走虚拟音频设备时信号本来平坦，控制端必须关掉补偿均衡。
+                    {
+                        var audioCtl = AudioCtlMessage.Parse(buffer.Span);
+                        bool clean = (audioCtl.Flags & AudioCtlMessage.FlagCleanSource) != 0;
+                        if (clean != Audio.ToneEq.SourceIsClean)
+                        {
+                            Audio.ToneEq.SourceIsClean = clean;
+                            Log.Info(clean
+                                ? "音频：被控端音源干净（虚拟音频），控制端不做音色补偿"
+                                : "音频：被控端走物理端点，控制端启用音色补偿");
+                        }
+                    }
                     break;
 
                 case MessageType.AudioFrame:
