@@ -9,7 +9,7 @@ namespace LanRemote.Agent.Audio;
 /// 由上层重采样到 48kHz/16bit/2ch。枚举所有活动渲染端点，跳过混合格式被引擎拒绝的
 /// 虚拟/独占型端点（个别驱动在默认端点上 GetMixFormat 返回 UNSUPPORTED_FORMAT）。
 /// </summary>
-public sealed class LoopbackCapture : IDisposable
+public sealed class LoopbackCapture : IAudioCapture
 {
     private const uint DEVICE_STATE_ACTIVE = 0x1;
 

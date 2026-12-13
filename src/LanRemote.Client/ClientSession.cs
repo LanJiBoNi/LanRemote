@@ -491,7 +491,7 @@ public sealed class ClientSession : IDisposable
                         {
                             Audio.ToneEq.SourceIsClean = clean;
                             Log.Info(clean
-                                ? "音频：被控端音源干净（虚拟音频），控制端不做音色补偿"
+                                ? "音频：被控端音源取自音效链之前（进程回环），控制端不做音色补偿"
                                 : "音频：被控端走物理端点，控制端启用音色补偿");
                         }
                     }

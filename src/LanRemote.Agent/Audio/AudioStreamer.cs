@@ -19,8 +19,11 @@ public sealed class AudioStreamer : IDisposable
     private volatile bool _running;
     private volatile bool _muted;
 
-    /// <summary>虚拟音频路由：把默认输出切到虚拟设备，静音也能采到、音色不过音效链。</summary>
+    /// <summary>虚拟音频路由：把默认输出切到虚拟设备，静音也能采到、音色不过音效链。仅作回退路径。</summary>
     private VirtualAudioRouter? _router;
+
+    /// <summary>实际使用的采集器。首选进程回环（不动系统状态），失败才回退端点回环。</summary>
+    private IAudioCapture? _capture;
 
     /// <summary>true = 采集源是虚拟音频设备（音色干净），控制端不做补偿均衡。</summary>
     private volatile bool _cleanSource;
@@ -65,7 +68,29 @@ public sealed class AudioStreamer : IDisposable
     {
         // 先确定采集源再开线程：AudioCtl 里的"音色干净"标志要在建流那一刻就定下来，
         // 否则控制端会先按补偿模式建播放器、后面再纠正，听起来就是"开头闷一下"。
-        if (VirtualAudioRouter.Enabled)
+
+        // 首选：进程回环。不切默认输出、不装虚拟声卡、不动任何系统状态，
+        // 采集点在端点静音与音效链之前，所以"被控端静音照样传""音色不闷""立体声保留"三件事同时成立，
+        // 被控端本机的声音也完全不受影响（我们只是旁听，不需要回放）。
+        if (!string.Equals(Environment.GetEnvironmentVariable("LANREMOTE_AUDIO_PLB"), "0", StringComparison.Ordinal)
+            && ProcessLoopbackCapture.IsSupported())
+        {
+            var plb = new ProcessLoopbackCapture();
+            if (plb.Open(null, out string plbError))
+            {
+                _capture = plb;
+                _cleanSource = true;
+                Log.Ok("音频：进程回环采集已启动（48kHz/2ch/32bit float，立体声保留）"
+                       + "；采集在端点静音与音效链之前，被控端静音不影响控制端，本机照常发声");
+            }
+            else
+            {
+                plb.Dispose();
+                Log.Warn($"音频：进程回环不可用（{plbError}），回退端点 loopback");
+            }
+        }
+
+        if (_capture == null && VirtualAudioRouter.Enabled)
         {
             var router = new VirtualAudioRouter();
             if (router.TryPrepare(out string routerError))
@@ -132,8 +157,10 @@ public sealed class AudioStreamer : IDisposable
 
     private void CaptureLoop()
     {
-        using var capture = new LoopbackCapture();
-        if (!capture.Open(_router?.DeviceId, out string error))
+        var capture = _capture ?? new LoopbackCapture();
+        _capture ??= capture;
+
+        if (!capture.IsOpen && !capture.Open(_router?.DeviceId, out string error))
         {
             Log.Warn($"音频：loopback 采集未启动：{error}");
             return;
@@ -347,6 +374,19 @@ public sealed class AudioStreamer : IDisposable
         {
             _router = null;
             _cleanSource = false;
+        }
+
+        try
+        {
+            _capture?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"音频：关闭采集器异常：{ex.Message}");
+        }
+        finally
+        {
+            _capture = null;
         }
     }
 
