@@ -98,6 +98,10 @@ public static class AgentEntry
             Log.Init(options.LogFile, "LanRemote.Agent");
             Log.Verbose = options.Verbose;
 
+            // 上次被强杀/蓝屏会把默认输出留在虚拟音频设备上（走不到 Dispose），
+            // 这里先把默认端点拨回去，再开始干活。
+            Audio.VirtualAudioRouter.RecoverStale();
+
             // 兜底：任何后台线程抛出未处理异常，都只记日志、不让整个被控端退出。
             // 否则一次抓屏/编码异常就会把进程带走——控制端表现为"连不上、点了没反应"，
             // 而用户只能跑到那台电脑前面手动重启。

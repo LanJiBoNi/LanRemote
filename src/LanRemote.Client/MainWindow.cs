@@ -419,6 +419,22 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private int _sizeDeferCount;
     /// <summary>启动静默期截止时刻（TickCount64）：期内只变渲染尺寸不重建解码器，先让首帧上屏。</summary>
     private long _videoSettleUntil;
+    /// <summary>本次会话第一帧到达的时刻（TickCount64）；0 表示还没出过画面。</summary>
+    private long _firstFrameTicks;
+    /// <summary>"首帧未到/刚到，先别重建解码器"的复查预算，用完就照旧按尺寸重建，绝不卡死。</summary>
+    private int _sizeRecheckBudget;
+    private int _sizeRecheckPending;
+
+    /// <summary>排队一次"延后复查画面尺寸"，同一时刻只排一个。</summary>
+    private void ScheduleSizeRecheck(int delayMs)
+    {
+        if (Interlocked.Exchange(ref _sizeRecheckPending, 1) == 1) return;
+        _ = Task.Delay(Math.Clamp(delayMs, 80, 8000)).ContinueWith(_ =>
+        {
+            Interlocked.Exchange(ref _sizeRecheckPending, 0);
+            Dispatcher.BeginInvoke(new Action(() => ApplyVideoSize(true)));
+        });
+    }
     private long _lastResizeApplyTicks;
 
     private long _framesReceived;
@@ -2909,14 +2925,37 @@ public sealed partial class MainWindow : Window, IVideoSurface
             int waitMs = (int)Math.Min(_videoSettleUntil - nowTicks, 8000);
             Log.Info($"[尺寸] 启动静默期内渲染尺寸 {_renderWidth}×{_renderHeight} → {renW}×{renH}："
                      + $"先不重建解码器（{waitMs}ms 后按最终尺寸重对齐，期间界面拉伸显示）");
-            _ = Task.Delay(waitMs).ContinueWith(_ =>
-                Dispatcher.BeginInvoke(new Action(() => ApplyVideoSize(true))));
+            ScheduleSizeRecheck(waitMs);
             return;
+        }
+
+        // 真机教训：画面区域是在"第一帧到了、渲染面建出来"之后才被布局算出来的，
+        // 所以帧还没上屏时切尺寸，必然要重新等一次关键帧——用户看到就是"连接要等五六秒"。
+        // 首帧还没到就一律不动解码器；首帧刚到（1.2 秒内）也先按住，等画面稳住再切。
+        if (encSame && _encodeWidth > 0 && _sizeRecheckBudget > 0)
+        {
+            long first = Interlocked.Read(ref _firstFrameTicks);
+            long sinceFirst = first == 0 ? -1 : nowTicks - first;
+            if (first == 0 || sinceFirst < 1200)
+            {
+                _sizeRecheckBudget--;
+                int waitMs = first == 0 ? 400 : (int)Math.Max(200, 1200 - sinceFirst);
+                Log.Info(first == 0
+                    ? $"[尺寸] 首帧未到，渲染尺寸 {renW}×{renH} 暂不重建解码器（{waitMs}ms 后复查）"
+                    : $"[尺寸] 首帧刚到 {sinceFirst}ms，渲染尺寸 {renW}×{renH} 暂不重建（{waitMs}ms 后复查）");
+                ScheduleSizeRecheck(waitMs);
+                return;
+            }
         }
 
         // 第一次给这个会话起解码器，就是"连接开始"。从这里往后 4.5 秒算启动静默期：
         // 比布局定型（约 1.4 秒）+ 首帧（约 2.2 秒）都长，足够让第一帧先上屏。
-        if (_encodeWidth == 0) _videoSettleUntil = nowTicks + 4500;
+        if (_encodeWidth == 0)
+        {
+            _videoSettleUntil = nowTicks + 4500;
+            Interlocked.Exchange(ref _firstFrameTicks, 0);
+            _sizeRecheckBudget = 20;
+        }
         _encodeWidth = encW;
         _encodeHeight = encH;
         _renderWidth = renW;
@@ -3139,6 +3178,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
     public void OnFrame(byte[] bgra, int length, int x, int y, int width, int height, uint ptsMs)
     {
         Interlocked.Increment(ref _framesReceived);
+        if (Interlocked.Read(ref _firstFrameTicks) == 0) Interlocked.Exchange(ref _firstFrameTicks, Environment.TickCount64);
         Interlocked.Exchange(ref _frameArriveTicks, Environment.TickCount64);
         long arriveQpc = PerfTrace.Enabled ? Stopwatch.GetTimestamp() : 0L;
 

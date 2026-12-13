@@ -152,6 +152,7 @@ internal sealed class VirtualAudioRouter : IDisposable
 
             Active = true;
             error = string.Empty;
+            SaveMarker();
             return true;
         }
         catch (Exception ex)
@@ -164,7 +165,11 @@ internal sealed class VirtualAudioRouter : IDisposable
 
     public void Restore()
     {
-        if (_saved.Count == 0) return;
+        if (_saved.Count == 0)
+        {
+            DeleteMarker();
+            return;
+        }
         try
         {
             var policyType = Type.GetTypeFromCLSID(WasapiInterop.CLSID_PolicyConfigClient);
@@ -181,6 +186,8 @@ internal sealed class VirtualAudioRouter : IDisposable
             }
 
             Marshal.ReleaseComObject(policy);
+            Log.Info($"音频：默认端点已还原（{_saved.Count} 个 role）——本地恢复发声");
+            DeleteMarker();
         }
         catch (Exception ex)
         {
@@ -211,4 +218,72 @@ internal sealed class VirtualAudioRouter : IDisposable
             _enumeratorObject = null;
         }
     }
+
+    // ── 崩溃兜底：被控端被强杀/蓝屏时走不到 Dispose，默认输出会永远停在虚拟设备上。
+    // 切换成功时落一个标记文件，正常还原时删掉；下次进程启动若发现标记还在，
+    // 说明上次没收拾干净，先把默认端点拨回去再说（用户规则：退出恢复原状）。
+
+    private static string MarkerPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "LanRemote", "audio_endpoint_backup.json");
+
+    private void SaveMarker()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(MarkerPath)!);
+            File.WriteAllText(MarkerPath,
+                System.Text.Json.JsonSerializer.Serialize(
+                    _saved.Select(s => new Backup(s.Role, s.Id)).ToArray()));
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"音频：写还原标记失败（不影响本次采集）：{ex.Message}");
+        }
+    }
+
+    private static void DeleteMarker()
+    {
+        try
+        {
+            if (File.Exists(MarkerPath)) File.Delete(MarkerPath);
+        }
+        catch
+        {
+            // 删不掉就算了，下次启动的多余还原只是把同一个端点再设一次
+        }
+    }
+
+    /// <summary>进程启动时调用：上次若没还原干净，这里补一次。</summary>
+    public static void RecoverStale()
+    {
+        try
+        {
+            if (!File.Exists(MarkerPath)) return;
+            var list = System.Text.Json.JsonSerializer.Deserialize<Backup[]>(File.ReadAllText(MarkerPath));
+            var policyType = Type.GetTypeFromCLSID(WasapiInterop.CLSID_PolicyConfigClient);
+            if (list == null || list.Length == 0 || policyType == null)
+            {
+                DeleteMarker();
+                return;
+            }
+
+            var policy = (WasapiInterop.IPolicyConfig)Activator.CreateInstance(policyType)!;
+            int ok = 0;
+            foreach (var b in list)
+            {
+                if (policy.SetDefaultEndpoint(b.Id, b.Role) == 0) ok++;
+            }
+
+            Marshal.ReleaseComObject(policy);
+            DeleteMarker();
+            Log.Warn($"音频：上次会话未还原默认输出，已在启动时拨回（{ok}/{list.Length} 个 role）");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"音频：启动还原上次默认输出失败：{ex.Message}");
+        }
+    }
+
+    private sealed record Backup(int Role, string Id);
 }
