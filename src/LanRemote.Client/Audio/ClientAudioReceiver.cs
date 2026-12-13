@@ -60,11 +60,10 @@ public sealed class ClientAudioReceiver : IDisposable
     private long _droppedLate;
     private long _droppedCatchUp;
     private long _underflows;
-    /// <summary>本统计窗口内实际送进播放设备的采样峰值（0..32767）：0% 说明收到的是静音。</summary>
-    private long _peakThisWindow;
-    private long _dcSumThisWindow;
-    private long _sqSumThisWindow;
-    private long _sampleCountThisWindow;
+
+    /// <summary>本窗口实际送进播放设备的电平（增益之后取）：0% 说明收到的是静音。</summary>
+    private readonly PcmLevelMeter _meter = new();
+
     private long _lastStatsTicks;
     private long _tickCount;
 
@@ -211,7 +210,7 @@ public sealed class ClientAudioReceiver : IDisposable
                     _concealLeft--;
                     double gain = _concealLeft >= 1 ? 0.6 : 0.3;
                     pcm = (byte[])_lastPcm.Clone();
-                    ApplyGain(pcm, gain);
+                    PcmOps.ApplyGain(pcm, gain);
                 }
                 else
                 {
@@ -231,30 +230,15 @@ public sealed class ClientAudioReceiver : IDisposable
             if (hasData || pcm != SilenceFrame)
             {
                 int pct = MasterVolumePct;
-                if (pct != 100) ApplyGain(pcm, pct / 100.0);
+                if (pct != 100) PcmOps.ApplyGain(pcm, pct / 100.0);
             }
 
-            TrackPeak(pcm);
+            _meter.Add(pcm);
             _player.FeedFrame(pcm);
             MaybeLogStats(targetMs);
         }
 
         try { Winmm.TimeEndPeriod(1); } catch { /* 忽略 */ }
-    }
-
-    /// <summary>就地乘增益并削波（16bit 交织立体声）。</summary>
-    private static void ApplyGain(byte[] pcm, double gain)
-    {
-        if (Math.Abs(gain - 1.0) < 0.001) return;
-        for (int i = 0; i + 1 < pcm.Length; i += 2)
-        {
-            int s = (short)(pcm[i] | (pcm[i + 1] << 8));
-            int v = (int)Math.Round(s * gain);
-            if (v > short.MaxValue) v = short.MaxValue;
-            else if (v < short.MinValue) v = short.MinValue;
-            pcm[i] = (byte)(v & 0xFF);
-            pcm[i + 1] = (byte)((v >> 8) & 0xFF);
-        }
     }
 
     private void EnsurePlayer()
@@ -274,28 +258,6 @@ public sealed class ClientAudioReceiver : IDisposable
             player.Dispose();
             Log.Warn($"音频：播放设备未打开：{error}");
         }
-    }
-
-    private void TrackPeak(byte[] pcm)
-    {
-        int peak = 0;
-        long sum = 0;
-        long sq = 0;
-        int count = 0;
-        for (int i = 0; i + 1 < pcm.Length; i += 2)
-        {
-            int s = (short)(pcm[i] | (pcm[i + 1] << 8));
-            int abs = s == short.MinValue ? short.MaxValue : Math.Abs(s);
-            if (abs > peak) peak = abs;
-            sum += s;
-            sq += (long)s * s;
-            count++;
-        }
-
-        if (peak > Interlocked.Read(ref _peakThisWindow)) Interlocked.Exchange(ref _peakThisWindow, peak);
-        Interlocked.Add(ref _dcSumThisWindow, sum);
-        Interlocked.Add(ref _sqSumThisWindow, sq);
-        Interlocked.Add(ref _sampleCountThisWindow, count);
     }
 
     private void RecordLatency(long ms)
@@ -338,16 +300,11 @@ public sealed class ClientAudioReceiver : IDisposable
         int bufferedMs = _jitter.BufferedMs;
         _lastStatsTicks = now;
 
-        long peakWindow = Interlocked.Exchange(ref _peakThisWindow, 0);
-        long dcSum = Interlocked.Exchange(ref _dcSumThisWindow, 0);
-        long sqSum = Interlocked.Exchange(ref _sqSumThisWindow, 0);
-        long sampleCount = Interlocked.Exchange(ref _sampleCountThisWindow, 0);
-        int dcPct = sampleCount == 0 ? 0 : (int)(Math.Abs(dcSum / (double)sampleCount) * 100 / 32768);
-        int rmsPct = sampleCount == 0 ? 0 : (int)(Math.Sqrt(sqSum / (double)sampleCount) * 100 / 32768);
+        var level = _meter.TakeWindow();
 
         Log.Info($"音频：采集 {Math.Round(receivedMs / seconds)} ms/s，发包 {Math.Round(received / seconds)}/s，"
                + $"播放 {Math.Round(playedMs / seconds)} ms/s，缓冲 {bufferedMs}/{targetMs} ms，"
-               + $"峰值 {peakWindow * 100 / 32768}%，直流 {dcPct}%，有效值 {rmsPct}%，音量 {MasterVolumePct}%"
+               + $"峰值 {level.PeakPct}%，直流 {level.DcPct}%，有效值 {level.RmsPct}%，音量 {MasterVolumePct}%"
                + (droppedLate > 0 ? $"，迟到丢帧 {droppedLate}" : string.Empty)
                + (droppedCatchUp > 0 ? $"，追赶丢帧 {droppedCatchUp}" : string.Empty)
                + (underflows > 0 ? $"，欠载 {underflows}" : string.Empty));

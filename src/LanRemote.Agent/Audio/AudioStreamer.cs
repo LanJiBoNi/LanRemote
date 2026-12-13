@@ -48,13 +48,12 @@ public sealed class AudioStreamer : IDisposable
     private long _capturedFrames;
     private long _sentFrames;
 
-    /// <summary>本统计窗口内的采样峰值（0..32767）。用来一眼分辨"链路在跑但采到的是静音"。</summary>
-    private long _peakThisWindow;
-
-    /// <summary>本窗口直流偏移与平方和：峰值恒定但直流≈峰值 → 采到的是直流噪声，不是真实声音。</summary>
-    private long _dcSumThisWindow;
-    private long _sqSumThisWindow;
-    private long _sampleCountThisWindow;
+    /// <summary>
+    /// 本窗口电平：峰值用来一眼分辨"链路在跑但采到的是静音"，
+    /// 直流≈峰值说明采到的是直流噪声而不是真实声音。
+    /// 口径与控制端共用 <see cref="PcmLevelMeter"/>，两边日志可以直接对照。
+    /// </summary>
+    private readonly PcmLevelMeter _meter = new();
 
     private long _lastStatsTicks;
 
@@ -69,72 +68,14 @@ public sealed class AudioStreamer : IDisposable
 
     public void Start()
     {
-        // 先确定采集源再开线程：AudioCtl 里的"音色干净"标志要在建流那一刻就定下来，
-        // 否则控制端会先按补偿模式建播放器、后面再纠正，听起来就是"开头闷一下"。
-
-        // 首选：进程回环。不切默认输出、不装虚拟声卡、不动任何系统状态，
-        // 采集点在端点静音与音效链之前，所以"被控端静音照样传""音色不闷""立体声保留"三件事同时成立，
-        // 被控端本机的声音也完全不受影响（我们只是旁听，不需要回放）。
-        if (!string.Equals(Environment.GetEnvironmentVariable("LANREMOTE_AUDIO_PLB"), "0", StringComparison.Ordinal)
-            && ProcessLoopbackCapture.IsSupported())
-        {
-            var plb = new ProcessLoopbackCapture();
-            if (plb.Open(null, out string plbError))
-            {
-                _capture = plb;
-                _cleanSource = true;
-                Log.Ok("音频：进程回环采集已启动（48kHz/2ch/32bit float，立体声保留）"
-                       + "；采集在端点静音与音效链之前，被控端静音不影响控制端，本机照常发声");
-            }
-            else
-            {
-                plb.Dispose();
-                Log.Warn($"音频：进程回环不可用（{plbError}），回退端点 loopback");
-            }
-        }
-
-        if (_capture == null && VirtualAudioRouter.Enabled)
-        {
-            var router = new VirtualAudioRouter();
-            if (router.TryPrepare(out string routerError))
-            {
-                _router = router;
-                _cleanSource = true;
-                Log.Ok($"音频：默认输出已切到虚拟音频设备「{router.DeviceName}」"
-                       + "（端点静音也照常采集；断开时自动还原）");
-
-                // 本机也要出声：把同一份 PCM 渲染回切换前的物理端点。
-                // 只有在虚拟路由生效时才开——否则采集源就是物理端点，回放会自激。
-                if (LocalAudioMonitor.Enabled)
-                {
-                    var monitor = new LocalAudioMonitor();
-                    if (monitor.Open(router.OriginalMultimediaId, out string monitorError))
-                    {
-                        _monitor = monitor;
-                        Log.Ok($"音频：本地回放已挂到「{router.OriginalMultimediaName}」"
-                               + "（被控端本机照常发声；静音/音量归零后本地同样不出声，控制端不受影响）");
-                    }
-                    else
-                    {
-                        monitor.Dispose();
-                        Log.Warn($"音频：本地回放未启动（{monitorError}），被控端本机听不到声音");
-                    }
-                }
-                else
-                {
-                    Log.Info("音频：本地回放被 LANREMOTE_AUDIO_MONITOR=0 关闭");
-                }
-            }
-            else
-            {
-                router.Dispose();
-                _cleanSource = false;
-                Log.Info($"音频：虚拟音频未启用（{routerError}），沿用物理端点 loopback");
-            }
-        }
-
-        // 采集源在静音之前（进程回环）时，控制端按静音只影响被控端本机，上行必须继续。
-        _muteStopsUpload = _capture is not ProcessLoopbackCapture;
+        // 选哪条采集链、音色干不干净、静音要不要停发，全部由策略层一次性决定。
+        // 这里只接收结果并起线程：AudioStreamer 不再关心"为什么用这条链"。
+        var source = AudioSourceSelector.Select();
+        _capture = source.Capture;
+        _cleanSource = source.CleanSource;
+        _router = source.Router;
+        _monitor = source.Monitor;
+        _muteStopsUpload = source.MuteStopsUpload;
 
         _running = true;
         _captureThread = new Thread(CaptureLoop) { IsBackground = true, Name = "audio-capture" };
@@ -211,22 +152,7 @@ public sealed class AudioStreamer : IDisposable
                 rawBuf.AsSpan(0, n), capture.Channels, capture.BitsPerSample, capture.IsFloat, shortBuf);
             if (shorts == 0) continue;
 
-            int peak = 0;
-            long sum = 0;
-            long sq = 0;
-            for (int i = 0; i < shorts; i++)
-            {
-                int v = shortBuf[i];
-                long abs = v == short.MinValue ? short.MaxValue : Math.Abs((long)v);
-                if (abs > peak) peak = (int)abs;
-                sum += v;
-                sq += (long)v * v;
-            }
-
-            if (peak > Interlocked.Read(ref _peakThisWindow)) Interlocked.Exchange(ref _peakThisWindow, peak);
-            Interlocked.Add(ref _dcSumThisWindow, sum);
-            Interlocked.Add(ref _sqSumThisWindow, sq);
-            Interlocked.Add(ref _sampleCountThisWindow, shorts);
+            _meter.Add(shortBuf.AsSpan(0, shorts));
 
             int outShorts = resampler.Process(shortBuf.AsSpan(0, shorts), resampleBuf);
             if (outShorts == 0) continue;
@@ -349,15 +275,10 @@ public sealed class AudioStreamer : IDisposable
             int capturedMs = (int)Math.Round(captured / (double)AudioFormat.SampleRate * 1000 / seconds);
             int packetsPerSec = (int)Math.Round(sent / seconds);
 
-            long peakWindow = Interlocked.Exchange(ref _peakThisWindow, 0);
-            long dcSum = Interlocked.Exchange(ref _dcSumThisWindow, 0);
-            long sqSum = Interlocked.Exchange(ref _sqSumThisWindow, 0);
-            long count = Interlocked.Exchange(ref _sampleCountThisWindow, 0);
-            int dcPct = count == 0 ? 0 : (int)(Math.Abs(dcSum / (double)count) * 100 / 32768);
-            int rmsPct = count == 0 ? 0 : (int)(Math.Sqrt(sqSum / (double)count) * 100 / 32768);
+            var level = _meter.TakeWindow();
 
             Log.Info($"音频：采集 {capturedMs} ms/s，发包 {packetsPerSec}/s，丢帧 {dropped}"
-                     + $"，峰值 {peakWindow * 100 / 32768}%，直流 {dcPct}%，有效值 {rmsPct}%");
+                     + $"，峰值 {level.PeakPct}%，直流 {level.DcPct}%，有效值 {level.RmsPct}%");
         }
     }
 
