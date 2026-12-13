@@ -1019,6 +1019,24 @@ internal static class MainLayout
                   </StackPanel>
                   <ToggleButton Grid.Column="1" x:Name="MuteSwitch" Style="{StaticResource Switch}"/>
                 </Grid>
+
+                <!-- 虚拟音量：只缩放"这边听到的"被控端声音，不碰被控端系统音量。
+                     好处是调大小声不会把被控端弄出声，也不会解除它的静音。 -->
+                <Grid Margin="2,2,2,4">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                    <TextBlock Text="虚拟音量" Foreground="{StaticResource TextBrush}" FontSize="13"/>
+                    <TextBlock Text="只改这边听到的大小，不动被控端音量" Foreground="{StaticResource CaptionBrush}"
+                               FontSize="10.5" TextWrapping="Wrap"/>
+                  </StackPanel>
+                  <TextBlock Grid.Column="1" x:Name="AudioVolumeText" Text="100%" Foreground="#95A2B6"
+                             FontSize="12" FontWeight="SemiBold" VerticalAlignment="Top" Margin="0,2,0,0"/>
+                </Grid>
+                <Slider x:Name="AudioVolumeSlider" Style="{StaticResource SlimSlider}"
+                        Minimum="0" Maximum="200" Value="100" Margin="2,0,2,8"/>
                 <Grid x:Name="RelativeRow" Background="Transparent" Cursor="Hand" Margin="0,2,0,6">
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>

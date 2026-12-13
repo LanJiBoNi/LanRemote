@@ -51,6 +51,12 @@ public sealed class ClientSettings
     /// <summary>真彩 4:4:4（色度不抽样），码率约翻倍，默认关。</summary>
     public bool TrueColor { get; set; }
 
+    /// <summary>
+    /// 控制端虚拟音量（0–200%，100 = 原样）。只缩放"这边听到的"音频，
+    /// 不碰被控端系统音量，所以不会把被控端弄出声、也不会影响它的静音状态。
+    /// </summary>
+    public double AudioVolume { get; set; } = 100;
+
     public List<RecentDevice> Recent { get; set; } = new();
 }
 

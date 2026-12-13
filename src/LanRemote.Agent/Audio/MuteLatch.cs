@@ -10,12 +10,20 @@ namespace LanRemote.Agent.Audio;
 /// 用户拖动系统音量条都可能顺带取消静音。以前只是"按下那一刻静一次"，
 /// 所以用户一边说"我静音了"，一边又被别的东西放开了，体验就是"怎么又出声了"。
 ///
-/// 这里改成持续盯：每 400ms 读一次默认播放端点的静音位，一旦发现被放开就立刻按回去，
+/// 这里改成持续盯：每 25ms 读一次默认播放端点的静音位，一旦发现被放开就立刻按回去，
 /// 只记一行日志（不刷屏）。只有控制端再发 MuteOff、或者会话断开，锁才会松开。
+///
+/// 2026-12-13 用户反馈"音量开大时还是会漏一点声音"：根因就是原来 400ms 的轮询窗 ——
+/// 音量键在 Windows 上会顺带取消静音，接着最长 400ms 的声音会照原音量放出来，
+/// 音量开到最大时那一下很响。轮询降到 25ms 之后泄漏窗只剩一帧左右（听不出来）。
 /// </summary>
 public static class MuteLatch
 {
-    private const int PollMs = 400;
+    /// <summary>上锁期间的轮询间隔：25ms ≈ 一帧音频，泄漏听不出来。</summary>
+    private const int ArmedPollMs = 25;
+
+    /// <summary>没上锁时不用盯，睡长一点省 CPU。</summary>
+    private const int IdlePollMs = 250;
 
     private static readonly object Sync = new();
     private static Thread? _thread;
@@ -89,7 +97,7 @@ public static class MuteLatch
                 // 读不到端点（设备切换中）就跳过这一轮，下一轮再试
             }
 
-            Thread.Sleep(PollMs);
+            Thread.Sleep(_wanted ? ArmedPollMs : IdlePollMs);
         }
     }
 }

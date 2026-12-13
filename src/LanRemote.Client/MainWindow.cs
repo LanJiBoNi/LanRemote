@@ -14,6 +14,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shell;
 using System.Windows.Threading;
+using LanRemote.Client.Audio;
 using LanRemote.Client.Diag;
 using LanRemote.Shared.Diag;
 using LanRemote.Client.Net;
@@ -277,6 +278,11 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private readonly ToggleButton _displayOffSwitch;
 
     private readonly ToggleButton _muteSwitch;
+
+    /// <summary>虚拟音量：只缩放控制端本地播放电平，不碰被控端系统音量。</summary>
+    private readonly Slider _audioVolumeSlider;
+    private readonly TextBlock _audioVolumeText;
+    private long _lastVolumeSaveTicks;
 
     /// <summary>
     /// 用户在这一路连接里按下的静音意图。断链重连时会按它重新发 MuteOn，
@@ -819,6 +825,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _transferHint = Find<TextBlock>("TransferHint");
         _displayOffSwitch = Find<ToggleButton>("DisplayOffSwitch");
         _muteSwitch = Find<ToggleButton>("MuteSwitch");
+        _audioVolumeSlider = Find<Slider>("AudioVolumeSlider");
+        _audioVolumeText = Find<TextBlock>("AudioVolumeText");
         _relativeSwitch = Find<ToggleButton>("RelativeSwitch");
         _autoQualitySwitch = Find<ToggleButton>("AutoQualitySwitch");
         _trueColorSwitch = Find<ToggleButton>("TrueColorSwitch");
@@ -1670,6 +1678,29 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _fileList.MouseDoubleClick += (_, _) => OpenSelected();
 
         _muteSwitch.Click += (_, _) => ToggleMute();
+
+        // 虚拟音量：只缩放这边听到的音频，不碰被控端系统音量（调大小声不会把被控端弄出声）
+        _audioVolumeSlider.Value = Math.Clamp(_settings.AudioVolume, 0, 200);
+        _audioVolumeText.Text = $"{(int)Math.Round(_audioVolumeSlider.Value)}%";
+        ClientAudioReceiver.SetMasterVolume((int)Math.Round(_audioVolumeSlider.Value));
+        _audioVolumeSlider.ValueChanged += (_, _) =>
+        {
+            int pct = (int)Math.Round(_audioVolumeSlider.Value);
+            _audioVolumeText.Text = pct + "%";
+            ClientAudioReceiver.SetMasterVolume(pct);
+
+            // 拖动时别每一跳都写盘：最多 800ms 落一次，松手（ValueChanged 停止）后自然落最后一次
+            long nowTicks = Environment.TickCount64;
+            if (nowTicks - _lastVolumeSaveTicks > 800)
+            {
+                _lastVolumeSaveTicks = nowTicks;
+                if (Math.Abs(_settings.AudioVolume - pct) > 0.1)
+                {
+                    _settings.AudioVolume = pct;
+                    DeviceStore.Save(_settings);
+                }
+            }
+        };
         _relativeSwitch.Click += (_, _) => ApplyRelativeMouse();
         _trueColorSwitch.Click += (_, _) => ApplyTrueColor();
 
