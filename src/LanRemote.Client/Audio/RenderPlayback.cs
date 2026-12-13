@@ -30,6 +30,9 @@ public sealed class RenderPlayback : IDisposable
     /// <summary>一阶高通状态（左右声道各一套），用于去掉直流/次声。</summary>
     private float _hpX1, _hpY1, _hpX2, _hpY2;
 
+    /// <summary>被控端端点音效造成的频响倾斜补偿（见 <see cref="ToneEq"/>）。</summary>
+    private ToneEq? _toneEq;
+
     /// <summary>一阶高通（约 20Hz）：y[n] = a·(y[n-1] + x[n] - x[n-1])。</summary>
     private static short HighPass(ref float x1, ref float y1, short sample)
     {
@@ -177,6 +180,10 @@ public sealed class RenderPlayback : IDisposable
         DeviceId = WasapiInterop.DeviceId(device) ?? string.Empty;
         _device = device;
         _open = true;
+
+        // 音色补偿按设备混合采样率建系数；重开设备（换默认端点）时会重建，状态不串。
+        _toneEq = ToneEq.Enabled ? new ToneEq(SampleRate) : null;
+        _hpX1 = _hpY1 = _hpX2 = _hpY2 = 0;   // 换端点后旧滤波状态没意义，清零避免爆音
     }
 
     /// <summary>把一个端点初始化成可用的共享模式渲染客户端；失败时自行释放，不污染字段。</summary>
@@ -329,6 +336,9 @@ public sealed class RenderPlayback : IDisposable
             // 但人耳几乎听不到，主观上就是"闷"、还容易让功放/耳机发出嗡嗡声，先做一级 20Hz 高通。
             l = HighPass(ref _hpX1, ref _hpY1, l);
             r = HighPass(ref _hpX2, ref _hpY2, r);
+
+            // 再补一级音色补偿：被控端端点音效把中频压掉约 8dB，不补回来永远是"闷"的。
+            _toneEq?.Process(ref l, ref r);
 
             for (int c = 0; c < ch; c++)
             {
