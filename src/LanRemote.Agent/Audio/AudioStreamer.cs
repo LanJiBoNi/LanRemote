@@ -47,7 +47,6 @@ public sealed class AudioStreamer : IDisposable
 
     private long _capturedFrames;
     private long _sentFrames;
-    private long _silenceFrames;   // 断流时补的 0 帧，用来区分"采集真的没声"和"采集卡了"
 
     /// <summary>
     /// 本窗口电平：峰值用来一眼分辨"链路在跑但采到的是静音"，
@@ -241,37 +240,11 @@ public sealed class AudioStreamer : IDisposable
         };
         if (!_write(MessageType.AudioCtl, ctl.Serialize())) return;
 
-        // 被控端"没有声音可采"的瞬间（应用停止出声、换曲、进程回环重建、静音被按下的那 25ms 轮询窗口）
-        // 采集侧就是 0 ms/s，什么包都不发。控制端那边看到的是抖动缓冲只出不进，欠载后用上一帧
-        // 0.6×/0.3× 衰减补音——听感就是"漏一声""咔"一下。现场 2026-12-15 18:09:45 的
-        // `采集 160 → 0 → 710 ms/s` 就是这一段。
-        // 处理：断流超过一拍就补全 0 帧（数字静音），让控制端一直有连续时间轴；
-        // 但只补 SilenceMaxMs 那么久，长期无声不占带宽。
-        const int SilenceMaxMs = 400;
-        var silence = new byte[AudioFormat.BytesPerFrame];
-        ulong lastTicks = 0;
-        long lastSendAt = Environment.TickCount64;
-        long silenceMs = 0;
-
         while (_running)
         {
             if (!_ring.TryDequeue(out var frame))
             {
-                long now = Environment.TickCount64;
-                if (lastSendAt != 0 && now - lastSendAt >= AudioFormat.FrameMs && silenceMs < SilenceMaxMs)
-                {
-                    lastTicks = lastTicks == 0 ? NowOnClientTimeline() : lastTicks + (ulong)AudioFormat.FrameMs;
-                    var gap = AudioFramePacket.Encode(unchecked(++_seq), lastTicks, silence);
-                    if (!_write(MessageType.AudioFrame, gap))
-                    {
-                        _running = false;
-                        return;
-                    }
-                    lastSendAt = now;
-                    silenceMs += AudioFormat.FrameMs;
-                    Interlocked.Increment(ref _silenceFrames);
-                }
-                Thread.Sleep(2);
+                Thread.Sleep(3);
                 continue;
             }
 
@@ -282,9 +255,6 @@ public sealed class AudioStreamer : IDisposable
                 return;
             }
 
-            lastTicks = frame.TicksMs;
-            lastSendAt = Environment.TickCount64;
-            silenceMs = 0;
             Interlocked.Increment(ref _sentFrames);
         }
     }
@@ -304,18 +274,16 @@ public sealed class AudioStreamer : IDisposable
 
             long captured = Interlocked.Exchange(ref _capturedFrames, 0);
             long sent = Interlocked.Exchange(ref _sentFrames, 0);
-            long silence = Interlocked.Exchange(ref _silenceFrames, 0);
             long dropped = _ring.TakeDroppedOldest();
             _lastStatsTicks = now;
 
             double seconds = elapsed / 1000.0;
             int capturedMs = (int)Math.Round(captured / (double)AudioFormat.SampleRate * 1000 / seconds);
             int packetsPerSec = (int)Math.Round(sent / seconds);
-            int silenceMsPerSec = (int)Math.Round(silence * AudioFormat.FrameMs / seconds);
 
             var level = _meter.TakeWindow();
 
-            Log.Info($"音频：采集 {capturedMs} ms/s，发包 {packetsPerSec}/s，补静音 {silenceMsPerSec} ms/s，丢帧 {dropped}"
+            Log.Info($"音频：采集 {capturedMs} ms/s，发包 {packetsPerSec}/s，丢帧 {dropped}"
                      + $"，峰值 {level.PeakPct}%，直流 {level.DcPct}%，有效值 {level.RmsPct}%");
         }
     }
