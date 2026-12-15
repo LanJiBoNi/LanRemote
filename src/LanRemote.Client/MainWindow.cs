@@ -315,6 +315,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private int _remoteEncodeUs;
     private int _remoteQueued;
     private int _trueColorSlowTicks;
+    /// <summary>真彩 4:4:4 下"帧率塌陷"的连续秒数——与延迟看门狗独立计数。</summary>
+    private int _trueColorFpsSlowTicks;
     private int _pipelineSlowTicks;
     private long _lastPipelineHealTicks;
     /// <summary>本机侧视频自愈（丢积压+重开解码器）的上次时刻：10 秒内最多一次，别把好画面反复打断。</summary>
@@ -4536,6 +4538,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _settings.TrueColor = _trueColor;
         DeviceStore.Save(_settings);
         _trueColorSlowTicks = 0;
+        // 用户刚手动切过：两个看门狗计数都清零，否则会把切换前的旧证据算到新档头上。
+        _trueColorFpsSlowTicks = 0;
 
         // 4:4:4 改的是像素格式，被控端必须重建编码器，所以强制要一帧关键帧，避免糊半秒
         _session?.SendQuality(_targetFps, 0, forceKeyframe: true, trueColor: _trueColor);
@@ -5144,17 +5148,39 @@ public sealed partial class MainWindow : Window, IVideoSurface
             if (liveLatency > 300) _trueColorSlowTicks++;
             else _trueColorSlowTicks = 0;
 
-            if (_trueColorSlowTicks >= 3)
+            // 帧率塌陷（与延迟那条独立）：4:4:4 的代价不只是延迟，更常见的是"延迟很好、帧率没了"。
+            // 现场实测（被控端 MENGYAN 同时全屏运行 GF2_Exilium，nvidia-smi：SM 95%、
+            // encoder 仅 23%、功耗 123.1W/130W 顶墙）：同一台机器同一个游戏，
+            //   4:2:0 GPU 直通（ddagrab→NVENC 零回读）  编码出帧 52fps
+            //   4:4:4 CPU 回读（hwdownload+yuv444p）    编码出帧 36fps
+            // 而两种情况下"画面延迟"都只有 16ms、RTT 0ms —— 上面那条 >300ms 的判据
+            // 全程不触发，用户只会觉得"卡"，软件却认为一切正常。
+            // 所以帧率也要单独盯：连续 3 秒低于目标的 80% 就收回开关。
+            // 0.8 这个阈值的依据：4:2:0 实测 52/60=87% 不该误判；4:4:4 实测 36/60=60% 必须判出。
+            bool fpsStarved = _targetFps > 0 && _fpsShow > 0 && _fpsShow < _targetFps * 0.8;
+            if (fpsStarved) _trueColorFpsSlowTicks++;
+            else _trueColorFpsSlowTicks = 0;
+
+            if (_trueColorSlowTicks >= 3 || _trueColorFpsSlowTicks >= 3)
             {
+                bool byLatency = _trueColorSlowTicks >= 3;
+                string why = byLatency
+                    ? "延迟超过 300ms"
+                    : $"显示只有 {_fpsShow:F0}fps（目标 {_targetFps}fps）";
                 _trueColorSlowTicks = 0;
+                _trueColorFpsSlowTicks = 0;
                 _trueColor = false;
                 _trueColorSwitch.IsChecked = false;
                 _settings.TrueColor = false;
                 DeviceStore.Save(_settings);
                 trueColorSession.SendQuality(_targetFps, 0, forceKeyframe: true, trueColor: false);
-                ShowToast("真彩 4:4:4 延迟超过 300ms，已自动关掉（这台被控端编码器跑不动 4:4:4）");
+                ShowToast($"真彩 4:4:4 {why}，已自动关掉（这台被控端跑不动 4:4:4，回到 4:2:0 省一半码率）");
                 UpdateStats();
             }
+        }
+        else
+        {
+            _trueColorFpsSlowTicks = 0;
         }
 
         // 管线自愈：换分辨率 / 切显示器之后，被控端偶发"编码器假活"——进程在、
