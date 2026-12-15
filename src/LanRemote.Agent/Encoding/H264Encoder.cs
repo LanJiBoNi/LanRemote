@@ -1,6 +1,8 @@
 using System.Buffers;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using LanRemote.Shared;
 using LanRemote.Shared.Diag;
 using LanRemote.Shared.Video;
@@ -44,6 +46,17 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     private int _outHeight;
     private long _lastStartTicks;
     private readonly StringBuilder _stderrTail = new();
+
+    // -progress pipe:2 机器可读进度块的数值解析（fps=/frame=）。
+    private static readonly Regex ProgressFpsRegex = new("^fps=\\s*([0-9]+(?:\\.[0-9]+)?)", RegexOptions.Compiled);
+    private static readonly Regex ProgressFrameRegex = new("^frame=\\s*([0-9]+)", RegexOptions.Compiled);
+
+    // 进度块里允许出现的 key 白名单：不在表里的行（哪怕是小写开头）仍按错误/告警进 _stderrTail。
+    private static readonly HashSet<string> ProgressKeys = new(StringComparer.Ordinal)
+    {
+        "fps", "frame", "bitrate", "size", "total_size", "out_time", "out_time_ms", "out_time_us",
+        "dup_frames", "drop_frames", "speed", "progress", "total_bitrate",
+    };
 
     // ── 像素吞吐预算（单位：百万像素/秒，统一定义在 Shared\Video\PixelBudget，带单测）──
     // 超预算就会出现"帧被丢掉/截断"，画面上就是撕裂、横条、配对失败爆表。
@@ -415,6 +428,8 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             if (!_fastGop)
             {
                 _fastGop = true; EmergencyGop = true;
+                Interlocked.Exchange(ref _fastGopEnteredTicks, now);
+                Interlocked.Exchange(ref _lastStarvationTicks, now);
                 Log.Warn($"[关键帧] 应急 GOP {Math.Max(8, StreamFps / 5)} 已生效（gop={CurrentGop}，目标：请求 ≤200ms 出 IDR；下次重建应用）");
                 Interlocked.Exchange(ref _keyframeStarvedTicks, now);   // 交给看门狗做一次受控重建
                 _keyframeRequestBurst = 0;
@@ -443,6 +458,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
             _keyframeRequestBurst = 0;
             Interlocked.Exchange(ref _keyframeStarvedTicks, now);
+            Interlocked.Exchange(ref _lastStarvationTicks, now);
             Log.Warn("控制端连续请求关键帧仍无 IDR：只留档交给看门狗做受控重建（不再在收包线程里重启编码管道）");
         }
     }
@@ -477,6 +493,79 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     public static bool EmergencyGop { get; set; }
 
     private bool FastGopActive => _fastGop || EmergencyGop;
+
+    // ── 应急 GOP 回退（P0-1）─────────────────────────────────────────────
+    // 触发应急档后不是"一次触发、整场会话不恢复"：连续一段安静期没再被催 IDR、且真 IDR
+    // 一直正常下发，就回退常规 GOP（1s/IDR），由看门狗门外做一次受控重建把新 -g 生效。
+    // 安静期取 90s（任务区间 60~120s 的中位偏保守）：太短会在一次短暂抖动后立刻退回 1s GOP
+    // 再被催；太长则整场会话都背着 200ms/IDR 的码率代价（离线实测同样画面码率约翻倍）。
+    private const long GopRollbackQuietMs = 90_000;
+    // 判定"真 IDR 正常下发"的新鲜度：超过 3s 没出过 IDR 不算健康，继续留在应急档。
+    private const long GopRollbackIdrFreshMs = 3_000;
+
+    /// <summary>本实例进入应急档的时刻（0 = 本实例没进过）。回退计时用。</summary>
+    private long _fastGopEnteredTicks;
+
+    /// <summary>最近一次"真被催到 IDR"的时刻（0 = 从没被催过）。回退判定用。</summary>
+    private long _lastStarvationTicks;
+
+    /// <summary>申请从应急 GOP 回退常规 GOP 的时刻（0 = 不需要）；看门狗据此做一次受控重建。</summary>
+    private long _gopRollbackTicks;
+
+    /// <summary>ffmpeg 进度行解析出的真实出帧率（fps，0 = 尚无样本）。</summary>
+    private double _encoderFps;
+
+    /// <summary>ffmpeg 进度行解析出的已编码帧数（0 = 尚无样本）。</summary>
+    private long _encoderFrames;
+
+    /// <summary>
+    /// 看门狗周期调用（管道门外，不在收包/编码线程里）：应急档下若连续安静期内没再被催 IDR、
+    /// 且真 IDR 一直在正常下发，就申请回退常规 GOP。回退由看门狗做一次受控重建，新管道按常规
+    /// -g 起流；判定不满足时原样返回，不动任何状态。
+    /// </summary>
+    public void CheckGopRollback()
+    {
+        if (!FastGopActive) return;
+
+        long now = Environment.TickCount64;
+        long entered = Interlocked.Read(ref _fastGopEnteredTicks);
+        if (entered == 0)
+        {
+            // static EmergencyGop 亮着但本实例没有进入记录（例如静态标记来自接管前的旧会话，
+            // 已由 TakeoverPreviousSession 复位；或本实例刚继承静态档还没补种时间戳）。
+            // 这里不替别的会话/别的管道判回退，更不清它的 static 标记。
+            return;
+        }
+
+        long lastStarve = Interlocked.Read(ref _lastStarvationTicks);
+        long lastIdr = Interlocked.Read(ref _lastKeyframeOutTicks);
+
+        // 期间还被催过：继续应急档，重新观察。
+        if (lastStarve != 0 && now - lastStarve < GopRollbackQuietMs) return;
+        // 真 IDR 不新鲜：编码器可能又假活了，回退会把 200ms/IDR 这层保护撤掉。
+        if (lastIdr == 0 || now - lastIdr > GopRollbackIdrFreshMs) return;
+        // 应急档持续时间还不够：再观察。
+        if (now - entered < GopRollbackQuietMs) return;
+
+        // 摘两个状态：实例 _fastGop 与 static EmergencyGop。新管道是新实例（_fastGop 本就 false），
+        // static 必须由本会话自己在这里清掉，不能带进下一条管道；单会话铁律下不会碰到别的会话的标记。
+        _fastGop = false;
+        EmergencyGop = false;
+        Interlocked.Exchange(ref _gopRollbackTicks, now);
+        Log.Warn($"[关键帧] 应急 GOP 已稳定 {GopRollbackQuietMs / 1000}s 无催促且 IDR 正常 → 申请回退常规 GOP（受控重建一次）");
+    }
+
+    /// <summary>回退重建请求时刻（0 = 不需要）；看门狗拿走后用 <see cref="ClearGopRollback"/> 清标记。</summary>
+    public long GopRollbackTicks => Interlocked.Read(ref _gopRollbackTicks);
+
+    /// <summary>看门狗拿走这次回退重建任务后清标记，避免同一次回退被反复重建。</summary>
+    public void ClearGopRollback() => Interlocked.Exchange(ref _gopRollbackTicks, 0);
+
+    /// <summary>ffmpeg 进度上报的真实出帧率（fps，0 = 尚无样本）。心跳行用它区分"编码慢 vs 发不出去"。</summary>
+    public double EncoderFps => Volatile.Read(ref _encoderFps);
+
+    /// <summary>ffmpeg 进度上报的已编码帧数。</summary>
+    public long EncoderFrames => Interlocked.Read(ref _encoderFrames);
 
     /// <summary>
     /// 真正在跑的帧率：预算封顶后可能小于请求值（见 StartProcessLocked / ReportBudget）。
@@ -671,6 +760,15 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             if (TryStartProcess(encoder, trueColor, useGpu, out string error))
             {
                 _encoderName = encoder;
+                // P1-1 显式化通道：ddagrab 出的 d3d11 帧被 NVENC 直接接收（本构建 nvenc 支持 d3d11
+                // 像素格式；lavfi 探针 d3d11→nvenc 无滤镜退出 0），既不回读 CPU 也不加滤镜。
+                // 4:4:4（trueColor）与需要缩放（scaledNow）仍走 hwdownload/CPU scale，两条路不受影响；
+                // gdigrab 与非 NVENC 编码器也不进这个标签。
+                bool scaledNow = _outWidth > 0 && _outHeight > 0;
+                if (!trueColor && IsNvenc(encoder) && !useGpu && !scaledNow && !_gdi && _grabOutputIndex >= 0)
+                {
+                    ScalePath = "GPU 直通（ddagrab d3d11 → NVENC，无 CPU 回读/无滤镜）";
+                }
                 _lastStartTicks = Environment.TickCount64;
                 string family = Hevc ? "H.265" : "H.264";
                 string color = trueColor ? " 4:4:4" : string.Empty;
@@ -752,6 +850,12 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             // 冗余请求会被这张旧时间戳骗过去，没人去重建。
             Interlocked.Exchange(ref _lastKeyframeOutTicks, 0);
             Interlocked.Exchange(ref _keyframeStarvedTicks, 0);
+            // 应急档是会话级 static：重建出来的新管道继承它。把进入时刻补种到本实例，
+            // 否则回退看门狗拿不到"应急档持续了多久"的证据，永远不会回退。
+            if (EmergencyGop && Interlocked.Read(ref _fastGopEnteredTicks) == 0)
+                Interlocked.Exchange(ref _fastGopEnteredTicks, Environment.TickCount64);
+            Volatile.Write(ref _encoderFps, 0);
+            Interlocked.Exchange(ref _encoderFrames, 0);
             _splitter.ClockOffsetMs = ClockOffsetMs;
             _splitter.ClockAligned = ClockAligned;
             _splitter.Clock = ClockSource;
@@ -825,16 +929,28 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         // gdigrab 采集上限 60：更高档只能"抓 60 + 按目标帧率补帧输出"
         int grabFps = Math.Min(fps, 60);
         bool paceToFps = gdi && fps > grabFps;
-        // VBV 缓冲给一整秒（kbps）意味着码控可以攒下一秒钟的画面再吐，
-        // 静止桌面看不出来，一动就是"画面半天不来"。压到 1/4 秒，队列短、延迟就跟着塌下来。
-        int bufsize = Math.Max(96, kbps / 4);
+        // VBV 缓冲：原来 1/4 秒（kbps/4）偏紧，IDR/瞬动尖峰容易把 VBV 顶到欠流，码控被迫把
+        // P 帧压糊。放宽到 1/3 秒（kbps/3）：仍是亚秒级短缓冲，配合 -delay 0 / -rc-lookahead 0 /
+        // -zerolatency 1，编码器不攒帧，端到端延迟增量在 10ms 量级以内；代价是码控平滑空间略大。
+        int bufsize = Math.Max(96, kbps / 3);
+        // maxrate 原来与 -b:v 持平，等于禁止任何瞬时超发，IDR 帧与快速运动段只能压量化。
+        // 提到 1.5× 目标码率：峰值允许短时冲到 1.5 倍；平均码率仍由 VBR+CQ 决定，静态桌面不会
+        // 显著涨带宽。代价是窄带/WiFi 下瞬峰更大（与 IDR 簇发叠加时更挤），1.5× 是保守倍数。
+        int maxrate = kbps * 3 / 2;
         bool scaled = outWidth > 0 && outHeight > 0;
         // 4:4:4 时色度全采样；硬件编码器的 GPU 直通路径只吃 4:2:0，所以真彩一律走下载+滤镜
         string pixFmt = trueColor ? (hevc ? "yuv444p" : "yuv444p") : "nv12";
         string swPixFmt = trueColor ? "yuv444p" : "yuv420p";
+        // P1-1 直通判定：nv12（非 4:4:4）+ NVENC + ddagrab 已在显存的 d3d11 帧，NVENC 可直接接收，
+        // 不加任何 -vf（无 hwdownload 回读、无格式转换）。已 lavfi 探针核实本构建 nvenc 支持 d3d11
+        // 像素格式、d3d11→nvenc 无滤镜退出 0；4:4:4 与需要缩放时 gpuPassthrough 为 false，
+        // 分别走下面的 hwdownload CPU 回读 / CPU scale，两条路保持不变。
         bool gpuPassthrough = !trueColor && encoder is "h264_nvenc" or "hevc_nvenc";
         var sb = new StringBuilder(360);
-        sb.Append("-hide_banner -loglevel error -nostdin ");
+        // -progress pipe:2：机器可读进度块（key=value：fps=/frame=…）走 stderr，供 DrainStderr
+        // 解析真实出帧率。lavfi 探针实测：与 -loglevel error 不冲突（error 级别仍吐进度块）；
+        // 进度行在 DrainStderr 里只解析数值、不进错误尾巴，不会拖慢 stderr 读取线程。
+        sb.Append("-hide_banner -loglevel error -nostdin -progress pipe:2 ");
 
         if (gdi)
         {
@@ -883,8 +999,10 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             }
             else if (!gpuPassthrough)
             {
+                // 非直通（QSV/AMF/软编，或 4:4:4 已在上面分支）：下载到 CPU 再转色度。
                 sb.Append($"-vf hwdownload,format=bgra,format={pixFmt} ");
             }
+            // gpuPassthrough 命中时这条分支什么都不加：d3d11 帧直送 NVENC，无滤镜（见上面判定注释）。
         }
         else
         {
@@ -901,7 +1019,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 // 恒定 CBR 会让静态桌面白白烧掉 40Mbps，这是"低能耗"最大的浪费点。
                 // p1 保时延（p4 同类画面会多 10+ ms）；清晰度靠 cq 与空间自适应量化顶住细笔画
                 sb.Append("-c:v h264_nvenc -preset p1 -tune ll -rc vbr -cq 19 -spatial_aq 1 -aq-strength 8 ");
-                sb.Append($"-b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append($"-g {gop} -bf 0 -delay 0 -forced-idr 1 -profile:v {(trueColor ? "high444p" : "high")} ");
                 // rc-lookahead=0：NVENC 默认会往前看几帧再决定码率，等于先把画面扣在显存里
                 sb.Append("-rc-lookahead 0 -zerolatency 1 ");
@@ -913,41 +1031,41 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             case "hevc_nvenc":
                 // 同画质比 H.264 省 30~40% 带宽；调优项与 H.264 一致，profile 交给 ffmpeg 按 pix_fmt 选
                 sb.Append("-c:v hevc_nvenc -preset p1 -tune ll -rc vbr -cq 20 -spatial_aq 1 -aq-strength 8 ");
-                sb.Append($"-b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append($"-g {gop} -bf 0 -delay 0 -forced-idr 1 ");
                 sb.Append("-rc-lookahead 0 -zerolatency 1 -slices 4 ");
                 break;
 
             case "hevc_qsv":
-                sb.Append($"-c:v hevc_qsv -preset veryfast -b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-c:v hevc_qsv -preset veryfast -b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append($"-g {gop} -bf 0 -low_power 0 ");
                 break;
 
             case "hevc_amf":
-                sb.Append($"-c:v hevc_amf -quality speed -rc vbr_peak -b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-c:v hevc_amf -quality speed -rc vbr_peak -b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append($"-g {gop} -bf 0 ");
                 break;
 
             case "h264_qsv":
-                sb.Append($"-c:v h264_qsv -preset veryfast -b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-c:v h264_qsv -preset veryfast -b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append($"-g {gop} -bf 0 -look_ahead 0 -async_depth 1 ");
                 break;
 
             case "h264_amf":
-                sb.Append($"-c:v h264_amf -quality speed -rc vbr_peak -b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-c:v h264_amf -quality speed -rc vbr_peak -b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append($"-g {gop} -bf 0 ");
                 break;
 
             case "libx265":
                 sb.Append("-c:v libx265 -preset ultrafast -tune zerolatency -pix_fmt " + swPixFmt + " ");
-                sb.Append($"-b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append($"-x265-params log-level=error:bframes=0:rc-lookahead=0:sync-lookahead=0:scenecut=0:slices=4:keyint={gop} ");
                 break;
 
             default:
                 sb.Append("-c:v libx264 -preset superfast -tune zerolatency ");
                 sb.Append($"-profile:v {(trueColor ? "high444" : "high")} ");
-                sb.Append($"-bf 0 -g {gop} -b:v {kbps}k -maxrate {kbps}k -bufsize {bufsize}k ");
+                sb.Append($"-bf 0 -g {gop} -b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append("-x264-params sync-lookahead=0:rc-lookahead=0:scenecut=0:slices=4 ");
                 break;
         }
@@ -1055,6 +1173,15 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 if (line == null) break;
                 if (line.Length == 0) continue;
 
+                // -progress pipe:2 的机器可读进度块（key 白名单见 IsProgressLine）：只解析出帧率/帧数，
+                // 整段不进 _stderrTail——否则每秒几行进度会把 4KB 错误尾巴刷爆，把真正的错误挤掉。
+                // 解析是纯字符串匹配，不做 IO、不抢长锁，不会拖慢这条独立的 stderr 读取线程。
+                if (IsProgressLine(line))
+                {
+                    ParseProgress(line);
+                    continue;
+                }
+
                 lock (_stderrTail)
                 {
                     if (_stderrTail.Length > 4096) _stderrTail.Remove(0, _stderrTail.Length - 2048);
@@ -1065,6 +1192,33 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         catch
         {
             // 忽略
+        }
+    }
+
+    /// <summary>机器可读进度块：key 在白名单内的 key=value 行；流级参数（stream_0_0_q 等）按前缀放行。</summary>
+    private static bool IsProgressLine(string line)
+    {
+        int eq = line.IndexOf('=');
+        if (eq <= 0) return false;
+        string key = line[..eq];
+        return ProgressKeys.Contains(key) || key.StartsWith("stream_", StringComparison.Ordinal);
+    }
+
+    private void ParseProgress(string line)
+    {
+        var fpsM = ProgressFpsRegex.Match(line);
+        if (fpsM.Success
+            && double.TryParse(fpsM.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double fps))
+        {
+            Volatile.Write(ref _encoderFps, fps);
+            return;
+        }
+
+        var frameM = ProgressFrameRegex.Match(line);
+        if (frameM.Success
+            && long.TryParse(frameM.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long frames))
+        {
+            Interlocked.Exchange(ref _encoderFrames, frames);
         }
     }
 

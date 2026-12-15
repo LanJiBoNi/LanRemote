@@ -505,6 +505,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
     // 代价是 +16ms，换来的是"匀速 60 帧"的观感。超过 2 帧说明本机画不过来，丢最老的。
     private readonly Queue<(byte[] Buffer, int Length, int X, int Y, int W, int H, uint Pts, long ArriveQpc)> _pendingFrames = new();
     private const int MaxPendingPaints = 6;
+    /// <summary>累计被渲染待绘队列覆盖（强制丢最老帧）的帧数；重连时归零。只读快照供主统计行与 [显示] 诊断行常态观测。</summary>
     private long _paintDropped;
     private bool _renderHooked;          // CompositionTarget.Rendering 是否已挂上（按屏幕刷新拉帧）
 
@@ -2615,7 +2616,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _handshakeKey = null;
 
         // 清掉保帧与丢帧计数：重连后的帧率/丢包重新统计，不把旧账算到新链路上
-        _paintDropped = 0;
+        Interlocked.Exchange(ref _paintDropped, 0);
         _inputDropped = 0;
         _inputEchoSeq = 0;
         _statsBaseTicks = Environment.TickCount64;
@@ -2677,6 +2678,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
             : $"编码={p.StreamWidth}×{p.StreamHeight} 渲染={p.RenderWidth}×{p.RenderHeight}";
         long decInFlight = p?.DecoderInFlight ?? 0;
         int pipeQueued = p?.PipelineQueued ?? 0;
+        int pending;
+        lock (_frameLock) { pending = _pendingFrames.Count; }
         long kfReq = p?.KeyframeRequested ?? 0;
         long kfRcv = p?.KeyframeReceived ?? 0;
         bool resync = p?.Resyncing ?? false;
@@ -2688,7 +2691,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
             ? "延迟=—"
             : $"延迟={lat.Value}ms({lat.State})";
 
-        ClientDiag.Sample($"[显示] 解码 fps={_fpsRecv:F1} 上屏 fps={_fpsShow:F1} {sizes} 在途={inFlight} 解码在途={decInFlight} 管线排队={pipeQueued} 迟到丢={late} 重复pts={dupPts} 码率={kbps}kbps {latText} RTT={session.LatencyMs}ms 关键帧=请求{kfReq}/收到{kfRcv}{(resync ? " 等IDR" : "")}");
+        ClientDiag.Sample($"[显示] 解码 fps={_fpsRecv:F1} 上屏 fps={_fpsShow:F1} {sizes} 在途={inFlight} 解码在途={decInFlight} 管线排队={pipeQueued} 待绘={pending} 迟到丢={late} 渲染覆盖={Interlocked.Read(ref _paintDropped)} 重复pts={dupPts} 码率={kbps}kbps {latText} RTT={session.LatencyMs}ms 关键帧=请求{kfReq}/收到{kfRcv}{(resync ? " 等IDR" : "")}");
     }
 
     /// <summary>导出诊断包：会话日志 + 主日志尾部 2000 行 + summary.txt，打成 diag\export-<时间戳>.zip。</summary>
@@ -3272,7 +3275,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
             {
                 var stale = _pendingFrames.Dequeue();
                 ArrayPool<byte>.Shared.Return(stale.Buffer);
-                _paintDropped++;
+                Interlocked.Increment(ref _paintDropped);
             }
 
             _pendingFrames.Enqueue((bgra, length, x, y, width, height, ptsMs, arriveQpc));
@@ -3364,7 +3367,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
             {
                 var stale = _pendingFrames.Dequeue();
                 ArrayPool<byte>.Shared.Return(stale.Buffer);
-                _paintDropped++;
+                Interlocked.Increment(ref _paintDropped);
             }
 
             (buffer, _, x, y, w, h, pts, arriveQpc) = _pendingFrames.Dequeue();
@@ -5776,6 +5779,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
                      $"POC={_pipeline?.MissingRefSnapshot ?? 0}，" +
                      $"DTS={_pipeline?.DtsSnapshot ?? 0}，" +
                      $"关键帧=请求{kfReq}/收到{kfRcv}，" +
+                     // 两类此前无出口的真实丢弃：解码 stdin 溢出整队清空、渲染待绘队列覆盖最老帧。
+                     // 均为累计快照（不 Drain，口径同 POC/DTS），不开 LR_PERF_TRACE 也能在本常态行看到。
+                     $"解码溢出 {_pipeline?.DecoderDroppedPacketsSnapshot ?? 0}，渲染覆盖 {Interlocked.Read(ref _paintDropped)}，" +
                      $"GC2 {GC.CollectionCount(2)} / 暂停 {GC.GetTotalPauseDuration().TotalMilliseconds:N0}ms");
 
             // 分段行单独一条：不改上面这条的字段顺序，run-bench 的既有正则不受影响。
@@ -5788,7 +5794,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
                 Log.Info($"[分段] 端=控制端 窗口=5s " +
                          $"环路={s3.TextMs}ms 样本={s3.Count} 解码={s4.TextMs}ms 样本={s4.Count} " +
                          $"上屏排队={s5a.TextMs}ms 样本={s5a.Count} 写位图={s5b.TextMs}ms 样本={s5b.Count} " +
-                         $"待绘={_pendingFrames.Count} 挤掉={_paintDropped}");
+                         $"待绘={_pendingFrames.Count} 挤掉={Interlocked.Read(ref _paintDropped)}");
             }
         }
         int netLatency = _netLatencyMs;

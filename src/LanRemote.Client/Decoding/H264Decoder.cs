@@ -440,8 +440,9 @@ public sealed class H264Decoder : IDisposable
     /// <summary>码流允许迟到多久还值得解。跟 ClientSession 的 150ms 对齐。</summary>
     private const int MaxFrameAgeMs = 150;
 
-    /// <summary>被丢掉的迟到/积压帧数（统计行用）；由管线 TakeDroppedLate 汇总并经 Interlocked.Exchange 清零。</summary>
-    public long DroppedLate;
+    /// <summary>累计因 stdin 输入队列溢出（队满整队清空）被丢掉的访问单元次数（只读快照，不清零；供主统计行观测）。
+    /// 计数单位是"溢出事件次数"：一次队满会把队列里积压的多个帧一并清掉，这里只记这一次，不逐帧展开。</summary>
+    public long DroppedPackets => Interlocked.Read(ref _droppedPackets);
     private long _droppedPackets;
 
     /// <summary>已送进 ffmpeg 的帧数 / 已吐出来的帧数。</summary>

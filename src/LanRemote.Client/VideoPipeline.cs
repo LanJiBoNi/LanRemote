@@ -112,18 +112,8 @@ public sealed class VideoPipeline : IDisposable
     /// <summary>需要一帧关键帧时回调（由 MainWindow 接到会话的 RequestKeyframe）。</summary>
     public Action? NeedKeyframe { get; set; }
 
-    /// <summary>取出并清零"迟到帧被丢"计数：管线本地迟到/积压丢弃 + 解码器侧迟到丢弃合计。</summary>
-    public long TakeDroppedLate()
-    {
-        long late = Interlocked.Exchange(ref _droppedLate, 0);
-        var decoder = _decoder;
-        if (decoder != null)
-        {
-            // 解码器侧丢弃计数一并汇总，保证统计行拿到的是两端合计值。
-            late += Interlocked.Exchange(ref decoder.DroppedLate, 0);
-        }
-        return late;
-    }
+    /// <summary>取出并清零"管线本地积压/等 IDR 丢弃"计数（窗口口径，调用方 Drain 后用于统计行）。</summary>
+    public long TakeDroppedLate() => Interlocked.Exchange(ref _droppedLate, 0);
 
     /// <summary>取出并清零"重复/回退 pts 被单调保护挡下"的计数（矩阵观测用）。</summary>
     public long TakeDroppedDupPts() => Interlocked.Exchange(ref _droppedDupPts, 0);
@@ -156,6 +146,9 @@ public sealed class VideoPipeline : IDisposable
 
     /// <summary>解码器输入在途帧数（pushed - decoded）。</summary>
     public long DecoderInFlight => _decoder?.InFlight ?? 0;
+
+    /// <summary>只读快照：当前解码器 stdin 队列溢出（整队清空）累计次数（不清零；解码器实例被看门狗重建后随新实例起算）。</summary>
+    public long DecoderDroppedPacketsSnapshot => _decoder?.DroppedPackets ?? 0;
 
     /// <summary>只读快照：解码器累计缺参考帧（POC）告警数（不清零，供主统计行观测）。</summary>
     public long MissingRefSnapshot => _decoder?.MissingRefCount ?? 0;

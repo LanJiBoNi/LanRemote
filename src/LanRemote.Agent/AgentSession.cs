@@ -1740,15 +1740,23 @@ public sealed class AgentSession
                     long t1 = Environment.TickCount64;
                     Log.Warn($"[视频自愈] 触发：控制端连催关键帧仍无 IDR（编码管道 pid={enc.ProcessId}），开始受控重建");
                     bool okIdr;
+                    _switchInFlight = true;
                     try
                     {
-                        RebuildPipeline(_monitorIndex);
-                        okIdr = WaitFrames(1500, 2);
+                        try
+                        {
+                            RebuildPipeline(_monitorIndex);
+                            okIdr = WaitFrames(1500, 2);
+                        }
+                        catch (Exception ex)
+                        {
+                            okIdr = false;
+                            Log.Error($"[视频自愈] FAIL：饿 IDR 受控重建失败：{ex.Message}");
+                        }
                     }
-                    catch (Exception ex)
+                    finally
                     {
-                        okIdr = false;
-                        Log.Error($"[视频自愈] FAIL：饿 IDR 受控重建失败：{ex.Message}");
+                        _switchInFlight = false;
                     }
 
                     Log.Ok($"[视频自愈] 饿 IDR 受控重建完成：结果={(okIdr ? "成功" : "失败")} 用时={Environment.TickCount64 - t1}ms");
@@ -1759,6 +1767,41 @@ public sealed class AgentSession
                     }
 
                     continue;
+                }
+
+                // 应急 GOP 回退（P0-1）：安静期内没再被催 IDR、且真 IDR 一直正常 → 门外做一次
+                // 受控重建，把 -g 从 200ms/IDR 退回常规 1s/IDR。判定在编码器内，这里只取请求标记。
+                if (_encoder is H264Encoder encRoll)
+                {
+                    encRoll.CheckGopRollback();
+                    if (encRoll.GopRollbackTicks != 0)
+                    {
+                        encRoll.ClearGopRollback();
+                        long t1 = Environment.TickCount64;
+                        Log.Warn($"[视频自愈] 触发：应急 GOP 回退常规 GOP（编码管道 pid={encRoll.ProcessId}），开始受控重建");
+                        bool okRollback;
+                        _switchInFlight = true;
+                        try
+                        {
+                            try
+                            {
+                                RebuildPipeline(_monitorIndex);
+                                okRollback = WaitFrames(1500, 2);
+                            }
+                            catch (Exception ex)
+                            {
+                                okRollback = false;
+                                Log.Error($"[视频自愈] FAIL：应急 GOP 回退重建失败：{ex.Message}");
+                            }
+                        }
+                        finally
+                        {
+                            _switchInFlight = false;
+                        }
+
+                        Log.Ok($"[视频自愈] 应急 GOP 回退重建完成：结果={(okRollback ? "成功" : "失败")} 用时={Environment.TickCount64 - t1}ms");
+                        continue;
+                    }
                 }
 
                 long last = Interlocked.Read(ref _lastPacketTicks);
@@ -2166,7 +2209,18 @@ public sealed class AgentSession
                     : _lastCaptureSamples > 0 ? $"{_lastCaptureUs} μs" : "无样本";
                 string encInfo = !_lastEncodePathMeasurable ? "进程内不可测"
                     : _lastEncodeSamples > 0 ? $"{_lastEncodeUs} μs" : "无样本";
-                Log.Info($"[心跳] 抓屏={mode} 3秒出帧={sent - _hbFrames} 采集={capInfo} 编码={encInfo} 在途={_lastQueuedFrames} 输入桌面={Desktop.SecureDesktop.CurrentName} 线程桌面={Desktop.SecureDesktop.ThreadName()}");
+                // ffmpeg 进度上报的编码器真实出帧率与累计帧数：配合"3秒出帧/在途"一眼区分
+                // "编码慢"还是"发不出去"；累计帧停滞而 fps 有值，是编码器假活/只出帧头不出数据的证据。
+                string encFpsInfo;
+                if (_encoder is H264Encoder encHb && encHb.EncoderFps > 0)
+                {
+                    encFpsInfo = $" 编码出帧={encHb.EncoderFps:0.#}fps 累计帧={encHb.EncoderFrames}";
+                }
+                else
+                {
+                    encFpsInfo = " 编码出帧=无样本 累计帧=无样本";
+                }
+                Log.Info($"[心跳] 抓屏={mode} 3秒出帧={sent - _hbFrames} 采集={capInfo} 编码={encInfo}{encFpsInfo} 在途={_lastQueuedFrames} 输入桌面={Desktop.SecureDesktop.CurrentName} 线程桌面={Desktop.SecureDesktop.ThreadName()}");
                 _hbTicks = now;
                 _hbFrames = sent;
             }

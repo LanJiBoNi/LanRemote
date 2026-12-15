@@ -94,10 +94,6 @@ public sealed class ClientSession : IDisposable
     /// <summary>一帧允许"迟到"多久还值得解（当前不再按年龄丢帧，仅保留给统计口径说明）。</summary>
     private const int MaxFrameAgeMs = 150;
 
-    /// <summary>取出并清零"迟到帧被丢"计数（统计行用）。</summary>
-    public long TakeDroppedLate() => Interlocked.Exchange(ref _droppedLate, 0);
-    private long _droppedLate;
-
     public event Action<HelloAckMessage>? HandshakeCompleted;
 
     /// <summary>画面掉队、清空积压并等关键帧时触发：此时时间戳映射也失效了，要一起清。</summary>
@@ -696,7 +692,7 @@ public sealed class ClientSession : IDisposable
         _audio.Start();
     }
 
-    /// <summary>每秒一次会话诊断采样（连着时）：收包 fps / 字节每秒 / 在途视频帧 / 迟到丢帧。</summary>
+    /// <summary>每秒一次会话诊断采样（连着时）：收包 fps / 字节每秒 / 在途视频帧 / 挤队与等 IDR 累计丢弃。</summary>
     private void SampleDiag()
     {
         try
@@ -711,7 +707,8 @@ public sealed class ClientSession : IDisposable
             double seconds = elapsed / 1000.0;
             int fps = (int)Math.Round(frames / seconds);
             long bytesPerSec = (long)Math.Round(bytes / seconds);
-            ClientDiag.Sample($"收包 fps={fps} 字节/s={bytesPerSec} 在途={BufferedVideoFrames} 迟到丢={Interlocked.Read(ref _droppedLate)}");
+            // 挤队/等IDR 为会话累计快照（主统计行走 Take* Drain 的窗口值；此处只读不清零，两条口径互不干扰）。
+            ClientDiag.Sample($"收包 fps={fps} 字节/s={bytesPerSec} 在途={BufferedVideoFrames} 挤队={Interlocked.Read(ref _droppedOldest)} 等IDR={Interlocked.Read(ref _droppedResync)}");
         }
         catch
         {
