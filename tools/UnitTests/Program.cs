@@ -1479,6 +1479,11 @@ Console.WriteLine();
 Console.WriteLine("=== 三层接线（开关 / 超时 / 回退） ===");
 failed += LanRemote.UnitTests.EnvWiringTests.Run();
 
+// 音频低延迟档位（开关默认开 / 一键回退到旧参数 / 舵机把 300ms 驻留拉回 target）的契约单测。
+Console.WriteLine();
+Console.WriteLine("=== 音频低延迟档位 ===");
+failed += LanRemote.UnitTests.AudioLatencyTests.Run();
+
 Console.WriteLine();
 Console.WriteLine(failed == 0 ? "全部通过" : $"失败 {failed} 项");
 return failed;

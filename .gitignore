@@ -45,3 +45,7 @@ docs/**/*.cache
 .vs/
 *.user
 *.suo
+
+# ── 取证与实测产物（publish 包、码率样本、日志）不入库 ──
+artifacts/
+

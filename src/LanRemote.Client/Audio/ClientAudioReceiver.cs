@@ -14,29 +14,22 @@ namespace LanRemote.Client.Audio;
 ///   3) 缓冲堆得太多时主动追赶（丢最旧的），而不是在出流那一刻才丢弃当前帧造成断点；
 ///   4) 欠载不再直接灌静音，先用上一帧做两拍衰减，听感是"糊一下"而不是"卡一下"；
 ///   5) 播放线程把系统定时器精度提到 1ms，20ms 节拍不再被 15.6ms 的默认粒度拖歪。
+///
+/// 2026-12-16 延迟攻坚（真机实测"越用越延迟"）：
+///   旧参数的病根不是"缓冲设太深"，而是**深了就回不去**：
+///     a) 成功帧把 stable 归零（本文件旧版 :233），下降分支 `now-stable&gt;8000` 恒不成立 = 死代码；
+///     b) 追赶只在 `BufferedMs &gt; target+CatchUpMs`（220+100=320）时削峰，深度落进 [220,320] 就合法驻留。
+///   实测同一会话：缓冲 40ms → p50=17ms；一次停顿（欠载 41）后缓冲 300ms → p50=298ms 且 20 分钟不回落；
+///   同一秒视频侧也在"解码管道积压 9 帧 → 重同步"，说明是进程级停顿把两级缓冲一起顶起来的。
+///   修法：<see cref="AudioLatencyProfile"/> 新增"低延迟(舵机)"档——超过 `target+SlackMs` 就每拍丢最旧、落回 target，
+///   并修掉下降分支的死代码（只有欠载才重置"不稳定起点"）。开关 `LANREMOTE_AUDIO_LOWLAT` 默认开，
+///   设 0 整体回到旧参数（<see cref="AudioLatencyProfile.Legacy"/>），便于同会话 A/B 与一键回退。
 /// </summary>
 public sealed class ClientAudioReceiver : IDisposable
 {
-    /// <summary>抖动缓冲容量（ms）。必须明显大于自适应目标的峰值，否则永远攒不够。</summary>
-    private const int CapacityMs = 400;
+    private readonly AudioLatencyProfile _p;
 
-    /// <summary>自适应目标缓冲的下限/上限（ms）。下限保证起播不爆音，上限保证延迟不离谱。</summary>
-    private const int MinTargetMs = 80;
-    private const int MaxTargetMs = 220;
-
-    /// <summary>超过这个排队时长就不再播了（真正的过期帧），按丢帧计。</summary>
-    private const int StaleMs = 350;
-
-    /// <summary>缓冲比目标多出这么多就主动追赶，别让延迟一路涨上去。</summary>
-    private const int CatchUpMs = 100;
-
-    /// <summary>
-    /// 设备缓冲至少垫到这个深度（ms）。20ms 一拍、设备里一帧不剩时，
-    /// 播放线程只要被挂起一次（GC/调度）就立刻断流；垫 40ms 能把常见抖动吃掉。
-    /// </summary>
-    private const int PrefillMs = 40;
-
-    private readonly JitterBuffer _jitter = new(Math.Max(1, CapacityMs / AudioFormat.FrameMs));
+    private readonly JitterBuffer _jitter;
 
     /// <summary>设备饿死时补的静音帧（保持出流节奏，避免台阶式断点）。</summary>
     private static readonly byte[] SilenceFrame = new byte[AudioFormat.BytesPerFrame];
@@ -52,6 +45,9 @@ public sealed class ClientAudioReceiver : IDisposable
     /// <summary>设置虚拟音量（0–200%）。100 = 原样，200 = 提升 6dB。</summary>
     public static void SetMasterVolume(int percent)
         => Volatile.Write(ref _masterVolumePct, Math.Clamp(percent, 0, 200));
+
+    /// <summary>当前档位（日志与测试用）。</summary>
+    public AudioLatencyProfile Profile => _p;
 
     private Thread? _playThread;
     private volatile bool _running;
@@ -82,13 +78,29 @@ public sealed class ClientAudioReceiver : IDisposable
     private int _concealLeft;
 
     private readonly List<long> _latencies = new(120);
+    private readonly List<long> _rawDeltas = new(120);
+    private readonly List<int> _depths = new(120);
     private readonly object _latLock = new();
+
+    /// <summary>播放线程单次被挂起的最长时长（ms）：GC/调度停顿的直接证据。</summary>
+    private long _maxStallMs;
+
+    /// <summary>
+    /// 构造。<paramref name="profile"/> 为空时按 <c>LANREMOTE_AUDIO_LOWLAT</c> 解析（默认低延迟档）。
+    /// </summary>
+    public ClientAudioReceiver(AudioLatencyProfile? profile = null)
+    {
+        _p = profile ?? AudioLatencySwitch.Resolve(warn: m => Log.Warn(m));
+        _jitter = new JitterBuffer(Math.Max(1, _p.CapacityMs / AudioFormat.FrameMs));
+    }
 
     public void SetPeerSupported(bool supported)
     {
         if (_supported == supported) return;
         _supported = supported;
-        if (supported) Log.Info("音频：对方支持音频，等待音频流");
+        if (supported) Log.Info($"音频：对方支持音频，等待音频流（档位={_p.Name} 容量={_p.CapacityMs}ms "
+                                + $"目标={_p.MinTargetMs}~{_p.MaxTargetMs}ms 舵机={(_p.Servo ? _p.SlackMs : -1)}ms "
+                                + $"过期={_p.StaleMs}ms 开关={AudioLatencySwitch.Var})");
         else Log.Info("音频：对方不支持音频（老被控端），静默降级");
     }
 
@@ -115,8 +127,10 @@ public sealed class ClientAudioReceiver : IDisposable
     {
         long nextDueMs = 0;
         bool armed = false;
-        int targetMs = MinTargetMs;
+        int targetMs = _p.MinTargetMs;
         long stableSince = 0;
+        int goodFrames = 0;
+        long lastPumpMs = 0;
 
         try { Winmm.TimeBeginPeriod(1); } catch { /* 拿不到高精度定时器也不致命 */ }
 
@@ -152,6 +166,7 @@ public sealed class ClientAudioReceiver : IDisposable
                 armed = true;
                 nextDueMs = Environment.TickCount64;
                 stableSince = nextDueMs;
+                lastPumpMs = nextDueMs;
             }
 
             // 固定 20ms 节拍出流：网络是突发的，设备是按时的，这里必须由时钟驱动
@@ -171,17 +186,25 @@ public sealed class ClientAudioReceiver : IDisposable
                 nextDueMs = now;
             }
 
+            // 节拍间隔统计：>20ms 的部分就是线程被挂起的时间，这是"缓冲被顶高"的上游原因
+            if (lastPumpMs != 0)
+            {
+                long gap = now - lastPumpMs;
+                if (gap > _maxStallMs) _maxStallMs = gap;
+            }
+            lastPumpMs = now;
+
             // 出流一帧；如果设备缓冲已经见底，再多补一两帧垫底。
             // 这是"差一点"的最后一段：控制端线程被 GC 或调度挂起时（实测单次可达 170ms），
-            // 设备里没有余量就直接断流成"咔"。留 40ms 垫底后，这类抖动被吸收掉。
-            PumpOne(ref targetMs, ref stableSince, now);
+            // 设备里没有余量就直接断流成"咔"。留一帧垫底后，这类抖动被吸收掉。
+            PumpOne(ref targetMs, ref stableSince, ref goodFrames, now);
 
             for (int extra = 0; extra < 2 && _running; extra++)
             {
                 int queued = _player.QueuedMs;
-                if (queued < 0 || queued >= PrefillMs) break;      // 垫够了 / 读不到设备状态
-                if (_jitter.BufferedMs <= targetMs) break;         // 抖动缓冲没富余，不预支
-                PumpOne(ref targetMs, ref stableSince, Environment.TickCount64);
+                if (queued < 0 || queued >= _p.PrefillMs) break;    // 垫够了 / 读不到设备状态
+                if (_jitter.BufferedMs <= targetMs) break;          // 抖动缓冲没富余，不预支
+                PumpOne(ref targetMs, ref stableSince, ref goodFrames, Environment.TickCount64);
             }
 
             MaybeLogStats(targetMs);
@@ -193,14 +216,26 @@ public sealed class ClientAudioReceiver : IDisposable
         /// 从抖动缓冲取一帧送进设备。取不到就补音（上一帧衰减 / 静音），并加深目标缓冲。
         /// 单独抽成局部函数，是因为"正常节拍"和"垫底预充"必须走完全相同的取帧与记账逻辑。
         /// </summary>
-        void PumpOne(ref int target, ref long stable, long now)
+        void PumpOne(ref int target, ref long stable, ref int good, long now)
         {
-            // 缓冲堆太多：先追掉最旧的几帧，避免"越积越晚"最后一次性卡死
-            int quick = 0;
-            while (_jitter.BufferedMs > target + CatchUpMs && quick < 3 && _jitter.TryDequeue(out _))
+            // 削峰：低延迟档是"舵机"（超 target+Slack 就丢最旧，落点 target）；
+            // 旧档位是"天花板"（超 target+CatchUpMs 才削，带宽内合法驻留）——开关关掉时行为与旧版逐字一致。
+            if (_p.Servo)
             {
-                Interlocked.Increment(ref _droppedCatchUp);
-                quick++;
+                int budget = _p.CatchUpMaxFrames;
+                while (_jitter.BufferedMs > target + _p.SlackMs && budget-- > 0 && _jitter.TryDequeue(out _))
+                {
+                    Interlocked.Increment(ref _droppedCatchUp);
+                }
+            }
+            else
+            {
+                int quick = 0;
+                while (_jitter.BufferedMs > target + _p.CatchUpMs && quick < _p.CatchUpMaxFrames && _jitter.TryDequeue(out _))
+                {
+                    Interlocked.Increment(ref _droppedCatchUp);
+                    quick++;
+                }
             }
 
             byte[] pcm = SilenceFrame;
@@ -210,8 +245,9 @@ public sealed class ClientAudioReceiver : IDisposable
                 long delta = now - (long)frame.TicksMs;
                 if (delta < _minDelta) _minDelta = delta;
                 long age = _minDelta == long.MaxValue ? 0 : delta - _minDelta;
+                RecordRawDelta(delta);
 
-                if (age > StaleMs)
+                if (age > _p.StaleMs)
                 {
                     Interlocked.Increment(ref _droppedLate);
                 }
@@ -230,14 +266,19 @@ public sealed class ClientAudioReceiver : IDisposable
             {
                 Interlocked.Increment(ref _playedFrames);
                 Interlocked.Add(ref _playedMs, AudioFormat.FrameMs);
-                stable = 0;
+                good++;
             }
             else
             {
                 // 欠载：加深一点目标缓冲（下次不再饿），并用上一帧做短衰减填充，
                 // 直接把静音灌进去会听成"咔"的一下断点。
                 Interlocked.Increment(ref _underflows);
-                if (target < MaxTargetMs) target = Math.Min(MaxTargetMs, target + 20);
+                if (target < _p.MaxTargetMs) target = Math.Min(_p.MaxTargetMs, target + 20);
+
+                // 只有欠载才是"进入不稳定期"——这是 2026-12-16 修掉的死代码：
+                // 旧版在成功帧里也把 stable 归零，导致 now-stable>8000 永远不成立、target 只涨不降。
+                good = 0;
+                stable = now;
 
                 if (_haveLast && _concealLeft > 0)
                 {
@@ -252,9 +293,20 @@ public sealed class ClientAudioReceiver : IDisposable
                 }
             }
 
-            // 长时间稳定后把目标缓冲慢慢收回下限，别让自适应只涨不降
-            if (stable == 0) stable = now;
-            if (target > MinTargetMs && now - stable > 8000)
+            RecordDepth(_jitter.BufferedMs);
+
+            // 目标回归：
+            //   低延迟档——连续 StableGoodFrames 个好帧且深度已跌到 target-20 以下，才降一档 20ms（有下界 MinTargetMs）；
+            //   旧档位——沿用"安静 8 秒降一档"，但计时起点只在欠载时重置（修掉死代码后的正确语义）。
+            if (_p.Servo)
+            {
+                if (good >= _p.StableGoodFrames && target > _p.MinTargetMs && _jitter.BufferedMs <= target - 20)
+                {
+                    target -= 20;
+                    good = 0;
+                }
+            }
+            else if (target > _p.MinTargetMs && now - stable > 8000)
             {
                 target -= 20;
                 stable = now;
@@ -300,6 +352,26 @@ public sealed class ClientAudioReceiver : IDisposable
         }
     }
 
+    /// <summary>原始排队 `now - TicksMs`（不做 minDelta 归一化）：用来分离"真实深度"与"跨机时钟偏移"。</summary>
+    private void RecordRawDelta(long ms)
+    {
+        lock (_latLock)
+        {
+            _rawDeltas.Add(ms);
+            if (_rawDeltas.Count > 120) _rawDeltas.RemoveAt(0);
+        }
+    }
+
+    /// <summary>抖动缓冲深度采样（每拍一个），用于给出"深度 p50 / 峰值"。</summary>
+    private void RecordDepth(int ms)
+    {
+        lock (_latLock)
+        {
+            _depths.Add(ms);
+            if (_depths.Count > 120) _depths.RemoveAt(0);
+        }
+    }
+
     private void MaybeLogStats(int targetMs)
     {
         long now = Environment.TickCount64;
@@ -328,6 +400,7 @@ public sealed class ClientAudioReceiver : IDisposable
         long droppedLate = Interlocked.Exchange(ref _droppedLate, 0);
         long droppedCatchUp = Interlocked.Exchange(ref _droppedCatchUp, 0);
         long underflows = Interlocked.Exchange(ref _underflows, 0);
+        long stallMax = Interlocked.Exchange(ref _maxStallMs, 0);
         int bufferedMs = _jitter.BufferedMs;
         _lastStatsTicks = now;
 
@@ -339,26 +412,47 @@ public sealed class ClientAudioReceiver : IDisposable
                + $"峰值 {level.PeakPct}%，直流 {level.DcPct}%，有效值 {level.RmsPct}%，音量 {MasterVolumePct}%"
                + (droppedLate > 0 ? $"，迟到丢帧 {droppedLate}" : string.Empty)
                + (droppedCatchUp > 0 ? $"，追赶丢帧 {droppedCatchUp}" : string.Empty)
-               + (underflows > 0 ? $"，欠载 {underflows}" : string.Empty));
+               + (underflows > 0 ? $"，欠载 {underflows}" : string.Empty)
+               + $"，档位 {_p.Name}，拍最大挂起 {stallMax} ms");
 
         int p50 = Percentile(50);
         int p95 = Percentile(95);
         if (p50 >= 0)
         {
-            Log.Info($"音频排队延迟 p50={p50} ms p95={p95} ms（不含设备缓冲）");
+            int raw50 = Percentile(50, _rawDeltas);
+            int depth50 = Percentile(50, _depths);
+            int depthMax = _depths.Count == 0 ? -1 : _depths.Max();
+            Log.Info($"音频排队延迟 p50={p50} ms p95={p95} ms（不含设备缓冲）"
+                   + $"｜深度 p50={depth50}/{targetMs} ms 峰值={depthMax} ms"
+                   + $"｜原始 p50={raw50} ms（含跨机偏移）｜档位={_p.Name}");
         }
     }
 
-    private int Percentile(double percentile)
+    private int Percentile(double percentile) => Percentile(percentile, _latencies);
+
+    private int Percentile(double percentile, List<long> source)
     {
         lock (_latLock)
         {
-            if (_latencies.Count == 0) return -1;
-            var arr = _latencies.ToArray();
+            if (source.Count == 0) return -1;
+            var arr = source.ToArray();
             Array.Sort(arr);
             int idx = (int)Math.Ceiling(percentile / 100.0 * arr.Length) - 1;
             idx = Math.Clamp(idx, 0, arr.Length - 1);
             return (int)arr[idx];
+        }
+    }
+
+    private int Percentile(double percentile, List<int> source)
+    {
+        lock (_latLock)
+        {
+            if (source.Count == 0) return -1;
+            var arr = source.ToArray();
+            Array.Sort(arr);
+            int idx = (int)Math.Ceiling(percentile / 100.0 * arr.Length) - 1;
+            idx = Math.Clamp(idx, 0, arr.Length - 1);
+            return arr[idx];
         }
     }
 
