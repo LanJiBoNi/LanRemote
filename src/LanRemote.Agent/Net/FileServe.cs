@@ -264,8 +264,11 @@ public sealed class FileServe
 
         try
         {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16,
-                FileOptions.SequentialScan);
+            // FileShare.ReadWrite|Delete：要能下载"正在写"的文件（agent.log、*-session.log）。
+            // 只给 FileShare.Read 时，被控端自己的日志句柄持有写权限，共享检查会直接抛
+            // IOException「被另一个进程占用」——现场"导出诊断包"踩过同一个坑（见 SessionDiag 注释）。
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, 1 << 16, FileOptions.SequentialScan);
 
             while (sent < length)
             {
