@@ -639,6 +639,8 @@ public sealed class AgentSession
         if (_options.AllowRemoteQuit) caps |= AgentCapabilities.RemoteQuit;
         // 音频回传能力：loopback 采集不依赖 ffmpeg，有默认渲染设备即可报。
         caps |= AgentCapabilities.Audio;
+        // e2e 帧戳：视频头尾部携带 FrameSeq 序号与采集/出包时刻；控制端按能力位门控读取，未协商不读新字段。
+        caps |= AgentCapabilities.E2eFrameSeq | AgentCapabilities.E2eFrameStamp;
         // 手边有控制端包才敢说"我能反向给你升级"，否则控制端会等一个永远不来的包
         if (ClientPackage.Find(_options) != null) caps |= AgentCapabilities.ClientUpdate;
         return caps;
@@ -2198,6 +2200,12 @@ public sealed class AgentSession
                 _captureSumUs += (long)(capElapsed * 1_000_000.0 / Stopwatch.Frequency);
                 _captureSamples++;
                 if (PerfTrace.Enabled) _perfS1.Add(PerfTrace.Us(capElapsed));
+
+                // e2e 帧戳：采集完成时刻落对齐轴 ms（未对齐写 0）；同机差值由编码器用本机 QPC 折算。
+                // DXGI/gdigrab 路径 _capture==null 走不到这里，帧戳写 0 并在聚合里标 N/A。
+                long capDoneQpc = Stopwatch.GetTimestamp();
+                uint captureMs = _clockAligned ? unchecked((uint)(Environment.TickCount64 + _clockOffsetMs)) : 0u;
+                encoder.CaptureStamp(captureMs, capDoneQpc);
 
                 ulong hash = SampleHash(frame);
                 bool changed = hash != lastHash;

@@ -1484,6 +1484,11 @@ Console.WriteLine();
 Console.WriteLine("=== 音频低延迟档位 ===");
 failed += LanRemote.UnitTests.AudioLatencyTests.Run();
 
+// e2e 帧戳（帧头往返 / 旧短包兼容 / 能力位 bit14/15 / N/A 聚合 / 序号断裂清环）的契约单测。
+Console.WriteLine();
+Console.WriteLine("=== e2e 帧戳（帧头 / 兼容 / 能力位 / 聚合） ===");
+failed += LanRemote.UnitTests.E2eLatencyTests.Run();
+
 Console.WriteLine();
 Console.WriteLine(failed == 0 ? "全部通过" : $"失败 {failed} 项");
 return failed;

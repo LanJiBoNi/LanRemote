@@ -16,8 +16,13 @@ public interface IVideoSurface
     /// </summary>
     void OnVideoSize(int streamW, int streamH, int renderW, int renderH);
 
-    /// <summary>一帧 BGRA。ptsMs 是被控端采集时刻（已对齐到本机时钟），0 表示没有时间戳。宽高沿用渲染面尺寸（画面绘制用）。</summary>
-    void OnFrame(byte[] bgra, int length, int x, int y, int width, int height, uint ptsMs);
+    /// <summary>一帧 BGRA。ptsMs 是被控端出包时刻（已对齐到本机时钟），0 表示没有时间戳。宽高沿用渲染面尺寸（画面绘制用）。</summary>
+    /// <param name="frameSeq">被控端单调序号；0 = 旧端未带序号。</param>
+    /// <param name="captureMs">抓屏完成时刻（对齐轴 ms）；0 = 未对齐/不可测，e2e 整段 N/A。</param>
+    /// <param name="encodeOutMs">AU 出包时刻（对齐轴 ms），与 ptsMs 同源同值。</param>
+    /// <param name="arriveTicks">本机收包时刻（对齐轴 TickCount64 ms）。</param>
+    void OnFrame(byte[] bgra, int length, int x, int y, int width, int height, uint ptsMs,
+        uint frameSeq, uint captureMs, uint encodeOutMs, long arriveTicks);
 
     /// <summary>端到端画面延迟（毫秒）：被控端采集 → 本机收到。旧被控端不打时间戳，不会调用。</summary>
     void OnVideoLatency(int milliseconds);
@@ -40,15 +45,21 @@ public sealed class VideoPipeline : IDisposable
     /// <summary>编码流是真彩 4:4:4（决定 GPU 缩放后 hwdownload 用哪种像素格式）。</summary>
     private bool _fullChroma;
 
-    /// <summary>已送进解码器、但还没吐出来的帧时间戳（FIFO，用来把 pts 配到解码后的帧上）。</summary>
-    private readonly Queue<uint> _ptsQueue = new();
-    private readonly object _ptsLock = new();
-
     /// <summary>
     /// S4 配对：每送一帧记一个 QPC 时刻，解码回调 FIFO 取最旧一条求"投喂 → 出 BGRA"。
     /// 与 <see cref="_ptsQueue"/> 同进同出、同清，任何一个清空点都必须一起清，否则配对会错位。
     /// </summary>
     private readonly Queue<long> _feedQpc = new();
+
+    /// <summary>已送进解码器、但还没吐出来的帧时间戳与 e2e 帧戳（FIFO，用来把时刻配到解码后的帧上）。</summary>
+    private readonly Queue<(uint Pts, uint Seq, uint CaptureMs, uint EncodeOutMs, long ArriveTicks)> _ptsQueue = new();
+    private readonly object _ptsLock = new();
+
+    /// <summary>
+    /// e2e 分段聚合（采集→出帧 / 出帧→收到 / 收到→上屏 / 真 e2e）。
+    /// 分位复用 <see cref="PerfRing"/>；收包/渲染线程只做槽位读写，TakeWindow 只在统计线程调。
+    /// </summary>
+    public readonly E2eLatencyAggregator E2e = new();
 
     /// <summary>S3 环路（pts → 本机拿到包，含被控端待发队列、网络与时钟对齐误差），单位 µs。</summary>
     public readonly PerfRing PerfS3 = new();
@@ -279,10 +290,21 @@ public sealed class VideoPipeline : IDisposable
         var decoder = new H264Decoder(_width, _height, outWidth, outHeight, (buffer, length) =>
         {
             uint pts;
+            uint seq = 0, captureMs = 0, encodeOutMs = 0;
+            long arriveTicks = 0;
             long feedQpc = 0;
             lock (_ptsLock)
             {
-                pts = _ptsQueue.Count > 0 ? _ptsQueue.Dequeue() : 0u;
+                if (_ptsQueue.Count > 0)
+                {
+                    var entry = _ptsQueue.Dequeue();
+                    pts = entry.Pts;
+                    seq = entry.Seq;
+                    captureMs = entry.CaptureMs;
+                    encodeOutMs = entry.EncodeOutMs;
+                    arriveTicks = entry.ArriveTicks;
+                }
+                else pts = 0u;
                 if (_feedQpc.Count > 0) feedQpc = _feedQpc.Dequeue();
             }
             if (PerfTrace.Enabled && feedQpc != 0)
@@ -296,7 +318,7 @@ public sealed class VideoPipeline : IDisposable
             {
                 Log.Info($"[解码] 出首帧 {_firstFrameLatencyMs}ms（判据 ≤3000ms）");
             }
-            _surface.OnFrame(buffer, length, 0, 0, outWidth, outHeight, pts);
+            _surface.OnFrame(buffer, length, 0, 0, outWidth, outHeight, pts, seq, captureMs, encodeOutMs, arriveTicks);
         })
         {
             Hevc = hevc,
@@ -312,6 +334,7 @@ public sealed class VideoPipeline : IDisposable
         {
             _resync = true;
             lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
+            E2e.Clear();
         };
 
         // 失活（僵尸/退出）必须立刻被管线看见：以前这个信号只有 Start 的 1.5 秒窗口会读，
@@ -348,6 +371,7 @@ public sealed class VideoPipeline : IDisposable
             _decoder?.Dispose();
             _decoder = null;
                         lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
+            E2e.Clear();
 
             CreateDecoder(_outWidth, _outHeight);
             if (_decoder == null)
@@ -376,6 +400,7 @@ public sealed class VideoPipeline : IDisposable
             _resync = true;
             _decoder.FlushInput();
                         lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
+            E2e.Clear();
             RaiseNeedKeyframe();
         }
     }
@@ -453,6 +478,7 @@ public sealed class VideoPipeline : IDisposable
                 try { cur?.Dispose(); } catch { /* 已经死了 */ }
                 _decoder = null;
                 lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
+            E2e.Clear();
 
                 CreateDecoder(_outWidth, _outHeight);
                 if (_decoder != null)
@@ -491,6 +517,11 @@ public sealed class VideoPipeline : IDisposable
         if (payload.Length < 6) return;
 
         var header = VideoPacketHeader.Parse(payload);
+
+        long tArrive = Environment.TickCount64;
+        // e2e 分段：序号断裂检测 + 采集→出帧 / 出帧→收到两段在收包线程落槽位；
+        // 分位排序只在统计线程 TakeWindow 时做。
+        E2e.OnArrival(header.FrameSeq, header.CaptureMs, header.EncodeOutMs, tArrive);
 
         if (header.PtsMs != 0)
         {
@@ -563,6 +594,7 @@ public sealed class VideoPipeline : IDisposable
                     // 重同步后旧时间戳映射全废，单调基线随配对队列一起清零，由这张 IDR 重新立住
                     _lastAcceptedPts = 0;
                     lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); }
+                    E2e.Clear();
                 }
 
                 // 单调 pts 只用于观测，**不再拦帧**。
@@ -581,7 +613,7 @@ public sealed class VideoPipeline : IDisposable
 
                 lock (_ptsLock)
                 {
-                    _ptsQueue.Enqueue(header.PtsMs);
+                    _ptsQueue.Enqueue((header.PtsMs, header.FrameSeq, header.CaptureMs, header.EncodeOutMs, tArrive));
                     // 解码器卡住时队列会一直长，超过就有帧丢了，留个上限避免无限膨胀
                     while (_ptsQueue.Count > 512) _ptsQueue.Dequeue();
                     // S4 的配对队列必须与 pts 队列同长，否则超上限后每一帧都会配到上一帧的时刻
@@ -606,7 +638,8 @@ public sealed class VideoPipeline : IDisposable
         var source = payload.Slice(header.DataOffset, Math.Min(size, payload.Length - header.DataOffset));
         source.CopyTo(buffer);
 
-        _surface.OnFrame(buffer, size, header.X, header.Y, header.Width, header.Height, header.PtsMs);
+        _surface.OnFrame(buffer, size, header.X, header.Y, header.Width, header.Height, header.PtsMs,
+            header.FrameSeq, header.CaptureMs, header.EncodeOutMs, tArrive);
     }
 
     /// <summary>
@@ -635,6 +668,7 @@ public sealed class VideoPipeline : IDisposable
         try { _decoder.Dispose(); } catch { /* 正在收就收掉 */ }
         _decoder = null;
         lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
+        E2e.Clear();
 
         _width = nw;
         _height = nh;
@@ -657,6 +691,7 @@ public sealed class VideoPipeline : IDisposable
             _refBurst.Reset();
 
                         lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
+            E2e.Clear();
         }
     }
 
@@ -666,6 +701,7 @@ public sealed class VideoPipeline : IDisposable
         lock (_gate)
         {
                         lock (_ptsLock) { _ptsQueue.Clear(); _feedQpc.Clear(); _lastAcceptedPts = 0; }
+            E2e.Clear();
         }
     }
 

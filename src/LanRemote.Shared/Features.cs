@@ -599,4 +599,17 @@ public enum AgentCapabilities : ushort
     /// 能力位只在尾部追加，禁止复用、禁止重排已有位。
     /// </summary>
     Audio = 1 << 13,
+
+    /// <summary>
+    /// 支持 e2e 帧戳·帧序号：视频头尾部携带 FrameSeq 单调序号，控制端据此做帧配对与断裂检测。
+    /// 能力位只在尾部追加，禁止复用、禁止重排已有位。
+    /// </summary>
+    E2eFrameSeq = 1 << 14,
+
+    /// <summary>
+    /// 支持 e2e 帧戳·时刻：视频头尾部携带 CaptureMs/EncodeOutMs/CaptureToEncodeUs，
+    /// 控制端按对齐轴计算采集→出帧→收到→上屏各段与真 e2e。
+    /// 能力位只在尾部追加，禁止复用、禁止重排已有位。
+    /// </summary>
+    E2eFrameStamp = 1 << 15,
 }

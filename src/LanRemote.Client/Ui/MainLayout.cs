@@ -754,6 +754,10 @@ internal static class MainLayout
             <!-- 当前画质 + 分辨率下的网络消耗，一分钟大约吃掉多少流量 -->
             <TextBlock Grid.Row="8" Grid.Column="0" Text="流量" Style="{StaticResource InfoLabel}"/>
             <TextBlock Grid.Row="8" Grid.Column="1" x:Name="OvTraffic" Text="— MB/分" Style="{StaticResource InfoValue}"/>
+
+            <!-- 真 e2e：采集→上屏；无样本显示 —，不显示 0 -->
+            <TextBlock Grid.Row="9" Grid.Column="0" Text="端到端" Style="{StaticResource InfoLabel}"/>
+            <TextBlock Grid.Row="9" Grid.Column="1" x:Name="OvE2e" Text="—" Style="{StaticResource InfoValue}"/>
           </Grid>
         </Border>
       </Grid>

@@ -35,6 +35,9 @@ public sealed unsafe class RawDiffEncoder : IVideoEncoder
 
     public void RequestKeyframe() => _forceKeyframe = true;
 
+    /// <summary>兜底差分通路不接 ffmpeg 帧戳；尾段四字段写 0，聚合按不可测 N/A。</summary>
+    public void CaptureStamp(uint captureMs, long captureQpcTicks) { }
+
     public void PushFrame(IntPtr bits, int stride, int width, int height)
     {
         if (_onPacket == null || width != _width || height != _height) return;

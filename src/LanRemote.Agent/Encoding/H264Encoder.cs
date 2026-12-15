@@ -423,7 +423,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     ///
     /// 这里**不再**重启 ffmpeg：重启一次要 0.8 秒、画面冻结，而且 NVENC 的码率控制是从零
     /// 重新爬坡的——控制端那边正好在等 IDR，两边一叠加就是"掉到个位数帧率、再花一分钟爬回来"。
-    /// 常规 GOP 按"≤2 秒、≤120 帧"自适应（见 BuildArguments 里的 gop），自然 IDR 最坏一个
+    /// 常规 GOP 按"≤1 秒、≤60 帧"自适应（见 BuildArguments 里的 gop；2026-12-16 由 2 秒收紧），自然 IDR 最坏一个
     /// GOP 周期就到，等它就够了；拿不准时下面会切应急 GOP（200ms/IDR）兜底。
     /// 只有在"连续被催"（说明自然 IDR 根本没出来，编码器假活）时才交给看门狗重建。
     /// </summary>
@@ -543,7 +543,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
     // ── 应急 GOP 回退（P0-1）─────────────────────────────────────────────
     // 触发应急档后不是"一次触发、整场会话不恢复"：连续一段安静期没再被催 IDR、且真 IDR
-    // 一直正常下发，就回退常规 GOP（≤2s、≤120 帧/IDR），由看门狗门外做一次受控重建把新 -g 生效。
+    // 一直正常下发，就回退常规 GOP（≤1s、≤60 帧/IDR），由看门狗门外做一次受控重建把新 -g 生效。
     // 安静期取 90s（任务区间 60~120s 的中位偏保守）：太短会在一次短暂抖动后立刻退回常规 GOP
     // 再被催；太长则整场会话都背着 200ms/IDR 的码率代价（离线实测同样画面码率约翻倍）。
     private const long GopRollbackQuietMs = 90_000;
@@ -620,7 +620,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     /// </summary>
     private int StreamFps => _effFps > 0 ? _effFps : _fps;
 
-    /// <summary>GOP 档位：auto = ≤2 秒、≤120 帧（默认）；legacy = 改动前的 fps 帧（1 秒一个 IDR）。</summary>
+    /// <summary>GOP 档位：auto = ≤1 秒、≤60 帧（默认，2026-12-16 由 2 秒收紧）；legacy = 改动前的 fps 帧（1 秒一个 IDR）。</summary>
     private enum GopMode { Auto, Legacy }
 
     private static readonly object GopModeGate = new();
@@ -664,16 +664,23 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     }
 
     /// <summary>
-    /// 常规稳态 GOP（帧）。auto：不超过 2 秒、不超过 120 帧（60fps→120、50→100、30→60、
-    /// 90 被夹到 120）；legacy：改动前的 fps 帧（1 秒一个 IDR，一条环境变量即可退回旧行为）。
-    /// 放宽 GOP 是为了省码率（静态桌面不需要频繁刷 IDR）；本场景跑在局域网内，且有
-    /// <c>-forced-idr 1</c> 与应急 GOP 通道兜底。fps<=0 时夹到 1（P5 防御）：静态侧若拿到 0
-    /// 不会算出异常 GOP，和实例侧（StreamFps 已回落 _fps）保持同口径、不分叉。
+    /// 常规稳态 GOP（帧）。auto：不超过 1 秒、不超过 60 帧（2026-12-16 延迟攻坚后收紧：
+    /// 60fps→60、50→50、30→30、90 夹到 60）；legacy：改动前的 fps 帧（同 1 秒，仅 fps&gt;60 时不同）。
+    ///
+    /// 为什么从 2 秒/120 帧收紧到 1 秒/60 帧（真机实测 + 代码事实）：
+    /// 编码器**没有任何运行时强制 IDR 的手段**（喂帧模式 stdin 被裸流占用、抓屏模式 -nostdin、
+    /// 无第二控制通道），控制端请求关键帧时只能等自然 GOP 边界 ⇒ 最坏等待 = GOP 周期。
+    /// 2 秒 GOP 把每一次"解码积压 → 跳到下一个关键帧重新同步"放大成最长 2 秒的冻结
+    /// （实测 02:09~02:18：显示 53.9→50.0→37.5→15.8 fps、画面 375/391/672ms）。
+    /// 代价是 IDR 频次翻倍。离线 A/B（2026-12-16，本机 2560×1440 近静态桌面、hevc_nvenc cq24、3 秒、
+    /// 只换 -g）：gop120=1.71MB / gop60=2.11MB（+23%）/ gop12=7.37MB（4.0×）。
+    /// 也就是说"1 秒 GOP"只多花两成带宽，而"200ms GOP"要花 4 倍——后者只在应急档短暂用。
+    /// 硬 SLA 按"最坏 1.0 秒"记账，**不承诺 ≤200ms**（要 ≤200ms 只能走 NVENC 直连那条路，另行立项）。
     /// </summary>
     private static int GopFor(int fps, GopMode mode)
     {
         fps = Math.Max(1, fps);
-        return mode == GopMode.Legacy ? Math.Max(8, fps) : Math.Max(8, Math.Min(120, fps * 2));
+        return mode == GopMode.Legacy ? Math.Max(8, fps) : Math.Max(8, Math.Min(60, fps));
     }
 
     /// <summary>
@@ -683,6 +690,25 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     private int CurrentGop => FastGopActive
         ? Math.Min(GopFor(StreamFps, ResolveGopMode()), Math.Max(8, StreamFps / 5))
         : GopFor(StreamFps, ResolveGopMode());
+
+    /// <summary>
+    /// "请求→IDR"判慢的阈值（ms）。2026-12-16 起可用 <c>LANREMOTE_IDR_SLOW_MS</c> 覆盖，
+    /// 默认仍是 200（沿用现场既有判读口径）。非法值告警一次后回落默认，不猜。
+    /// 注意：这是**判读阈值**，不是 SLA——常规档收紧到 1 秒 GOP 后，最坏等待仍可能 1 秒。
+    /// </summary>
+    private static readonly int IdrSlowThresholdMs = ReadIdrSlowThreshold();
+
+    private static int ReadIdrSlowThreshold()
+    {
+        string? raw = Environment.GetEnvironmentVariable("LANREMOTE_IDR_SLOW_MS");
+        if (string.IsNullOrWhiteSpace(raw)) return 200;
+        if (int.TryParse(raw.Trim(), out int v) && v > 0 && v <= 5000) return v;
+        Log.Warn($"[编码] LANREMOTE_IDR_SLOW_MS='{raw}' 非法（应为 1~5000 的整数），回落默认 200ms");
+        return 200;
+    }
+
+    /// <summary>当前 GOP 档位名（常规/应急），写进 [关键帧] 证据行，让"t=172ms 是撞运气还是撞应急档"能自证。</summary>
+    private string GopTierName => FastGopActive ? "应急" : "常规";
 
     /// <summary>
     /// 静音：此后这条管道的包不再交给回调（预热切换时用）。
@@ -1178,9 +1204,9 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         int grabIndex = -1, int outWidth = 0, int outHeight = 0, bool gdi = false, int gdiX = 0, int gdiY = 0,
         bool fastGop = false, bool gpuScale = false)
     {
-        // 常规 GOP：auto（默认）= 不超过 2 秒、不超过 120 帧（60fps→120、50→100、30→60、
-        // 90 被夹到 120）；legacy = 改动前的 fps 帧（1 秒一个 IDR），一条 LANREMOTE_GOP_MODE
-        // 即可退回旧行为。放宽 GOP 是为了省码率（静止桌面不需要频繁刷 IDR）；局域网链路 +
+        // 常规 GOP：auto（默认）= 不超过 1 秒、不超过 60 帧（60fps→60、50→50、30→30、
+        // 90 夹到 60）；legacy = 改动前的 fps 帧（1 秒一个 IDR），一条 LANREMOTE_GOP_MODE
+        // 即可退回旧行为。GOP 周期直接等于"请求关键帧的最坏等待"，2026-12-16 从 2 秒收紧到 1 秒；局域网链路 +
         // -forced-idr 1 兜底，控制端真要 IDR 时还有应急通道与看门狗受控重建。
         // 应急 GOP = 200ms（fps/5，60fps → 12）：控制端一旦"要 IDR 但要不到"，就切到这一档，
         // 这样后续任何一次请求最坏 200ms 就能等到真 IDR。ffmpeg 的 nvenc 没有运行时"立刻塞一个
@@ -1410,16 +1436,19 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             {
                 long t = now - want;
                 string way = pipeStart != 0 && want - pipeStart < 800 ? "重建" : "自然GOP";
-                if (t <= 200)
+                // 档位（常规/应急）必须写进证据行：常规档 gop=60（1s）随机命中 172ms 的概率是 17%，
+                // 应急档 gop=12（200ms）是 86%。只写 gop 数值不够，现场还得倒推档位，这条把歧义消掉。
+                string tier = GopTierName;
+                if (t <= IdrSlowThresholdMs)
                 {
-                    Log.Ok($"[关键帧] 请求→IDR 已下发（gop={gop} t={t}ms 方式={way}）");
-                    SessionDiag.Current?.Note($"[关键帧] 请求→IDR 已下发 gop={gop} t={t}ms 方式={way}");
+                    Log.Ok($"[关键帧] 请求→IDR 已下发（gop={gop} 档位={tier} t={t}ms 方式={way} 阈值={IdrSlowThresholdMs}ms）");
+                    SessionDiag.Current?.Note($"[关键帧] 请求→IDR 已下发 gop={gop} 档位={tier} t={t}ms 方式={way}");
                 }
                 else
                 {
                     // 自然 IDR 最坏一个 GOP 周期才到，这条如实记慢，不再谎报"已下发"。
-                    Log.Warn($"[关键帧] 请求→IDR 慢（gop={gop} t={t}ms > 200ms 方式={way}）");
-                    SessionDiag.Current?.Note($"[关键帧] 请求→IDR 慢 gop={gop} t={t}ms 方式={way}");
+                    Log.Warn($"[关键帧] 请求→IDR 慢（gop={gop} 档位={tier} t={t}ms > {IdrSlowThresholdMs}ms 方式={way}）");
+                    SessionDiag.Current?.Note($"[关键帧] 请求→IDR 慢 gop={gop} 档位={tier} t={t}ms 方式={way}");
                 }
             }
         }
@@ -1519,6 +1548,13 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             Log.Warn("H.264 编码进程写入失败，可能已退出");
         }
     }
+
+    /// <summary>
+    /// 记录上一帧采集完成时刻（GDI 采集点）。QPC tick 只用于本机采集→出包差值，
+    /// 绝不跨机传递；未对齐/不可测时传 0，出包头对应字段写 0 并在聚合里标 N/A。
+    /// </summary>
+    public void CaptureStamp(uint captureMs, long captureQpcTicks) =>
+        _splitter.StampCapture(captureMs, captureQpcTicks);
 
     private void DrainStderrIfAny()
     {
@@ -1670,6 +1706,18 @@ internal sealed class AnnexBSplitter
     private bool _hasSlice;
     private bool _keyframe;
 
+    // ── e2e 帧戳：上一帧采集完成时刻（GDI 采集点传入；DXGI/gdigrab 路径为 0，按不可测 N/A）──
+    private uint _stampCaptureMs;
+    private long _stampCaptureQpc;
+    private uint _frameSeq;
+
+    /// <summary>记录采集完成时刻（对齐轴 ms + 本机 QPC tick）；QPC 只用于同机差值。</summary>
+    public void StampCapture(uint captureMs, long captureQpcTicks)
+    {
+        _stampCaptureMs = captureMs;
+        _stampCaptureQpc = captureQpcTicks;
+    }
+
     /// <summary>当前是否按 HEVC 解析 NAL（H.265 的 NAL 头与关键帧判定都不同）。</summary>
     public bool Hevc { get; set; }
 
@@ -1809,7 +1857,18 @@ internal sealed class AnnexBSplitter
             uint pts = aligned
                 ? unchecked((uint)(Environment.TickCount64 + offset))
                 : 0u;
-            VideoPayload.WriteH264Header(buffer, _keyframe, pts);
+
+            // e2e 帧戳：EncodeOutMs 与旧 PtsMs 同源同值；CaptureMs 来自 GDI 采集完成点；
+            // CaptureToEncodeUs 用本机 QPC 差值折算 µs。DXGI/gdigrab 路径采集在 ffmpeg 进程内，
+            // _stampCaptureMs/Qpc 为 0，对应字段写 0，聚合整段标 N/A，不拿 0 冒充实测均值。
+            uint captureMs = _stampCaptureMs;
+            uint captureToEncodeUs = 0;
+            if (_stampCaptureQpc != 0)
+            {
+                long captureUs = PerfTrace.Us(Stopwatch.GetTimestamp() - _stampCaptureQpc);
+                captureToEncodeUs = captureUs <= 0 ? 0u : (uint)Math.Min(captureUs, uint.MaxValue);
+            }
+            VideoPayload.WriteH264Header(buffer, _keyframe, pts, _frameSeq++, captureMs, pts, captureToEncodeUs);
             _accessUnit.AsSpan(0, _accessUnitLength).CopyTo(buffer.AsSpan(VideoPayload.H264HeaderSize));
             emit(buffer, total, _keyframe);
         }

@@ -347,6 +347,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private readonly TextBlock _ovBitrate;
     private readonly TextBlock _ovLatency;
     private readonly TextBlock _ovFrame;
+    private readonly TextBlock _ovE2e;
     private readonly TextBlock _ovLoss;
     private readonly TextBlock _ovResolution;
     private readonly TextBlock _ovTraffic;
@@ -382,6 +383,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private ClientSession? _session;
     private VideoPipeline? _pipeline;
     private FileClient? _fileClient;
+
+    /// <summary>握手能力位协商通过：对端支持 e2e 帧戳（bit14 序号 + bit15 时刻）。未协商不读新字段。</summary>
+    private bool _e2eNegotiated;
     private GamepadPoller? _gamepad;
     private WriteableBitmap? _bitmap;
 
@@ -505,7 +509,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
     // 待上屏的帧按到达顺序排（最多 2 帧）：只留一个槽位的话，帧只要晚半个刷新周期就丢，
     // 丢帧在时间上是不均匀的，60fps 看着也一抖一抖。留 1 帧缓冲把抖动吃掉，
     // 代价是 +16ms，换来的是"匀速 60 帧"的观感。超过 2 帧说明本机画不过来，丢最老的。
-    private readonly Queue<(byte[] Buffer, int Length, int X, int Y, int W, int H, uint Pts, long ArriveQpc)> _pendingFrames = new();
+    private readonly Queue<(byte[] Buffer, int Length, int X, int Y, int W, int H, uint Pts, long ArriveQpc, uint Seq, uint CaptureMs, uint EncodeOutMs, long ArriveTicks)> _pendingFrames = new();
     private const int MaxPendingPaints = 6;
     /// <summary>累计被渲染待绘队列覆盖（强制丢最老帧）的帧数；重连时归零。只读快照供主统计行与 [显示] 诊断行常态观测。</summary>
     private long _paintDropped;
@@ -520,6 +524,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
     // 分段埋点（LR_PERF_TRACE=1 才启用）：S5a 排队等待、S5b 写位图，单位 µs
     private readonly PerfRing _perfS5a = new();
     private readonly PerfRing _perfS5b = new();
+
+    /// <summary>最近一次窗口聚合的真 e2e（P50/P95/P99/Max，µs）；无样本 Count=0，HUD 显示 —。</summary>
+    private PerfRing.Stat _e2eStat;
 
     private string _lastClipboard = string.Empty;
     private bool _suppressMonitorChange;
@@ -862,6 +869,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _ovBitrate = Find<TextBlock>("OvBitrate");
         _ovLatency = Find<TextBlock>("OvLatency");
         _ovFrame = Find<TextBlock>("OvFrame");
+        _ovE2e = Find<TextBlock>("OvE2e");
         _ovLoss = Find<TextBlock>("OvLoss");
         _ovResolution = Find<TextBlock>("OvResolution");
         _ovTraffic = Find<TextBlock>("OvTraffic");
@@ -2237,6 +2245,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
         var session = new ClientSession();
         var pipeline = new VideoPipeline(this, ffmpeg);
+        // 能力位协商结果套到新管线：未协商不读 e2e 新字段。
+        pipeline.E2e.Enabled = _e2eNegotiated;
         // "解码器垫了太多帧"时管线会要一帧关键帧重新起头，这里接上会话的请求通道
         pipeline.NeedKeyframe = () => session.RequestKeyframe();
         var fileClient = new FileClient(payload => SendFilePayload(payload), GetDownloadDir());
@@ -2457,6 +2467,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
             ? "[鼠标] 坐标系=画面比例（0..65535），与远端分辨率/编码尺寸/窗口大小无关"
             : "[鼠标] 坐标系=像素（被控端较旧，升级后自动变成与尺寸无关的比例坐标）");
         _agentSupportsTrueColor = (ack.Capabilities & AgentCapabilities.TrueColor444) != 0;
+        _e2eNegotiated = (ack.Capabilities & AgentCapabilities.E2eFrameSeq) != 0
+                      && (ack.Capabilities & AgentCapabilities.E2eFrameStamp) != 0;
+        if (_pipeline != null) _pipeline.E2e.Enabled = _e2eNegotiated;
         _trueColorSwitch.IsEnabled = _agentSupportsTrueColor;
         _trueColorSwitch.ToolTip = _agentSupportsTrueColor ? null : "被控端版本较旧，不支持真彩 4:4:4";
         _trueColorSwitch.IsChecked = _trueColor && _agentSupportsTrueColor;
@@ -2602,6 +2615,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         }
 
         _lastBacklogFlushTicks = Environment.TickCount64;
+        _e2eStat = default;
         ClientDiag.Cut($"界面：清积压（{reason}）");
     }
 
@@ -3264,7 +3278,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
 
     public void OnVideoLatency(int milliseconds) => _netLatencyMs = milliseconds;
 
-    public void OnFrame(byte[] bgra, int length, int x, int y, int width, int height, uint ptsMs)
+    public void OnFrame(byte[] bgra, int length, int x, int y, int width, int height, uint ptsMs,
+        uint frameSeq, uint captureMs, uint encodeOutMs, long arriveTicks)
     {
         Interlocked.Increment(ref _framesReceived);
         if (Interlocked.Read(ref _firstFrameTicks) == 0) Interlocked.Exchange(ref _firstFrameTicks, Environment.TickCount64);
@@ -3280,7 +3295,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
                 Interlocked.Increment(ref _paintDropped);
             }
 
-            _pendingFrames.Enqueue((bgra, length, x, y, width, height, ptsMs, arriveQpc));
+            _pendingFrames.Enqueue((bgra, length, x, y, width, height, ptsMs, arriveQpc, frameSeq, captureMs, encodeOutMs, arriveTicks));
         }
 
         // 只由屏幕刷新节拍驱动上屏：一帧一个 tick，画面匀速、不抢 UI 线程。
@@ -3348,6 +3363,8 @@ public sealed partial class MainWindow : Window, IVideoSurface
         int x = 0, y = 0, w = 0, h = 0;
         uint pts = 0;
         long arriveQpc = 0;
+        uint seq = 0, captureMs = 0, encodeOutMs = 0;
+        long arriveTicks = 0;
 
         lock (_frameLock)
         {
@@ -3372,7 +3389,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
                 Interlocked.Increment(ref _paintDropped);
             }
 
-            (buffer, _, x, y, w, h, pts, arriveQpc) = _pendingFrames.Dequeue();
+            (buffer, _, x, y, w, h, pts, arriveQpc, seq, captureMs, encodeOutMs, arriveTicks) = _pendingFrames.Dequeue();
         }
 
         try
@@ -3420,6 +3437,10 @@ public sealed partial class MainWindow : Window, IVideoSurface
                     int felt = unchecked((int)((uint)Environment.TickCount64 - pts));
                     if (felt >= 0 && felt < 10_000) _videoLatencyMs = felt;
                 }
+
+                // e2e 分段：收到→上屏 + 真 e2e 在这一帧闭合；CaptureMs=0 时聚合内部按 N/A，不给 0 读数。
+                long paintTicks = Environment.TickCount64;
+                _pipeline?.E2e.OnPaint(captureMs, arriveTicks, paintTicks);
             }
         }
         catch (Exception ex)
@@ -5705,6 +5726,11 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _ovResolution.Text = resolutionP > 0 ? $"{resolutionP}P" : "—";
         double ovMbPerMin = kbps / 8.0 / 1024.0 * 60.0;
         _ovTraffic.Text = ovMbPerMin < 0.1 ? "— MB/分" : $"{ovMbPerMin:F0} MB/分";
+
+        // e2e 一行：无样本显示 —，不显示 0；有样本给 p50/p95（ms）。
+        _ovE2e.Text = _e2eStat.Count == 0
+            ? "—"
+            : $"e2e p{_e2eStat.P50 / 1000.0:F1} / p{_e2eStat.P95 / 1000.0:F1} ms";
     }
 
     private void UpdateStats()
@@ -5817,9 +5843,17 @@ public sealed partial class MainWindow : Window, IVideoSurface
                 var s5b = _perfS5b.TakeWindow();
                 var s3 = _pipeline?.PerfS3.TakeWindow() ?? default(PerfRing.Stat);
                 var s4 = _pipeline?.PerfS4.TakeWindow() ?? default(PerfRing.Stat);
+                // e2e 四段：采集→出帧 / 出帧→收到 / 收到→上屏 / 真 e2e；CaptureMs=0 的帧在聚合里整段 N/A。
+                var e2e = _pipeline?.E2e.TakeE2e() ?? default(PerfRing.Stat);
+                var capToEncode = _pipeline?.E2e.TakeCapToEncode() ?? default(PerfRing.Stat);
+                var encodeToArrive = _pipeline?.E2e.TakeEncodeToArrive() ?? default(PerfRing.Stat);
+                var arriveToPaint = _pipeline?.E2e.TakeArriveToPaint() ?? default(PerfRing.Stat);
+                _e2eStat = e2e;
                 Log.Info($"[分段] 端=控制端 窗口=5s " +
                          $"环路={s3.TextMs}ms 样本={s3.Count} 解码={s4.TextMs}ms 样本={s4.Count} " +
                          $"上屏排队={s5a.TextMs}ms 样本={s5a.Count} 写位图={s5b.TextMs}ms 样本={s5b.Count} " +
+                         $"e2e={e2e.TextMs}ms 样本={e2e.Count} 采集→出帧={capToEncode.TextMs}ms " +
+                         $"出帧→收到={encodeToArrive.TextMs}ms 收到→上屏={arriveToPaint.TextMs}ms " +
                          $"待绘={_pendingFrames.Count} 挤掉={Interlocked.Read(ref _paintDropped)}");
             }
         }

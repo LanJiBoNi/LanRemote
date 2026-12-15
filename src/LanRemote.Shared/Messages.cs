@@ -331,6 +331,18 @@ public readonly struct VideoPacketHeader
     public int Height { get; init; }
     public int DataOffset { get; init; }
 
+    /// <summary>被控端单调递增序号；0 = 旧端未带序号。用于帧配对与序号断裂检测。</summary>
+    public uint FrameSeq { get; init; }
+
+    /// <summary>抓屏完成时刻（对齐轴 ms）；0 = 未对齐/不可测，聚合整段按 N/A，禁止把 0 当读数。</summary>
+    public uint CaptureMs { get; init; }
+
+    /// <summary>AU 出包时刻（对齐轴 ms）；与 <see cref="PtsMs"/> 同源同值；0 = 未对齐。</summary>
+    public uint EncodeOutMs { get; init; }
+
+    /// <summary>同机差值 µs：采集完成 → AU 出包；QPC 折算，0 = 不可测/未对齐。</summary>
+    public uint CaptureToEncodeUs { get; init; }
+
     public static VideoPacketHeader Parse(ReadOnlySpan<byte> payload)
     {
         var r = new SpanReader(payload);
@@ -339,7 +351,7 @@ public readonly struct VideoPacketHeader
         uint pts = r.U32();
         if (codec == VideoCodec.RawBgra)
         {
-            return new VideoPacketHeader
+            var h = new VideoPacketHeader
             {
                 Codec = codec,
                 Keyframe = (flags & 1) != 0,
@@ -350,34 +362,51 @@ public readonly struct VideoPacketHeader
                 Height = r.U16(),
                 DataOffset = payload.Length - r.Remaining,
             };
+            // 尾部新字段：旧端短包 Remaining 不足时缺省 0/unknown，不抛异常（写法对照 HelloAck 对齐块）。
+            if (r.Remaining >= 4) h = h with { FrameSeq = r.U32() };
+            if (r.Remaining >= 4) h = h with { CaptureMs = r.U32() };
+            if (r.Remaining >= 4) h = h with { EncodeOutMs = r.U32() };
+            if (r.Remaining >= 4) h = h with { CaptureToEncodeUs = r.U32() };
+            return h;
         }
 
-        return new VideoPacketHeader
+        var header = new VideoPacketHeader
         {
             Codec = codec,
             Keyframe = (flags & 1) != 0,
             PtsMs = pts,
             DataOffset = payload.Length - r.Remaining,
         };
+        if (r.Remaining >= 4) header = header with { FrameSeq = r.U32() };
+        if (r.Remaining >= 4) header = header with { CaptureMs = r.U32() };
+        if (r.Remaining >= 4) header = header with { EncodeOutMs = r.U32() };
+        if (r.Remaining >= 4) header = header with { CaptureToEncodeUs = r.U32() };
+        return header;
     }
 }
 
 public static class VideoPayload
 {
-    /// <summary>H.264 消息头长度：codec(1) + flags(1) + pts(4)。</summary>
-    public const int H264HeaderSize = 6;
+    /// <summary>H.264 消息头长度：codec(1) + flags(1) + pts(4) + seq(4) + captureMs(4) + encodeOutMs(4) + captureToEncodeUs(4)。</summary>
+    public const int H264HeaderSize = 22;
 
-    /// <summary>RawBgra 消息头长度：codec(1) + flags(1) + pts(4) + x(2) + y(2) + w(2) + h(2)。</summary>
-    public const int RawHeaderSize = 14;
+    /// <summary>RawBgra 消息头长度：codec(1) + flags(1) + pts(4) + x(2) + y(2) + w(2) + h(2) + 尾部四字段(16)。</summary>
+    public const int RawHeaderSize = 30;
 
-    public static void WriteH264Header(Span<byte> dst, bool keyframe, uint ptsMs)
+    public static void WriteH264Header(Span<byte> dst, bool keyframe, uint ptsMs,
+        uint frameSeq = 0, uint captureMs = 0, uint encodeOutMs = 0, uint captureToEncodeUs = 0)
     {
         dst[0] = (byte)VideoCodec.H264;
         dst[1] = (byte)(keyframe ? 1 : 0);
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(2), ptsMs);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(6), frameSeq);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(10), captureMs);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(14), encodeOutMs);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(18), captureToEncodeUs);
     }
 
-    public static void WriteRawHeader(Span<byte> dst, bool keyframe, uint ptsMs, int x, int y, int w, int h)
+    public static void WriteRawHeader(Span<byte> dst, bool keyframe, uint ptsMs, int x, int y, int w, int h,
+        uint frameSeq = 0, uint captureMs = 0, uint encodeOutMs = 0, uint captureToEncodeUs = 0)
     {
         dst[0] = (byte)VideoCodec.RawBgra;
         dst[1] = (byte)(keyframe ? 1 : 0);
@@ -386,6 +415,10 @@ public static class VideoPayload
         System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(dst.Slice(8), (short)y);
         System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(10), (ushort)w);
         System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(12), (ushort)h);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(14), frameSeq);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(18), captureMs);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(22), encodeOutMs);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(26), captureToEncodeUs);
     }
 }
 
