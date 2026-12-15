@@ -837,6 +837,13 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             Volatile.Write(ref _pid, proc.Id);
             LivePipes[proc.Id] = this;
 
+            // 被控端同时跑游戏时，ffmpeg 的管道读线程、抓屏提交和 NVENC 驱动回调都要和
+            // 游戏线程抢 CPU 时间片。提一档到 High 不改吞吐，只压"最坏情况调度延迟"——
+            // 掉帧往往不是平均算力不够，而是偶尔被饿上十几毫秒。
+            // 失败不影响编码（个别受限环境不允许改子进程优先级），只记降级日志继续跑。
+            try { proc.PriorityClass = ProcessPriorityClass.High; }
+            catch (Exception ex) { Log.Warn($"设置 ffmpeg 进程优先级失败（不影响编码）：{ex.Message}"); }
+
             // P0-B：子进程一出生就进 Job Object。之后无论是正常 Dispose、服务停止，
             // 还是本进程被强杀（句柄随进程关闭），内核都会把 ffmpeg 一起收掉——
             // 不再依赖"每条退出路径都记得 Kill"。
@@ -1018,7 +1025,9 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 // VBR + CQ：静止画面几乎不占带宽，动起来又能吃满上限。
                 // 恒定 CBR 会让静态桌面白白烧掉 40Mbps，这是"低能耗"最大的浪费点。
                 // p1 保时延（p4 同类画面会多 10+ ms）；清晰度靠 cq 与空间自适应量化顶住细笔画
-                sb.Append("-c:v h264_nvenc -preset p1 -tune ll -rc vbr -cq 19 -spatial_aq 1 -aq-strength 8 ");
+                // cq 19 与 hevc 的 cq 20 同源问题：cq 模式下 -b:v/-maxrate 不生效，码率只认 cq。
+                // 提到 23 与 hevc 的 24 对齐（H.264 同码率画质低于 HEVC，故档位差 1），aq 同样降到 4。
+                sb.Append("-c:v h264_nvenc -preset p1 -tune ll -rc vbr -cq 23 -spatial_aq 1 -aq-strength 4 ");
                 sb.Append($"-b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append($"-g {gop} -bf 0 -delay 0 -forced-idr 1 -profile:v {(trueColor ? "high444p" : "high")} ");
                 // rc-lookahead=0：NVENC 默认会往前看几帧再决定码率，等于先把画面扣在显存里
@@ -1030,7 +1039,12 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
             case "hevc_nvenc":
                 // 同画质比 H.264 省 30~40% 带宽；调优项与 H.264 一致，profile 交给 ffmpeg 按 pix_fmt 选
-                sb.Append("-c:v hevc_nvenc -preset p1 -tune ll -rc vbr -cq 20 -spatial_aq 1 -aq-strength 8 ");
+                // cq 20 在 2560×1600 高动态（游戏）画面实测顶到 53Mbps：cq 模式下 -b:v/-maxrate
+                // 被 NVENC 架空，码率完全由 cq 决定（网卡实测 53.15Mbps vs 设定 19.6Mbps）。
+                // 提到 24：码率约降到一半量级，单帧变小后 NVENC 输入队列与 WiFi 空口压力同步回落；
+                // aq-strength 8→4：空间自适应量化越激进，编码器内部逐块分析越重，GPU 被其他应用
+                // 占满时这部分开销会和抓屏抢同一份前端资源，降到 4 是低风险的减负。
+                sb.Append("-c:v hevc_nvenc -preset p1 -tune ll -rc vbr -cq 24 -spatial_aq 1 -aq-strength 4 ");
                 sb.Append($"-b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append($"-g {gop} -bf 0 -delay 0 -forced-idr 1 ");
                 sb.Append("-rc-lookahead 0 -zerolatency 1 -slices 4 ");
