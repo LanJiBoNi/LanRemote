@@ -978,6 +978,11 @@ internal static class MainLayout
                 <TextBlock Text="帧率" Foreground="{StaticResource CaptionBrush}" FontSize="10.5" Margin="2,0,0,5"/>
                 <ComboBox x:Name="FpsBox" Style="{StaticResource Combo}"/>
 
+                <!-- 帧率上限的实话必须写在选项旁边：被控端那块屏只有 60Hz 时，
+                     选 120 会被压回 60，下拉框自己跳回去而不解释，就是"切了没反应"。 -->
+                <TextBlock x:Name="FpsHint" Text="上限取决于被控端屏幕刷新率" Foreground="{StaticResource CaptionBrush}"
+                           FontSize="10.5" TextWrapping="Wrap" Margin="2,4,0,0"/>
+
                 <!-- ── 网络占用 ──
                      局域网里跑远控的人也会关心"这画质一分钟吃多少"，尤其是手机热点/异地走公网的时候。
                      数字取实测下行码率（不是估算），所以静止桌面会看到它自己变小。 -->

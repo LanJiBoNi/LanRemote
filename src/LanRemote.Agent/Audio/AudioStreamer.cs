@@ -47,6 +47,22 @@ public sealed class AudioStreamer : IDisposable
 
     private long _capturedFrames;
     private long _sentFrames;
+    private long _silenceFrames;
+
+    /// <summary>
+    /// 采集侧最后一帧真正入队的时刻（TickCount64）。断流补帧只认这个信号。
+    ///
+    /// 上一版拿"发送队列空了"当断流依据，结果正常抖动时也在补：采集 1000 ms/s 的同时
+    /// 还能补 100~180 ms/s，等于往时间轴里塞多余静音，比原问题更糟（已回滚 32cc1ce）。
+    /// 现在的判据是"采集侧超过 <see cref="StallMs"/> 没产出"。
+    /// </summary>
+    private long _lastEnqueueTicks;
+
+    /// <summary>采集真的断了多久算断流：低于这个值属于正常突发节奏，不能补。</summary>
+    private const int StallMs = 60;
+
+    /// <summary>补静音最多补到这里：断流太久说明采集器出了问题，交给控制端自己的陈旧判定。</summary>
+    private const int SilenceMaxMs = 400;
 
     /// <summary>
     /// 本窗口电平：峰值用来一眼分辨"链路在跑但采到的是静音"，
@@ -183,6 +199,7 @@ public sealed class AudioStreamer : IDisposable
                     Pcm = pcm,
                 };
                 _ring.Enqueue(frame);
+                Volatile.Write(ref _lastEnqueueTicks, Environment.TickCount64);
                 if (_monitor != null && !LocalPlaybackSilenced()) _monitor.Enqueue(pcm);
             }
         }
@@ -240,12 +257,38 @@ public sealed class AudioStreamer : IDisposable
         };
         if (!_write(MessageType.AudioCtl, ctl.Serialize())) return;
 
+        long lastSendAt = Environment.TickCount64;
+        byte[]? silence = null;
+
         while (_running)
         {
             if (!_ring.TryDequeue(out var frame))
             {
-                Thread.Sleep(3);
-                continue;
+                // 队列空 ≠ 采集中断。只有"采集侧真的超过 StallMs 没吐帧"才补静音，
+                // 否则正常突发节奏也会被补，时间轴被推快（就是上一版翻车的原因）。
+                long now = Environment.TickCount64;
+                long lastReal = Volatile.Read(ref _lastEnqueueTicks);
+                bool stalled = lastReal != 0
+                               && now - lastReal >= StallMs
+                               && now - lastReal <= SilenceMaxMs
+                               && !(_muted && _muteStopsUpload)
+                               && now - lastSendAt >= AudioFormat.FrameMs;
+                if (!stalled)
+                {
+                    Thread.Sleep(3);
+                    continue;
+                }
+
+                // 补一帧全 0：时间戳按当前时刻走，正常帧一到就立刻接回去，
+                // 控制端不必等到欠载逻辑用衰减补音（那一下听感就是"漏一声"）。
+                silence ??= new byte[AudioFormat.BytesPerFrame];
+                frame = new AudioFrame
+                {
+                    Seq = unchecked(++_seq),
+                    TicksMs = NowOnClientTimeline(),
+                    Pcm = silence,
+                };
+                Interlocked.Increment(ref _silenceFrames);
             }
 
             var payload = AudioFramePacket.Encode(frame.Seq, frame.TicksMs, frame.Pcm);
@@ -255,6 +298,7 @@ public sealed class AudioStreamer : IDisposable
                 return;
             }
 
+            lastSendAt = Environment.TickCount64;
             Interlocked.Increment(ref _sentFrames);
         }
     }
@@ -274,16 +318,19 @@ public sealed class AudioStreamer : IDisposable
 
             long captured = Interlocked.Exchange(ref _capturedFrames, 0);
             long sent = Interlocked.Exchange(ref _sentFrames, 0);
+            long silenceFrames = Interlocked.Exchange(ref _silenceFrames, 0);
             long dropped = _ring.TakeDroppedOldest();
             _lastStatsTicks = now;
 
             double seconds = elapsed / 1000.0;
             int capturedMs = (int)Math.Round(captured / (double)AudioFormat.SampleRate * 1000 / seconds);
             int packetsPerSec = (int)Math.Round(sent / seconds);
+            int silenceMs = (int)Math.Round(silenceFrames * AudioFormat.FrameMs / seconds);
 
             var level = _meter.TakeWindow();
 
             Log.Info($"音频：采集 {capturedMs} ms/s，发包 {packetsPerSec}/s，丢帧 {dropped}"
+                     + $"，补静音 {silenceMs} ms/s"
                      + $"，峰值 {level.PeakPct}%，直流 {level.DcPct}%，有效值 {level.RmsPct}%");
         }
     }

@@ -230,6 +230,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
     private readonly TextBox _portBox;
     private readonly TextBox _tokenBox;
     private readonly ComboBox _fpsBox;
+
+    /// <summary>帧率下拉下面那行实话：这块屏能给到多少、选了超上限的档位会发生什么。</summary>
+    private readonly TextBlock _fpsHint;
     private readonly ComboBox _monitorBox;
     private readonly ComboBox _outputBox;
     private readonly Button _connectButton;
@@ -769,6 +772,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         _portBox = Find<TextBox>("PortBox");
         _tokenBox = Find<TextBox>("TokenBox");
         _fpsBox = Find<ComboBox>("FpsBox");
+        _fpsHint = Find<TextBlock>("FpsHint");
         _monitorBox = Find<ComboBox>("MonitorBox");
         _outputBox = Find<ComboBox>("OutputBox");
         _connectButton = Find<Button>("ConnectButton");
@@ -1454,7 +1458,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
     {
         foreach (var fps in FpsLadder)
         {
-            _fpsBox.Items.Add(new ComboBoxItem { Content = fps.ToString() });
+            // Tag 存数字，Content 存给人看的文案：超过被控端屏刷新率的档位要标出来，
+            // 否则用户选 120 → 被控端压回 60 → 下拉框跳回去，看起来像"切了没反应"。
+            _fpsBox.Items.Add(new ComboBoxItem { Content = $"{fps} fps", Tag = fps });
         }
         // 默认选中 60：档位表加了 40/45/50 之后，写死索引会错位，必须按值找
         int defaultIndex = Array.IndexOf(FpsLadder, LanRemote.Shared.Video.QualityLadder.DefaultFps);
@@ -1474,6 +1480,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         BuildScaleItems();
         UpdateOutputModeText();
         BuildConsolePanelControls();
+        RefreshFpsLabels();
 
         for (int i = 0; i < HotkeyPresets.Length; i++)
         {
@@ -1997,7 +2004,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         {
             for (int i = 0; i < _fpsBox.Items.Count; i++)
             {
-                if (_fpsBox.Items[i] is ComboBoxItem item && item.Content?.ToString() == fps.ToString())
+                if (_fpsBox.Items[i] is ComboBoxItem item && item.Tag is int v && v == fps)
                 {
                     _fpsBox.SelectedIndex = i;
                     break;
@@ -2144,9 +2151,32 @@ public sealed partial class MainWindow : Window, IVideoSurface
         ConnectTo(host, port, token, fps, deviceId: null, displayName: host);
     }
 
+    /// <summary>
+    /// 把"被控端这块屏能给到多少"写进下拉选项和提示行。
+    ///
+    /// 为什么必须写：被控端 2560×1600@60Hz 时，选 120 会被如实压回 60 并把下拉框改回 60。
+    /// 用户看到的是"我选了 120，它自己跳回 60，等于没切成功"。档位本身是好用的
+    /// （切换不断链，实测 30~60 逐档都达标），缺的只是一句实话。
+    /// </summary>
+    private void RefreshFpsLabels()
+    {
+        int cap = _remoteHz > 0 ? _remoteHz : 0;
+
+        foreach (object obj in _fpsBox.Items)
+        {
+            if (obj is not ComboBoxItem item || item.Tag is not int v) continue;
+            string text = cap > 0 && v > cap ? $"{v} fps（屏 {cap}Hz 上限）" : $"{v} fps";
+            if (!Equals(item.Content?.ToString(), text)) item.Content = text;
+        }
+
+        _fpsHint.Text = cap > 0
+            ? $"被控端这块屏刷新 {cap}Hz，最高 {cap} fps；选更高的档位不会被拒，会按 {cap} fps 跑并如实显示"
+            : "上限取决于被控端屏幕刷新率，连接后自动读取";
+    }
+
     private int CurrentFpsSelection()
     {
-        if (_fpsBox.SelectedItem is ComboBoxItem item && int.TryParse(item.Content?.ToString(), out int parsed))
+        if (_fpsBox.SelectedItem is ComboBoxItem item && item.Tag is int parsed && parsed > 0)
         {
             return parsed;
         }
@@ -4312,6 +4342,9 @@ public sealed partial class MainWindow : Window, IVideoSurface
         // 帧率不再按"目标 120"骗显示：上限取被控端这块屏<b>实际刷新率</b>。
         if (active.Hz > 0) _remoteHz = active.Hz;
 
+        // 拿到真实刷新率后立刻把"哪些档位超上限"标到下拉里，别让用户去猜。
+        RefreshFpsLabels();
+
         // 系统缩放同样是"实读显示"，不是"我们能设多少"：只更新展示，绝不下发指令。
         if (active.ScalePercent > 0)
         {
@@ -4553,7 +4586,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         // 程序自己改选中项（被控端把帧率压回真实值）时不要再下发一次，否则会来回打。
         if (_syncingFps) return;
         if (_fpsBox.SelectedItem is not ComboBoxItem item) return;
-        if (!int.TryParse(item.Content?.ToString(), out int fps)) return;
+        if (item.Tag is not int fps || fps <= 0) return;
 
         _targetFps = fps;
         _currentFps = fps;
@@ -4563,6 +4596,7 @@ public sealed partial class MainWindow : Window, IVideoSurface
         // 60 → 120 要把画面收到预算内，120 → 60 再放回去。不重算的话，
         // 120 档会一直用 60 档的大尺寸，然后掉帧撕裂。
         ApplyVideoSize(true);
+        RefreshFpsLabels();
     }
 
     /// <summary>
@@ -4844,14 +4878,16 @@ public sealed partial class MainWindow : Window, IVideoSurface
         // 实际跑 60，观感就是"切了没反应、越切越卡"。
         if (ack.Ok && ack.Fps > 0 && ack.Action == ControlAction.RestartVideo && ack.Fps != _targetFps)
         {
+            int requested = _targetFps;
             int actual = Math.Clamp(ack.Fps, 5, 240);
-            Log.Warn($"帧率回执：请求 {_targetFps}fps → 被控端实际 {actual}fps（{ack.Detail}）");
+            Log.Warn($"帧率回执：请求 {requested}fps → 被控端实际 {actual}fps（{ack.Detail}）");
             _targetFps = actual;
             _currentFps = actual;
             SelectFpsItem(actual);
-            ShowToast(actual < 60
-                ? $"被控端只能到 {actual}fps：{ack.Detail}"
-                : $"{ack.Detail}");
+            RefreshFpsLabels();
+            ShowToast(actual < requested
+                ? $"请求 {requested}fps → 被控端按 {actual}fps 跑：{ack.Detail}"
+                : $"请求 {requested}fps 已就位（{ack.Detail}）");
         }
         // 被控端每次左键按下后的现场快照：只进日志，不打扰界面。
         // "点了没反应"的答案就在这一行里（系统认没认、点中了谁、对方是不是管理员权限）。
