@@ -61,6 +61,22 @@ public sealed class RenderPlayback : IDisposable
     public string DeviceId { get; private set; } = string.Empty;
 
     /// <summary>
+    /// 设备缓冲里还压着多少毫秒。0 = 一放完就空（任何挂起都会断流）；
+    /// -1 = 读不到（设备未开或查询失败），调用方按"不知道"处理，不要预充。
+    /// </summary>
+    public int QueuedMs
+    {
+        get
+        {
+            if (!_open || _client == null) return -1;
+            if (_client.GetCurrentPadding(out int padding) != 0) return -1;
+            int rate = (int)_format.nSamplesPerSec;
+            if (rate <= 0) return -1;
+            return (int)((long)padding * 1000 / rate);
+        }
+    }
+
+    /// <summary>
     /// 打开默认播放设备。必须先取默认端点：多声卡机器上"枚举第一个"往往是
     /// 麦克风耳机口 / HDMI / 虚拟声卡，声音播进去用户一点也听不到。
     /// </summary>

@@ -81,6 +81,12 @@ public sealed class AudioStreamer : IDisposable
         _captureThread = new Thread(CaptureLoop) { IsBackground = true, Name = "audio-capture" };
         _sendThread = new Thread(SendLoop) { IsBackground = true, Name = "audio-send" };
         _statsThread = new Thread(StatsLoop) { IsBackground = true, Name = "audio-stats" };
+
+        // 音频线程要比抓屏/编码线程更"凶"一点：编码线程一次跑满核心时，
+        // 音频 20ms 一拍的发包会被推迟到 40~60ms，控制端听到的就是周期性一顿。
+        try { _captureThread.Priority = ThreadPriority.AboveNormal; } catch { /* 权限受限就算了 */ }
+        try { _sendThread.Priority = ThreadPriority.AboveNormal; } catch { /* 同上 */ }
+
         _captureThread.Start();
         _sendThread.Start();
         _statsThread.Start();
