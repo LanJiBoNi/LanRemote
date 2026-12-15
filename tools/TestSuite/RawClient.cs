@@ -323,6 +323,13 @@ public sealed class RawClient : IDisposable
         _conn?.TryWrite(MessageType.SetOutputSize, message.Serialize());
     }
 
+    /// <summary>真改显示模式（和界面里"其他分辨率…"同一条指令）。0,0 + follow=0 表示回到物理原生。</summary>
+    public void SendDisplayMode(int width, int height, byte follow = 0)
+    {
+        var message = new DisplayModeMessage { Width = width, Height = height, Follow = follow };
+        _conn?.TryWrite(MessageType.SetDisplayMode, message.Serialize());
+    }
+
     public void SendControl(ControlAction action)
     {
         _conn?.TryWrite(MessageType.Control, new ControlMessage { Action = action }.Serialize());
