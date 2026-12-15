@@ -87,6 +87,29 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     public H264Encoder(string ffmpegPath)
     {
         _ffmpegPath = ffmpegPath;
+        WarmEnvDecision();
+    }
+
+    /// <summary>
+    /// 预先取环境决策。<b>必须</b>在 <see cref="_gate"/> 之外调用。
+    ///
+    /// 探测是进程内一次性工作（真机实测约 390ms，含 DXGI/NVML/注册表），把它塞进 `_gate` 里做同步等待，
+    /// 会让 Stop / Dispose / TryUpdateQuality / RequestKeyframe 这些短临界区路径排到探测后面去。
+    /// 所以：构造时（锁外）预热，起流时只读字段。进程内第二次起流直接命中缓存，几乎零成本。
+    /// </summary>
+    private void WarmEnvDecision()
+    {
+        if (_envDecision != null) return;
+
+        try
+        {
+            _envDecision = EnvAdaptation.Active.EnsureDecision();
+        }
+        catch (Exception ex)
+        {
+            _envDecision = null;
+            Log.Warn($"[环境] 接线层异常，按原链路继续：{ex.Message}");
+        }
     }
 
     public VideoCodec Codec => Hevc ? VideoCodec.H265 : VideoCodec.H264;
@@ -670,12 +693,24 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     /// </summary>
     public string? LastStartError { get; private set; }
 
+    /// <summary>
+    /// 本次进程的环境接线结果（探测→决策→兜底）。开关关掉、探测超时或已回退时这里只有日志，
+    /// 链路行为与接入前完全一致。便于会话侧/工具侧把决策链一起打出来。
+    /// </summary>
+    public EnvDecision? EnvDecision => _envDecision;
+
+    private EnvDecision? _envDecision;
+
     private void StartProcessLocked()
     {
         LastStartError = null;
         ChromaNote = null;
         ScalePath = "CPU 回读（hwdownload + CPU scale）";
         _effectiveTrueColor = false;
+
+        // ── 环境接线（第一层探测 / 第二层决策 / 第三层兜底）：进程内只算一次，切档重建不重探 ──
+        // 决策在构造时（锁外）已预热；这里只是兜底取一次，避免"锁内长等待"。
+        if (_envDecision == null) WarmEnvDecision();
 
         // ddagrab：ffmpeg 自己在显存里抓屏；gdi：gdigrab 走 CPU BitBlt（虚拟屏那条路）。
         bool ddagrab = _grabOutputIndex >= 0 && !_gdi;
@@ -819,6 +854,18 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             gpuScale = false;
         }
 
+        // 环境接线：计划后端前置。未生效 / 已回退 / 本机 ffmpeg 根本没这个编码器 → 原样返回。
+        // 只是"排序建议"，起不起得来仍由下面真起一次进程来裁决，起不来就回退原顺序。
+        var shaped = EnvAdaptation.Active.ShapeOrder(order, Hevc);
+        if (shaped.Count != order.Count || !shaped.SequenceEqual(order, StringComparer.Ordinal))
+        {
+            order = shaped.ToList();
+        }
+
+        string? planFirst = _envDecision is { Applied: true, Plan: not null } envApplied
+            ? EncodingPlanBuilder.FfmpegName(envApplied.Plan.Encoder, Hevc)
+            : null;
+
         foreach (var encoder in order)
         {
             // 软编的 4:4:4 在 1440p 以上跑不动 60fps：2560×1600 实测只有 ~30fps，
@@ -870,6 +917,12 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
             Log.Warn($"编码器 {encoder} 启动失败：{error}");
             LastStartError = $"{encoder} 启动失败：{error}";
+
+            // 计划预置的首选起不来 → 就地回退（锁存"本次进程不再干预链路"），后续按原顺序继续。
+            if (planFirst != null && encoder.Equals(planFirst, StringComparison.OrdinalIgnoreCase))
+            {
+                EnvAdaptation.Active.Rollback($"{encoder} 启动失败");
+            }
         }
 
         return false;

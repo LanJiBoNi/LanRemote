@@ -33,9 +33,11 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
     private const uint DxgiAdapterFlagSoftware = 0x2;
     private const uint SmRemoteSession = 0x1000;
 
-    private static readonly Guid IidDxgiFactory = new("770AAE78-F26F-4DBA-A829-253C83D1B387");
-    private static readonly Guid IidDxgiAdapter1 = new("31D6DDA8-FA67-4508-B62B-FD083D92D600");
-    private static readonly Guid IidDxgiAdapter3 = new("64596A83-13DB-42BC-48A4-AA78D1927003");
+    // COM 的 IID 必须是规范里逐字的值：写错一个字符，QueryInterface 静默失败，
+    // 探测就会永远落在"SOFTWARE 标记读不到 / 显存读不到"的假象里（2026-12-15 真机冒烟踩到）。
+    private static readonly Guid IidDxgiFactory1 = new("770AAE78-F26F-4DBA-A829-253C83D1B387");
+    private static readonly Guid IidDxgiAdapter1 = new("29038F61-3839-4626-91FD-086879011A05");
+    private static readonly Guid IidDxgiAdapter3 = new("645967A4-1392-4310-A798-8053CE3E93FD");
     private static readonly Guid IidDxgiOutput1 = new("00cddea8-939b-4b83-a340-a685226666cc");
     private static readonly Guid IidTexture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
 
@@ -136,6 +138,12 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
     [DllImport("dxgi.dll")]
     private static extern int CreateDXGIFactory(in Guid riid, out IntPtr factory);
 
+    // 原来用 CreateDXGIFactory + IID_IDXGIFactory1（770AAE78…）会直接 E_NOINTERFACE（0x80004002）：
+    // CreateDXGIFactory 只认 IID_IDXGIFactory（7B7166EC…），要 IDXGIFactory1 必须走 CreateDXGIFactory1。
+    // 2026-12-15 真机冒烟实测踩到：整条探测永远落在"探测异常"兜底，矩阵单测用替身所以看不出来。
+    [DllImport("dxgi.dll")]
+    private static extern int CreateDXGIFactory1(in Guid riid, out IntPtr factory);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibrary(string name);
     [DllImport("kernel32.dll")]
@@ -193,8 +201,8 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
 
     private EncodeEnvironment ProbeCore()
     {
-        int hr = CreateDXGIFactory(in IidDxgiFactory, out IntPtr factory);
-        if (hr != 0) throw new InvalidOperationException($"CreateDXGIFactory 失败 HRESULT=0x{hr:X8}");
+        int hr = CreateDXGIFactory1(in IidDxgiFactory1, out IntPtr factory);
+        if (hr != 0) throw new InvalidOperationException($"CreateDXGIFactory1 失败 HRESULT=0x{hr:X8}");
 
         var adapters = new List<AdapterInfo>();
         var outputs = new List<(int AdapterIndex, IntPtr Output, string DeviceName)>();
@@ -475,7 +483,7 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
             try
             {
                 IntPtr factory = IntPtr.Zero;
-                int hr = CreateDXGIFactory(in IidDxgiFactory, out factory);
+                int hr = CreateDXGIFactory1(in IidDxgiFactory1, out factory);
                 if (hr == 0)
                 {
                     try
@@ -545,8 +553,11 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
         try
         {
             IntPtr vtbl = Marshal.ReadIntPtr(adapter3);
+            // IDXGIAdapter3 的槽位：12=RegisterHardwareContentProtectionTeardownStatusEvent、
+            // 13=Unregister…、14=QueryVideoMemoryInfo。以前写成 12，等于把显存结构体当 HANDLE 传进去，
+            // 还可能被驱动往空指针写 cookie——既读不到显存，又有踩内存的风险。
             var query = Marshal.GetDelegateForFunctionPointer<QueryVideoMemoryDelegate>(
-                Marshal.ReadIntPtr(vtbl, 12 * IntPtr.Size));
+                Marshal.ReadIntPtr(vtbl, 14 * IntPtr.Size));
             int size = Marshal.SizeOf<DxgiQueryVideoMemoryInfo>();
             IntPtr block = Marshal.AllocHGlobal(size);
             try
@@ -582,7 +593,11 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
             var getHandle = GetDelegate<NvmlDeviceGetHandleByIndexDelegate>(nvml, "nvmlDeviceGetHandleByIndex_v2")
                             ?? GetDelegate<NvmlDeviceGetHandleByIndexDelegate>(nvml, "nvmlDeviceGetHandleByIndex");
             var powerUsage = GetDelegate<NvmlDeviceGetPowerUsageDelegate>(nvml, "nvmlDeviceGetPowerUsage");
-            var powerLimit = GetDelegate<NvmlDeviceGetPowerLimitDelegate>(nvml, "nvmlDeviceGetPowerLimit");
+            // 消费级驱动上 nvmlDeviceGetPowerLimit 常年 NVML_ERROR_NOT_SUPPORTED（已废弃），
+            // 只认它就等于永远读不到上限、功耗墙那层永远跳过。按 新版→旧版 逐个试。
+            var powerLimit = GetDelegate<NvmlDeviceGetPowerLimitDelegate>(nvml, "nvmlDeviceGetPowerManagementLimit")
+                             ?? GetDelegate<NvmlDeviceGetPowerLimitDelegate>(nvml, "nvmlDeviceGetEnforcedPowerLimit")
+                             ?? GetDelegate<NvmlDeviceGetPowerLimitDelegate>(nvml, "nvmlDeviceGetPowerLimit");
             var temperature = GetDelegate<NvmlDeviceGetTemperatureDelegate>(nvml, "nvmlDeviceGetTemperature");
             var throttle = GetDelegate<NvmlDeviceGetThrottleDelegate>(nvml, "nvmlDeviceGetCurrentClocksThrottleReasons");
 
@@ -598,7 +613,7 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
             if (temperature != null && temperature(handle, 0, out uint tempC) == 0) temp = tempC;
             if (throttle != null && throttle(handle, out ulong mask) == 0)
             {
-                throttleReason = mask == 0 ? "none" : $"throttle=0x{mask:X}";
+                throttleReason = DescribeThrottle(mask);
             }
 
             return new PowerTelemetry
@@ -621,6 +636,40 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
     }
 
     private static PowerTelemetry NotReadable() => new() { Readable = false };
+
+    /// <summary>
+    /// NVML 降频位掩码 → 可读原因。读不懂的位原样留 hex，别把"未知"说成"正常"。
+    /// </summary>
+    private static string DescribeThrottle(ulong mask)
+    {
+        if (mask == 0) return "none";
+
+        var known = new List<string>(4);
+        var table = new (ulong Bit, string Name)[]
+        {
+            (0x1, "gpu-idle"),
+            (0x2, "app-clocks"),
+            (0x4, "sw-power-cap"),
+            (0x8, "hw-slowdown"),
+            (0x10, "sync-boost"),
+            (0x20, "sw-thermal"),
+            (0x40, "hw-thermal"),
+            (0x80, "hw-power-brake"),
+            (0x100, "display-clock"),
+        };
+
+        ulong recognized = 0;
+        foreach (var (bit, name) in table)
+        {
+            if ((mask & bit) == 0) continue;
+            known.Add(name);
+            recognized |= bit;
+        }
+
+        string text = known.Count == 0 ? "未知名" : string.Join(",", known);
+        string extra = (mask & ~recognized) != 0 ? $"+未知名0x{mask & ~recognized:X}" : string.Empty;
+        return $"0x{mask:X}({text}{extra})";
+    }
 
     private static T? GetDelegate<T>(IntPtr module, string symbol) where T : Delegate
     {
@@ -686,6 +735,7 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
         width = 0;
         height = 0;
         IntPtr device = IntPtr.Zero, context = IntPtr.Zero, dup = IntPtr.Zero, output1 = IntPtr.Zero, resource = IntPtr.Zero, texture = IntPtr.Zero;
+        bool acquired = false;
         try
         {
             const uint d3d11SdkVersion = 7;
@@ -707,7 +757,10 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
             IntPtr frameInfo = Marshal.AllocHGlobal(64);
             try
             {
-                if (acquire(dup, 500, frameInfo, out resource) != 0) return;
+                // 等帧是整条探测里唯一会阻塞的一步（桌面不动就没有新帧）。200ms 足够拿到尺寸，
+                // 又能把最坏耗时压住；真正兜底的是接线层的"探测整体超时"。
+                if (acquire(dup, 200, frameInfo, out resource) != 0) return;
+                acquired = true;
                 if (QueryInterface(resource, in IidTexture2D, out texture) != 0) return;
                 var getDesc = Marshal.GetDelegateForFunctionPointer<GetTexture2DDescDelegate>(
                     Marshal.ReadIntPtr(Marshal.ReadIntPtr(texture), 10 * IntPtr.Size));
@@ -740,9 +793,14 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
             if (resource != IntPtr.Zero) Marshal.Release(resource);
             if (dup != IntPtr.Zero)
             {
-                var release = Marshal.GetDelegateForFunctionPointer<ReleaseFrameDelegate>(
-                    Marshal.ReadIntPtr(Marshal.ReadIntPtr(dup), 14 * IntPtr.Size));
-                release(dup);
+                // 只有真的拿到过帧才 ReleaseFrame；没持帧就调用会返回错误码并被吞掉，白白多一次 COM 往返。
+                if (acquired)
+                {
+                    var release = Marshal.GetDelegateForFunctionPointer<ReleaseFrameDelegate>(
+                        Marshal.ReadIntPtr(Marshal.ReadIntPtr(dup), 14 * IntPtr.Size));
+                    release(dup);
+                }
+
                 Marshal.Release(dup);
             }
             if (output1 != IntPtr.Zero) Marshal.Release(output1);

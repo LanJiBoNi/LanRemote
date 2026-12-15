@@ -111,7 +111,7 @@ public sealed class EncodingPlanBuilder
         DegradeLevel level = ApplyDegrade(env, options, runtime, reasons, logs, ref preset);
         bool trueColor = level < DegradeLevel.ColorDown;
 
-        string ffmpegName = ResolveFfmpegName(encoder, hevc: false);
+        string ffmpegName = FfmpegName(encoder, hevc: false);
         var plan = new EncodingPlan
         {
             Capture = capture.Path,
@@ -294,7 +294,10 @@ public sealed class EncodingPlanBuilder
         _ => preset,
     };
 
-    private static string ResolveFfmpegName(EncoderKind kind, bool hevc) => kind switch
+    /// <summary>
+    /// 后端类别 → ffmpeg 编码器名。公开给接线层用（计划里存的是类别，落到候选顺序要按当前编码族翻译）。
+    /// </summary>
+    public static string FfmpegName(EncoderKind kind, bool hevc) => kind switch
     {
         EncoderKind.Nvenc => hevc ? "hevc_nvenc" : "h264_nvenc",
         EncoderKind.Qsv => hevc ? "hevc_qsv" : "h264_qsv",

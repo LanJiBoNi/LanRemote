@@ -1430,6 +1430,11 @@ Console.WriteLine();
 Console.WriteLine("=== 环境探测与决策矩阵 ===");
 failed += LanRemote.UnitTests.EnvironmentMatrixTests.Run();
 
+// 三层接线（探测→决策→兜底接进主链路）的契约单测：独立开关、探测整体超时、兜底不静默降级、回退锁存。
+Console.WriteLine();
+Console.WriteLine("=== 三层接线（开关 / 超时 / 回退） ===");
+failed += LanRemote.UnitTests.EnvWiringTests.Run();
+
 Console.WriteLine();
 Console.WriteLine(failed == 0 ? "全部通过" : $"失败 {failed} 项");
 return failed;
