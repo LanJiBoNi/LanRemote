@@ -30,7 +30,15 @@ internal static class AudioSessionHook
         catch { /* 音频子系统异常不影响会话建立 */ }
 
         var streamer = new AudioStreamer(
-            (type, payload) => connection()?.TryWrite(type, payload) == true,
+            (type, payload) =>
+            {
+                var c = connection();
+                if (c == null) return false;
+                // 音频帧属于可丢流（走有界队列，拥塞时丢旧帧计数）；音频协商包必须可靠送达。
+                return type == MessageType.AudioFrame
+                    ? c.TryWriteStream(type, payload, keyframe: false)
+                    : c.TryWrite(type, payload);
+            },
             clock);
 
         lock (Gate)

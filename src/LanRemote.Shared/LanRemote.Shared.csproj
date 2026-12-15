@@ -9,4 +9,8 @@
     <RootNamespace>LanRemote.Shared</RootNamespace>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="UnitTests" />
+  </ItemGroup>
+
 </Project>

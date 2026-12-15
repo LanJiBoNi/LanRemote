@@ -2,11 +2,12 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\LanRemote.Shared\LanRemote.Shared.csproj" />
+    <ProjectReference Include="..\..\src\LanRemote.Agent\LanRemote.Agent.csproj" />
   </ItemGroup>
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net8.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>

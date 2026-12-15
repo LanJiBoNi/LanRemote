@@ -390,8 +390,9 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     ///
     /// 这里**不再**重启 ffmpeg：重启一次要 0.8 秒、画面冻结，而且 NVENC 的码率控制是从零
     /// 重新爬坡的——控制端那边正好在等 IDR，两边一叠加就是"掉到个位数帧率、再花一分钟爬回来"。
-    /// GOP 已经压到 1 秒（见 BuildArgs 里的 gop），自然 IDR 最坏 1 秒就到，等它就够了。
-    /// 只有在"连续被催"（说明自然 IDR 根本没出来，编码器假活）时才真重启。
+    /// 常规 GOP 按"≤2 秒、≤120 帧"自适应（见 BuildArguments 里的 gop），自然 IDR 最坏一个
+    /// GOP 周期就到，等它就够了；拿不准时下面会切应急 GOP（200ms/IDR）兜底。
+    /// 只有在"连续被催"（说明自然 IDR 根本没出来，编码器假活）时才交给看门狗重建。
     /// </summary>
     public void RequestKeyframe()
     {
@@ -412,18 +413,31 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             // 22:24 黑屏现场只能靠客户端"解码 0.0"反推"码流里没有 IDR"，谁也坐实不了。
             Interlocked.Exchange(ref _idrWantTicks, now);
 
-            // 先看 IDR 到底有没有在流里。GOP 是 1 秒，正常情况下每秒都有一个真 IDR：
-            // 只要 2.5 秒内确实吐过关键帧，控制端这次请求就是**冗余**的（客户端不管有没有都会发），
+            // 先看 IDR 到底有没有在流里。新鲜度判据随 GOP 周期缩放：自然 IDR 最坏一个 GOP
+            // 周期就到，判据取 max(2500ms, GOP周期ms + 1000ms)。
+            // 周期必须按**实测出帧率**反算（_encoderFps 来自 -progress 解析），未就绪才回落目标
+            // 帧率 StreamFps：按目标帧率算会在掉帧时把周期估短，窗口反而不够宽——这个误判只在
+            // "掉帧"时发作，而掉帧正是我们要修的场景。1000ms 余量给低档位留足富余（50 档掉帧
+            // 时 500ms 余量只剩两百多毫秒，太薄）。
+            // 只要窗口内确实吐过关键帧，控制端这次请求就是**冗余**的（客户端不管有没有都会发），
             // 直接忽略。以前按"请求次数"判定，结果每被催 3 次就重建一次管道，真机表现为
             // 每 3 秒掉一次帧（60 → 36），而画面本身根本没坏。
-            if (last != 0 && now - last < 2500)
+            int gopFrames = CurrentGop;
+            double measuredFps = Volatile.Read(ref _encoderFps);
+            bool fpsMeasured = measuredFps > 0;
+            if (!fpsMeasured) measuredFps = StreamFps;
+            // 分母用 Max(1.0,…)：起流初期实测与目标帧率都可能为 0，除零会把周期算成无穷。
+            // 原先的 `: 2000` 兜底分支走不到（StreamFps 恒被 Math.Clamp(fps,5,240) 夹住），已删。
+            int gopPeriodMs = (int)(gopFrames * 1000.0 / Math.Max(1.0, measuredFps));
+            int freshnessWindow = Math.Max(2500, gopPeriodMs + 1000);
+            if (last != 0 && now - last < freshnessWindow)
             {
-                Log.Info($"[关键帧] 请求已收到（距上次真IDR {now - last}ms，gop={CurrentGop}，自然 IDR 会覆盖这次请求）");
+                Log.Info($"[关键帧] 请求已收到（距上次真IDR {now - last}ms，gop={gopFrames}，{(fpsMeasured ? "实测" : "预算")} {measuredFps:0.#}fps，窗口 {freshnessWindow}ms，自然 IDR 会覆盖这次请求）");
                 return;
             }
 
-            // 真催到了（上次 IDR 已经过去 ≥200ms 或压根没出过）：这时候 gop=1s 最坏要等 1 秒，
-            // 兑现不了"≤200ms 出 IDR"。切应急 GOP（fps/5，60fps→12），下次重建生效；
+            // 真催到了（上次 IDR 已经过去 ≥200ms 或压根没出过）：这时候常规 GOP 最坏要等一个
+            // 周期（60fps=2s），兑现不了"≤200ms 出 IDR"。切应急 GOP（fps/5，60fps→12），下次重建生效；
             // 之后每次请求都落在 200ms 内的自然 IDR 上，不需要再重建一次。
             if (!_fastGop)
             {
@@ -449,10 +463,10 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             // "No process is associated with this object."，异常顺着 ReceiveLoop 冒到 Run，
             // 整个会话直接死掉——客户端只剩 5 包/s、解码 0.2fps。
             // 现在只打一个"饿 IDR"时间戳，由会话层看门狗在管道门外做一次受控重建（失败如实记 FAIL）。
-            // GOP 已经压到 1 秒，自然 IDR 最坏 1 秒就到，绝大多数情况根本不需要重建。
+            // 常规 GOP 自然 IDR 最坏一个周期就到，绝大多数情况根本不需要重建。
             if (_keyframeRequestBurst < 3)
             {
-                Log.Warn($"[关键帧] 2.5s 内无真 IDR，已催 {_keyframeRequestBurst}/3（gop={CurrentGop}）");
+                Log.Warn($"[关键帧] {freshnessWindow}ms 内无真 IDR，已催 {_keyframeRequestBurst}/3（gop={CurrentGop}）");
                 return;
             }
 
@@ -496,8 +510,8 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
     // ── 应急 GOP 回退（P0-1）─────────────────────────────────────────────
     // 触发应急档后不是"一次触发、整场会话不恢复"：连续一段安静期没再被催 IDR、且真 IDR
-    // 一直正常下发，就回退常规 GOP（1s/IDR），由看门狗门外做一次受控重建把新 -g 生效。
-    // 安静期取 90s（任务区间 60~120s 的中位偏保守）：太短会在一次短暂抖动后立刻退回 1s GOP
+    // 一直正常下发，就回退常规 GOP（≤2s、≤120 帧/IDR），由看门狗门外做一次受控重建把新 -g 生效。
+    // 安静期取 90s（任务区间 60~120s 的中位偏保守）：太短会在一次短暂抖动后立刻退回常规 GOP
     // 再被催；太长则整场会话都背着 200ms/IDR 的码率代价（离线实测同样画面码率约翻倍）。
     private const long GopRollbackQuietMs = 90_000;
     // 判定"真 IDR 正常下发"的新鲜度：超过 3s 没出过 IDR 不算健康，继续留在应急档。
@@ -569,12 +583,73 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
     /// <summary>
     /// 真正在跑的帧率：预算封顶后可能小于请求值（见 StartProcessLocked / ReportBudget）。
-    /// GOP 必须按它算，否则"每秒一个 IDR"会在降档后变成 2 秒一个。
+    /// 应急档 GOP 必须按它算，否则降档后 IDR 间隔会被拉长。
     /// </summary>
     private int StreamFps => _effFps > 0 ? _effFps : _fps;
 
-    /// <summary>当前生效的 GOP（帧）：常规 1 秒；应急档 fps/5（200ms 一个 IDR）。与 BuildArguments 同口径。</summary>
-    private int CurrentGop => Math.Max(8, FastGopActive ? StreamFps / 5 : StreamFps);
+    /// <summary>GOP 档位：auto = ≤2 秒、≤120 帧（默认）；legacy = 改动前的 fps 帧（1 秒一个 IDR）。</summary>
+    private enum GopMode { Auto, Legacy }
+
+    private static readonly object GopModeGate = new();
+    private static GopMode? _gopMode;
+
+    /// <summary>
+    /// 解析 GOP 档位（环境变量 <c>LANREMOTE_GOP_MODE</c>：auto / legacy，大小写不敏感）。
+    /// 默认 auto；非法值回落 auto 并记 Warn。进程内解析一次并缓存，绝不抛异常。
+    /// </summary>
+    private static GopMode ResolveGopMode()
+    {
+        lock (GopModeGate)
+        {
+            if (_gopMode.HasValue) return _gopMode.Value;
+
+            var mode = GopMode.Auto;
+            bool fromEnv = false;
+            string? gopEnv = Environment.GetEnvironmentVariable("LANREMOTE_GOP_MODE");
+            if (!string.IsNullOrWhiteSpace(gopEnv))
+            {
+                switch (gopEnv.Trim().ToLowerInvariant())
+                {
+                    case "auto":
+                        mode = GopMode.Auto;
+                        fromEnv = true;
+                        break;
+                    case "legacy":
+                        mode = GopMode.Legacy;
+                        fromEnv = true;
+                        break;
+                    default:
+                        Log.Warn($"[编码] LANREMOTE_GOP_MODE='{gopEnv}' 非法（应为 auto/legacy），回落默认 auto");
+                        break;
+                }
+            }
+
+            _gopMode = mode;
+            Log.Info($"[编码] gop-mode={mode.ToString().ToLowerInvariant()}（来源={(fromEnv ? "环境变量" : "默认")}）");
+            return mode;
+        }
+    }
+
+    /// <summary>
+    /// 常规稳态 GOP（帧）。auto：不超过 2 秒、不超过 120 帧（60fps→120、50→100、30→60、
+    /// 90 被夹到 120）；legacy：改动前的 fps 帧（1 秒一个 IDR，一条环境变量即可退回旧行为）。
+    /// 放宽 GOP 是为了省码率（静态桌面不需要频繁刷 IDR）；本场景跑在局域网内，且有
+    /// <c>-forced-idr 1</c> 与应急 GOP 通道兜底。fps<=0 时夹到 1（P5 防御）：静态侧若拿到 0
+    /// 不会算出异常 GOP，和实例侧（StreamFps 已回落 _fps）保持同口径、不分叉。
+    /// </summary>
+    private static int GopFor(int fps, GopMode mode)
+    {
+        fps = Math.Max(1, fps);
+        return mode == GopMode.Legacy ? Math.Max(8, fps) : Math.Max(8, Math.Min(120, fps * 2));
+    }
+
+    /// <summary>
+    /// 当前生效的 GOP（帧）。与 BuildArguments 同口径：常规档 <see cref="GopFor"/>；
+    /// 应急档 fps/5（200ms 一个 IDR），且不得大于常规档，保持"更密 IDR"的语义。
+    /// </summary>
+    private int CurrentGop => FastGopActive
+        ? Math.Min(GopFor(StreamFps, ResolveGopMode()), Math.Max(8, StreamFps / 5))
+        : GopFor(StreamFps, ResolveGopMode());
 
     /// <summary>
     /// 静音：此后这条管道的包不再交给回调（预热切换时用）。
@@ -923,16 +998,138 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         }
     }
 
+    // ── 空间自适应量化（AQ）环境变量开关（B2，供现场 A/B）─────────────────────
+    // 优先级：环境变量 > 内置默认。AgentOptions 目前没有承载 AQ 的字段，故这里只读环境变量：
+    //   LANREMOTE_SPATIAL_AQ  : 0/1，默认 1（是否开空间 AQ）
+    //   LANREMOTE_AQ_STRENGTH : 1..15，默认 4（AQ 强度）
+    // 解析失败/越界：回落默认值并记一条 Warn，不许抛异常、不许让编码器起不来。
+    private const int DefaultSpatialAq = 1;
+    private const int DefaultAqStrength = 4;
+    private static readonly object AqConfigGate = new();
+    private static (int SpatialAq, int Strength, string Source)? _aqConfig;
+
+    private static (int SpatialAq, int Strength) ResolveAqConfig()
+    {
+        lock (AqConfigGate)
+        {
+            if (_aqConfig is { } cached) return (cached.SpatialAq, cached.Strength);
+
+            int spatialAq = DefaultSpatialAq;
+            int strength = DefaultAqStrength;
+            bool fromEnv = false;
+
+            string? aqEnv = Environment.GetEnvironmentVariable("LANREMOTE_SPATIAL_AQ");
+            if (!string.IsNullOrWhiteSpace(aqEnv))
+            {
+                if (int.TryParse(aqEnv.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) && v is 0 or 1)
+                {
+                    spatialAq = v;
+                    fromEnv = true;
+                }
+                else
+                {
+                    Log.Warn($"[编码] LANREMOTE_SPATIAL_AQ='{aqEnv}' 非法（应为 0/1），回落默认 {DefaultSpatialAq}");
+                }
+            }
+
+            string? strengthEnv = Environment.GetEnvironmentVariable("LANREMOTE_AQ_STRENGTH");
+            if (!string.IsNullOrWhiteSpace(strengthEnv))
+            {
+                if (int.TryParse(strengthEnv.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) && v is >= 1 and <= 15)
+                {
+                    strength = v;
+                    fromEnv = true;
+                }
+                else
+                {
+                    Log.Warn($"[编码] LANREMOTE_AQ_STRENGTH='{strengthEnv}' 非法/越界（应为 1..15），回落默认 {DefaultAqStrength}");
+                }
+            }
+
+            string source = fromEnv ? "环境变量" : "默认";
+            _aqConfig = (spatialAq, strength, source);
+            Log.Info($"[编码] spatial_aq={spatialAq} aq-strength={strength}（来源={source}）");
+            return (spatialAq, strength);
+        }
+    }
+
+    // ── 多趟码率控制（P-C，对标 Sunshine quarter_res）─────────────────────────
+    // 作用：多趟分析让码率控制更严格遵守码率上限——码率超发会直接表现为网卡丢包。
+    // 【默认值改动 · P2】默认 disabled(0)，不再默认 qres：本机探针 2560×1600 同参下
+    // disabled 75.07fps / 4.102ms / 3.61Mbps，qres 65.86fps / 5.394ms / 2.94Mbps——
+    // 码率只降约 19%，帧率掉约 12%。现场瓶颈是整卡争抢（GPU 95%、功耗墙、encoder 占用低），
+    // 不是千兆带宽，在功耗墙上多跑一趟分析是纯增负载。需要对照时用 LANREMOTE_MULTIPASS=1 开 qres、
+    // =2 开 fullres。
+    // 选项形式（实测 ffmpeg 7.0 nvenc）：-multipass 是 int 型（0..2），**整数是规范形式**；
+    // 字符串 disabled/qres/fullres 也能被接受（实测退出码 0，且不会产生警告），生产 argv 仍输出整数；
+    // 唯一会报错起不来的字面量是 "off"（Unable to parse option value，-22）。
+    // 环境变量 LANREMOTE_MULTIPASS 同时接受数字与语义名（大小写不敏感）：
+    //   0/disabled（默认）、1/qres、2/fullres；非法值回落默认 0 并记 Warn。
+    // 配置进程内解析一次并缓存；绝不抛异常、不让编码器起不来。
+    private const int DefaultMultipass = 0;
+    private static readonly object MultipassConfigGate = new();
+    private static (int Value, string Name, string Source)? _multipassConfig;
+
+    private static (int Value, string Name) ResolveMultipassConfig()
+    {
+        lock (MultipassConfigGate)
+        {
+            if (_multipassConfig is { } cached) return (cached.Value, cached.Name);
+
+            int value = DefaultMultipass;
+            string name = "disabled";
+            bool fromEnv = false;
+
+            string? mpEnv = Environment.GetEnvironmentVariable("LANREMOTE_MULTIPASS");
+            if (!string.IsNullOrWhiteSpace(mpEnv))
+            {
+                switch (mpEnv.Trim().ToLowerInvariant())
+                {
+                    case "0":
+                    case "disabled":
+                        value = 0; name = "disabled"; fromEnv = true;
+                        break;
+                    case "1":
+                    case "qres":
+                        value = 1; name = "qres"; fromEnv = true;
+                        break;
+                    case "2":
+                    case "fullres":
+                        value = 2; name = "fullres"; fromEnv = true;
+                        break;
+                    default:
+                        Log.Warn($"[编码] LANREMOTE_MULTIPASS='{mpEnv}' 非法（应为 0/1/2 或 disabled/qres/fullres），回落默认 {DefaultMultipass}(disabled)");
+                        break;
+                }
+            }
+
+            string source = fromEnv ? "环境变量" : "默认";
+            _multipassConfig = (value, name, source);
+            Log.Info($"[编码] multipass={value}({name})（来源={source}）");
+            return (value, name);
+        }
+    }
+
     private static string BuildArguments(string encoder, bool hevc, bool trueColor, int width, int height, int fps, int kbps,
         int grabIndex = -1, int outWidth = 0, int outHeight = 0, bool gdi = false, int gdiX = 0, int gdiY = 0,
         bool fastGop = false, bool gpuScale = false)
     {
-        // 常规 GOP = 1 秒（省码率，静止桌面基本不涨流量）。
+        // 常规 GOP：auto（默认）= 不超过 2 秒、不超过 120 帧（60fps→120、50→100、30→60、
+        // 90 被夹到 120）；legacy = 改动前的 fps 帧（1 秒一个 IDR），一条 LANREMOTE_GOP_MODE
+        // 即可退回旧行为。放宽 GOP 是为了省码率（静止桌面不需要频繁刷 IDR）；局域网链路 +
+        // -forced-idr 1 兜底，控制端真要 IDR 时还有应急通道与看门狗受控重建。
         // 应急 GOP = 200ms（fps/5，60fps → 12）：控制端一旦"要 IDR 但要不到"，就切到这一档，
         // 这样后续任何一次请求最坏 200ms 就能等到真 IDR。ffmpeg 的 nvenc 没有运行时"立刻塞一个
         // IDR"的接口（-forced-idr 只在管道启动那一帧生效），把 GOP 压到 200ms 是唯一能确定兑现
         // "≤200ms 出 IDR"的做法；代价是码率上抬（离线实测 3s 样本 3.17MB → 6.52MB）。
-        int gop = Math.Max(8, fastGop ? fps / 5 : fps);
+        // 应急档 GOP 不得大于常规档，保持"更密 IDR"的语义。
+        int normalGop = GopFor(fps, ResolveGopMode());
+        int gop = fastGop ? Math.Min(normalGop, Math.Max(8, fps / 5)) : normalGop;
+        // 空间自适应量化（A/B 对照用）：默认 spatial_aq=1 / aq-strength=4，可被环境变量覆盖。
+        // 解析失败或越界一律回落默认并记 Warn，绝不抛异常把编码器起不来。
+        var (aqSpatial, aqStrength) = ResolveAqConfig();
+        // 多趟码率控制（P-C）：默认 0(disabled)，紧接 -rc vbr 之后；仅 NVENC 分支使用。
+        var (multipass, _) = ResolveMultipassConfig();
         // gdigrab 采集上限 60：更高档只能"抓 60 + 按目标帧率补帧输出"
         int grabFps = Math.Min(fps, 60);
         bool paceToFps = gdi && fps > grabFps;
@@ -1027,7 +1224,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 // p1 保时延（p4 同类画面会多 10+ ms）；清晰度靠 cq 与空间自适应量化顶住细笔画
                 // cq 19 与 hevc 的 cq 20 同源问题：cq 模式下 -b:v/-maxrate 不生效，码率只认 cq。
                 // 提到 23 与 hevc 的 24 对齐（H.264 同码率画质低于 HEVC，故档位差 1），aq 同样降到 4。
-                sb.Append("-c:v h264_nvenc -preset p1 -tune ll -rc vbr -cq 23 -spatial_aq 1 -aq-strength 4 ");
+                sb.Append($"-c:v h264_nvenc -preset p1 -tune ll -rc vbr -multipass {multipass} -cq 23 -spatial_aq {aqSpatial} -aq-strength {aqStrength} ");
                 sb.Append($"-b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append($"-g {gop} -bf 0 -delay 0 -forced-idr 1 -profile:v {(trueColor ? "high444p" : "high")} ");
                 // rc-lookahead=0：NVENC 默认会往前看几帧再决定码率，等于先把画面扣在显存里
@@ -1044,7 +1241,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 // 提到 24：码率约降到一半量级，单帧变小后 NVENC 输入队列与 WiFi 空口压力同步回落；
                 // aq-strength 8→4：空间自适应量化越激进，编码器内部逐块分析越重，GPU 被其他应用
                 // 占满时这部分开销会和抓屏抢同一份前端资源，降到 4 是低风险的减负。
-                sb.Append("-c:v hevc_nvenc -preset p1 -tune ll -rc vbr -cq 24 -spatial_aq 1 -aq-strength 4 ");
+                sb.Append($"-c:v hevc_nvenc -preset p1 -tune ll -rc vbr -multipass {multipass} -cq 24 -spatial_aq {aqSpatial} -aq-strength {aqStrength} ");
                 sb.Append($"-b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append($"-g {gop} -bf 0 -delay 0 -forced-idr 1 ");
                 sb.Append("-rc-lookahead 0 -zerolatency 1 -slices 4 ");
@@ -1156,7 +1353,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 }
                 else
                 {
-                    // GOP=1s 的自然 IDR 最坏 1s 才到，这条如实记慢，不再谎报"已下发"。
+                    // 自然 IDR 最坏一个 GOP 周期才到，这条如实记慢，不再谎报"已下发"。
                     Log.Warn($"[关键帧] 请求→IDR 慢（gop={gop} t={t}ms > 200ms 方式={way}）");
                     SessionDiag.Current?.Note($"[关键帧] 请求→IDR 慢 gop={gop} t={t}ms 方式={way}");
                 }

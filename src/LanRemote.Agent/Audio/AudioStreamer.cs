@@ -48,6 +48,7 @@ public sealed class AudioStreamer : IDisposable
     private long _capturedFrames;
     private long _sentFrames;
     private long _silenceFrames;
+    private long _audioDroppedFrames;
 
     /// <summary>
     /// 采集侧最后一帧真正入队的时刻（TickCount64）。断流补帧只认这个信号。
@@ -294,8 +295,11 @@ public sealed class AudioStreamer : IDisposable
             var payload = AudioFramePacket.Encode(frame.Seq, frame.TicksMs, frame.Pcm);
             if (!_write(MessageType.AudioFrame, payload))
             {
-                _running = false;
-                return;
+                // 音频帧走可丢流：false 只是这一帧被队列挤掉 / 排空超时，属于拥塞下的正常丢帧，
+                // 继续发下一帧即可；不能因为单帧失败就整条退出声音。真断链由可靠通道
+                // （AudioCtl / 心跳 / 输入回执）失败后整会话拆建，不在这里判死。
+                Interlocked.Increment(ref _audioDroppedFrames);
+                continue;
             }
 
             lastSendAt = Environment.TickCount64;
@@ -320,6 +324,7 @@ public sealed class AudioStreamer : IDisposable
             long sent = Interlocked.Exchange(ref _sentFrames, 0);
             long silenceFrames = Interlocked.Exchange(ref _silenceFrames, 0);
             long dropped = _ring.TakeDroppedOldest();
+            long audioDropped = Interlocked.Exchange(ref _audioDroppedFrames, 0);
             _lastStatsTicks = now;
 
             double seconds = elapsed / 1000.0;
@@ -330,6 +335,7 @@ public sealed class AudioStreamer : IDisposable
             var level = _meter.TakeWindow();
 
             Log.Info($"音频：采集 {capturedMs} ms/s，发包 {packetsPerSec}/s，丢帧 {dropped}"
+                     + $"，上行丢帧 {audioDropped}"
                      + $"，补静音 {silenceMs} ms/s"
                      + $"，峰值 {level.PeakPct}%，直流 {level.DcPct}%，有效值 {level.RmsPct}%");
         }

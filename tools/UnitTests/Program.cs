@@ -489,7 +489,68 @@ legacyHello.Bytes(new byte[ProtocolInfo.ResponseSize]);
 var legacyHelloParsed = HelloMessage.Parse(legacyHello.ToArray());
 Check("老格式 Hello（无版本号）解析为空", legacyHelloParsed.AppVersion.Length == 0, legacyHelloParsed.AppVersion);
 
-// ───────────────── 统计计数器口径（StatsMessage） ─────────────────
+// ───────────────── FramedConnection 可靠通道往返（写路径重构回归） ─────────────────
+
+Console.WriteLine("FramedConnection");
+
+var roundTrip = new byte[16];
+for (int i = 0; i < roundTrip.Length; i++) roundTrip[i] = (byte)i;
+var ms = new MemoryStream();
+using (var fc = new FramedConnection(ms, null, leaveOpen: true))
+{
+    Check("可靠通道写入成功", fc.TryWrite(MessageType.Ping, roundTrip));
+    // 可靠通道是同步写：写完即可读回，不依赖排空线程。
+    ms.Position = 0;
+    var rbuf = new MessageBuffer();
+    Check("可靠通道读回类型正确", fc.TryRead(rbuf) && rbuf.Type == MessageType.Ping);
+    Check("可靠通道载荷往返一致", rbuf.Span.SequenceEqual(roundTrip));
+}
+
+// 可丢流通道：满队挤帧 / IDR 保护 / FIFO / 分类计数，用测试闸门把排空线程钉在写锁之外，
+// 让入队与挤帧策略在无并发消费的前提下确定可断言。
+var gate = new ManualResetEventSlim(false);
+var park = new ParkingStream();
+int gateArrived = 0;
+using (var fc3 = new FramedConnection(park, null, leaveOpen: true, streamQueueCapacity: 2, streamWriteTimeoutMs: 30))
+{
+    fc3.TestDrainGate = () => { Interlocked.Increment(ref gateArrived); gate.Wait(); };
+    fc3.TryWriteStream(MessageType.Video, new byte[] { 10 }, keyframe: false); // A(P)，排空线程停靠在闸门
+    for (int i = 0; i < 50 && gateArrived == 0; i++) Thread.Sleep(20);
+    Check("排空线程已停靠首帧", gateArrived == 1, gateArrived.ToString());
+
+    fc3.TryWriteStream(MessageType.Video, new byte[] { 20 }, keyframe: true);  // B(IDR)
+    fc3.TryWriteStream(MessageType.Video, new byte[] { 30 }, keyframe: false); // C(P)
+    fc3.TryWriteStream(MessageType.Video, new byte[] { 40 }, keyframe: false); // D(P)：满，挤最旧 C(P)
+    fc3.TryWriteStream(MessageType.Video, new byte[] { 50 }, keyframe: true);   // E(IDR)：满，挤 D(P)，保 B(IDR)
+    fc3.TryWriteStream(MessageType.Video, new byte[] { 60 }, keyframe: false); // F(P)：只剩 IDR，拒 F
+
+    long qFull = fc3.TakeDroppedQueueFull();
+    long tmo = fc3.TakeDroppedWriteTimeout();
+    long kfTmo = fc3.TakeDroppedKeyframeTimeout();
+    long rejected = fc3.TakeDroppedRejected();
+    Check("队列满计数=3（两次挤 P + 一次拒新来 P）", qFull == 3, qFull.ToString());
+    Check("P 帧写超时计数=0", tmo == 0, tmo.ToString());
+    Check("关键帧超时计数=0", kfTmo == 0, kfTmo.ToString());
+    Check("入队前拒绝计数=0", rejected == 0, rejected.ToString());
+    Check("两条 IDR 都在队列里（未被挤掉）", fc3.StreamQueuedKeyframes == 2, fc3.StreamQueuedKeyframes.ToString());
+    Check("队列容量=2", fc3.StreamQueuedCount == 2, fc3.StreamQueuedCount.ToString());
+
+    // 放行：幸存者应按 FIFO 写出 A,B,E（C/D 被挤、F 被拒），不乱序。
+    gate.Set();
+    Thread.Sleep(300);
+    var labels = FrameLabelExtractor.Extract(park.Written);
+    Check("幸存者按 FIFO 写出 A,B,E", labels.SequenceEqual(new[] { 10, 20, 50 }), string.Join(",", labels));
+}
+
+// Dispose 收尾：排空线程被 Join，之后入队直接拒绝并计入分类，不挂起、不重复归还缓冲。
+var fc4 = new FramedConnection(new ParkingStream(), null, leaveOpen: true, 2, 30);
+fc4.TryWriteStream(MessageType.Video, new byte[] { 1 }, keyframe: false);
+Thread.Sleep(100);
+fc4.Dispose();
+Check("Dispose 后入队被拒绝", !fc4.TryWriteStream(MessageType.Video, new byte[] { 2 }, keyframe: false));
+Check("Dispose 后拒绝计入通道拒绝分类", fc4.TakeDroppedRejected() == 1, fc4.TakeDroppedRejected().ToString());
+
+
 
 Console.WriteLine("StatsMessage");
 
@@ -1363,6 +1424,11 @@ Check("只有 PPS 没有 SPS 返回 null",
 Check("SPS 被截断返回 null",
     SpsSize.Parse(Convert.FromHexString("000000016742C0")) == null);
 
+// 环境探测 → 决策 → 兜底 三层的矩阵单测（6 种伪造环境 + 探测抛异常兜底 + 降级/恢复链路）。
+// 故意把它的失败数并入 failed，使进程退出码仍是"失败总数"，不会出现"跑了但没算进退出码"。
+Console.WriteLine();
+Console.WriteLine("=== 环境探测与决策矩阵 ===");
+failed += LanRemote.UnitTests.EnvironmentMatrixTests.Run();
 
 Console.WriteLine();
 Console.WriteLine(failed == 0 ? "全部通过" : $"失败 {failed} 项");

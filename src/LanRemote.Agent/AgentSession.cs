@@ -1602,7 +1602,9 @@ public sealed class AgentSession
         var conn = _conn;
         if (conn == null || !_running) return;
 
-        if (conn.TryWrite(MessageType.Video, payload))
+        // 视频帧走可丢流通道（有界队列 + 独立排空线程）：出口拥塞时队列满 / 写超时丢帧计数，
+        // 不再同步阻塞编码回调，也就不会把编码器子进程的 stdout/stderr 管道顶堵。
+        if (conn.TryWriteStream(MessageType.Video, payload, keyframe))
         {
             if (PerfTrace.Enabled) PerfMarkPacketOut();
             Interlocked.Increment(ref _framesSent);
@@ -1730,6 +1732,49 @@ public sealed class AgentSession
 
                 if (_switchInFlight || _monitorOff) continue;
                 if (_encoder == null) continue;
+
+                // 发送侧判死（连续超时达阈值或硬 IO 错误）：走既有自愈重建 → 仍不恢复则断会话让控制端重连，
+                // 不在通道内静默等死。判死状态由 FramedConnection 状态机给出，这里只负责上报与拆建。
+                if (_conn is { IsStreamBroken: true })
+                {
+                    int brokenSec = _conn.StreamBrokenSeconds;
+                    long tBroken = Environment.TickCount64;
+                    Log.Warn($"[视频自愈] 触发：发送通道判死（已持续 {brokenSec}s），按既有路径重建采集/编码管道");
+                    bool recoveredBroken;
+                    long costBroken;
+                    _switchInFlight = true;
+                    try
+                    {
+                        RebuildPipeline(_monitorIndex);
+                        recoveredBroken = WaitFrames(2500, 3) && !_conn.IsStreamBroken;
+                        costBroken = Environment.TickCount64 - tBroken;
+                    }
+                    finally
+                    {
+                        _switchInFlight = false;
+                    }
+
+                    if (recoveredBroken)
+                    {
+                        failures = 0;
+                        Log.Ok($"[视频自愈] 完成：重建用时 {costBroken}ms，发送通道恢复出帧");
+                        Interlocked.Exchange(ref _lastPacketTicks, Environment.TickCount64);
+                        continue;
+                    }
+
+                    failures++;
+                    lastFailTicks = Environment.TickCount64;
+                    Log.Error($"[视频自愈] 失败 {failures}/{maxConsecutiveFailures}：重建后发送通道仍判死（{costBroken}ms）");
+                    if (failures >= maxConsecutiveFailures)
+                    {
+                        Log.Error("[视频自愈] 连续失败，判定发送通道不可恢复，断开会话让控制端重连");
+                        try { SendControlAck(ControlAction.RestartVideo, false, "画面中断，正在重连"); } catch { }
+                        RequestStop();
+                        break;
+                    }
+                    Interlocked.Exchange(ref _lastPacketTicks, Environment.TickCount64);
+                    continue;
+                }
 
                 // 控制端连催关键帧仍无 IDR：由看门狗在管道门外做**一次**受控重建。
                 // 以前这一步在收包线程里就地 StopProcessLocked→StartProcessLocked，
@@ -2220,7 +2265,24 @@ public sealed class AgentSession
                 {
                     encFpsInfo = " 编码出帧=无样本 累计帧=无样本";
                 }
-                Log.Info($"[心跳] 抓屏={mode} 3秒出帧={sent - _hbFrames} 采集={capInfo} 编码={encInfo}{encFpsInfo} 在途={_lastQueuedFrames} 输入桌面={Desktop.SecureDesktop.CurrentName} 线程桌面={Desktop.SecureDesktop.ThreadName()}");
+                // 发送侧丢帧分类计数：队列满（挤掉最旧非关键帧）/ 写超时（排空线程写出失败）分开报，
+                // 一眼区分"出口拥塞丢流"还是"编码不出帧"。窗口计数在此处取走清零。
+                long dropFull = _conn?.TakeDroppedQueueFull() ?? 0;
+                long dropTimeout = _conn?.TakeDroppedWriteTimeout() ?? 0;
+                long dropKeyframe = _conn?.TakeDroppedKeyframeTimeout() ?? 0;
+                long dropRejected = _conn?.TakeDroppedRejected() ?? 0;
+                bool streamBroken = _conn?.IsStreamBroken ?? false;
+                int brokenSeconds = _conn?.StreamBrokenSeconds ?? 0;
+                string dropInfo = (dropFull > 0 || dropTimeout > 0 || dropKeyframe > 0 || dropRejected > 0)
+                    ? $" 发送队列满 丢帧 {dropFull} 写超时 丢帧 {dropTimeout}"
+                      + (dropKeyframe > 0 ? $" 关键帧超时 丢帧 {dropKeyframe}" : string.Empty)
+                      + (dropRejected > 0 ? $" 通道拒绝 丢帧 {dropRejected}" : string.Empty)
+                    : string.Empty;
+                if (streamBroken)
+                {
+                    Log.Warn($"[心跳] 视频通道异常 已持续 {brokenSeconds}s（发送侧判死，走既有重建 / 重连路径）");
+                }
+                Log.Info($"[心跳] 抓屏={mode} 3秒出帧={sent - _hbFrames} 采集={capInfo} 编码={encInfo}{encFpsInfo} 在途={_lastQueuedFrames}{dropInfo} 输入桌面={Desktop.SecureDesktop.CurrentName} 线程桌面={Desktop.SecureDesktop.ThreadName()}");
                 _hbTicks = now;
                 _hbFrames = sent;
             }
