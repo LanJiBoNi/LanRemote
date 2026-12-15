@@ -478,36 +478,53 @@ public sealed class FramedConnection : IDisposable
             TestDrainGate?.Invoke();
             ApplyDiagnosticHook(item.Length);
 
-            FailureKind kind = FailureKind.None;
-            bool ok = false;
-            lock (_writeLock)
+            bool returned = false;
+            try
             {
-                if (_disposed)
+                FailureKind kind = FailureKind.None;
+                bool ok = false;
+                lock (_writeLock)
                 {
-                    kind = FailureKind.Hard;
+                    if (_disposed)
+                    {
+                        kind = FailureKind.Hard;
+                    }
+                    else if (!_streamBroken)
+                    {
+                        (ok, kind) = WriteItem(item);
+                    }
+                    else
+                    {
+                        kind = FailureKind.Hard;
+                    }
                 }
-                else if (!_streamBroken)
+
+                ArrayPool<byte>.Shared.Return(item.Buffer);
+                returned = true;
+
+                if (ok)
                 {
-                    (ok, kind) = WriteItem(item);
+                    OnSuccess();
+                    continue;
                 }
-                else
+
+                RecordFailure(item, kind);
+
+                if (_consecutiveFailures >= MaxConsecutiveFailures)
                 {
-                    kind = FailureKind.Hard;
+                    EnterBroken();
+                    AbandonQueue();
                 }
             }
-
-            ArrayPool<byte>.Shared.Return(item.Buffer);
-
-            if (ok)
+            catch (Exception ex)
             {
-                OnSuccess();
-                continue;
-            }
-
-            RecordFailure(item, kind);
-
-            if (_consecutiveFailures >= MaxConsecutiveFailures)
-            {
+                // 排空线程是唯一写视频的线程：让它静默死掉，连接就退化成"有流量没画面"的僵尸，
+                // 而客户端只会表现为反复重连。未预期异常一律记硬错误，判死通道交会话层重建。
+                Log.Error($"[通道] 排空线程异常（判死通道交给会话重建）：{ex.GetType().Name} {ex.Message}");
+                if (!returned)
+                {
+                    try { ArrayPool<byte>.Shared.Return(item.Buffer); } catch { /* 归还未必成功，不影响判死 */ }
+                }
                 EnterBroken();
                 AbandonQueue();
             }
@@ -536,7 +553,14 @@ public sealed class FramedConnection : IDisposable
         {
             if (_stream is System.Net.Sockets.NetworkStream ns2)
             {
-                ns2.WriteTimeout = 0;
+                // NetworkStream.WriteTimeout 只接受 Timeout.Infinite(-1) 或 >0：赋 0 抛
+                // ArgumentOutOfRangeException，而抛出点在 finally 里，会盖掉上面的 return 并杀死
+                // StreamDrainLoop 线程。真机症状：握手瞬间断链、画面 0 fps、客户端反复重连。
+                try { ns2.WriteTimeout = System.Threading.Timeout.Infinite; }
+                catch (Exception ex) when (ex is ArgumentOutOfRangeException or ObjectDisposedException or System.IO.IOException)
+                {
+                    Log.Warn($"[通道] 恢复写超时失败：{ex.GetType().Name} {ex.Message}");
+                }
             }
         }
     }

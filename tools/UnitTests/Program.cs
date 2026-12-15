@@ -552,7 +552,51 @@ Check("Dispose 后拒绝计入通道拒绝分类", fc4.TakeDroppedRejected() == 
 
 
 
-Console.WriteLine("StatsMessage");
+// ───────────────── 可丢流通道跑真 socket（NetworkStream 写超时恢复回归） ─────────────────
+// 内存流（含上面的 ParkingStream）不实现 WriteTimeout 语义，赋 0 不抛；线上却是 NetworkStream：
+// 赋 0 会抛 ArgumentOutOfRangeException，且抛出点在 finally 里，会盖掉 return 并杀死排空线程，
+// 真机表现就是握手瞬间断链、画面 0 fps、客户端反复重连。这里用 127.0.0.1 真连接把这条路走一遍。
+Console.WriteLine("FramedConnection·NetworkStream");
+{
+    var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+    listener.Start();
+    int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+    using var peer = new System.Net.Sockets.TcpClient();
+    peer.Connect(System.Net.IPAddress.Loopback, port);
+    using var accepted = listener.AcceptTcpClient();
+    listener.Stop();
+
+    var peerStream = peer.GetStream();
+    peerStream.ReadTimeout = 400;
+
+    using (var fcNet = new FramedConnection(accepted.GetStream(), null, leaveOpen: true, 8, 30))
+    {
+        bool a = fcNet.TryWriteStream(MessageType.Video, new byte[] { 0xA1, 0xA2, 0xA3 }, keyframe: true);
+        Thread.Sleep(60);
+        bool b = fcNet.TryWriteStream(MessageType.Video, new byte[] { 0xB1, 0xB2, 0xB3 }, keyframe: false);
+        Thread.Sleep(250);
+
+        int got = 0;
+        try
+        {
+            var rbuf = new byte[1024];
+            got = peerStream.Read(rbuf, 0, rbuf.Length);
+        }
+        catch (IOException)
+        {
+            got = 0; // 读超时：下面按 0 字节判定失败
+        }
+
+        Check("真 socket：两帧都成功入队", a && b);
+        Check("真 socket：排空线程写完后未被写超时恢复打死（通道未判死）", !fcNet.IsStreamBroken);
+        Check("真 socket：队列已排空", fcNet.StreamQueuedCount == 0, fcNet.StreamQueuedCount.ToString());
+        Check("真 socket：对端确实收到字节", got > 0, got.ToString());
+        Check("真 socket：没有写超时丢弃", fcNet.TakeDroppedWriteTimeout() == 0, fcNet.TakeDroppedWriteTimeout().ToString());
+    }
+}
+
+
+
 
 // 契约 1：采集/编码 μs 与在途帧数正常往返（D9 真值入口用的就是这几个字段）。
 var stats = new StatsMessage
