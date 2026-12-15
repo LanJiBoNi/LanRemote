@@ -39,7 +39,7 @@ public static class EnvironmentMatrixTests
             Adapters = { Adapter(1, VendorCategory.Nvidia, AdapterRole.PhysicalDiscrete, 8 * GiB) },
             DisplayOwnerAdapterIndex = 0,
             EncoderBackends = { EncoderKind.Nvenc, EncoderKind.Software },
-            Vram = new VideoMemoryInfo { BudgetBytes = 8 * GiB, CurrentUsageBytes = 3 * GiB, AvailableForReservationBytes = 5 * GiB },
+            Vram = new VideoMemoryInfo { BudgetBytes = 8 * GiB, MachineUsedBytes = 3 * GiB, MachineTotalBytes = 8 * GiB, MachineUsageSource = "NVML(夹具)", AvailableForReservationBytes = 5 * GiB },
             Hags = true,
         };
         var p1 = BuildSafe(builder, singleNv, Check);
@@ -60,7 +60,7 @@ public static class EnvironmentMatrixTests
             },
             DisplayOwnerAdapterIndex = 0,
             EncoderBackends = { EncoderKind.Nvenc, EncoderKind.Software },
-            Vram = new VideoMemoryInfo { BudgetBytes = 8 * GiB, CurrentUsageBytes = 2 * GiB, AvailableForReservationBytes = 6 * GiB },
+            Vram = new VideoMemoryInfo { BudgetBytes = 8 * GiB, MachineUsedBytes = 2 * GiB, MachineTotalBytes = 8 * GiB, MachineUsageSource = "NVML(夹具)", AvailableForReservationBytes = 6 * GiB },
             Hags = true,
         };
         var p2 = BuildSafe(builder, igpuOwner, Check);
@@ -81,7 +81,7 @@ public static class EnvironmentMatrixTests
             },
             DisplayOwnerAdapterIndex = 0,
             EncoderBackends = { EncoderKind.Nvenc, EncoderKind.Software },
-            Vram = new VideoMemoryInfo { BudgetBytes = 8 * GiB, CurrentUsageBytes = 7 * GiB, AvailableForReservationBytes = 1 * GiB },
+            Vram = new VideoMemoryInfo { BudgetBytes = 8 * GiB, MachineUsedBytes = 7 * GiB, MachineTotalBytes = 8 * GiB, MachineUsageSource = "NVML(夹具)", AvailableForReservationBytes = 1 * GiB },
             Hags = true,
         };
         var p3 = BuildSafe(builder, dgpuOwner, Check);
@@ -119,7 +119,7 @@ public static class EnvironmentMatrixTests
             Adapters = { Adapter(9, VendorCategory.Amd, AdapterRole.PhysicalDiscrete, 6 * GiB) },
             DisplayOwnerAdapterIndex = 0,
             EncoderBackends = { EncoderKind.Amf, EncoderKind.Software },
-            Vram = new VideoMemoryInfo { BudgetBytes = 6 * GiB, CurrentUsageBytes = 2 * GiB, AvailableForReservationBytes = 4 * GiB },
+            Vram = new VideoMemoryInfo { BudgetBytes = 6 * GiB, MachineUsedBytes = 2 * GiB, MachineTotalBytes = 6 * GiB, MachineUsageSource = "NVML(夹具)", AvailableForReservationBytes = 4 * GiB },
             Power = new PowerTelemetry { Readable = false },
             Hags = true,
         };
@@ -140,7 +140,7 @@ public static class EnvironmentMatrixTests
             Adapters = { Adapter(10, VendorCategory.Nvidia, AdapterRole.PhysicalDiscrete, 512UL * 1024 * 1024) },
             DisplayOwnerAdapterIndex = 0,
             EncoderBackends = { EncoderKind.Nvenc, EncoderKind.Software },
-            Vram = new VideoMemoryInfo { BudgetBytes = 512UL * 1024 * 1024, CurrentUsageBytes = 300UL * 1024 * 1024, AvailableForReservationBytes = 212UL * 1024 * 1024 },
+            Vram = new VideoMemoryInfo { BudgetBytes = 512UL * 1024 * 1024, MachineUsedBytes = 300UL * 1024 * 1024, MachineTotalBytes = 512UL * 1024 * 1024, MachineUsageSource = "NVML(夹具)", AvailableForReservationBytes = 212UL * 1024 * 1024 },
             Hags = true,
         };
         var p6 = BuildSafe(builder, tightVram, Check);
@@ -189,7 +189,7 @@ public static class EnvironmentMatrixTests
             Adapters = { Adapter(11, VendorCategory.Nvidia, AdapterRole.PhysicalDiscrete, 8 * GiB) },
             DisplayOwnerAdapterIndex = 0,
             EncoderBackends = { EncoderKind.Nvenc, EncoderKind.Software },
-            Vram = new VideoMemoryInfo { BudgetBytes = 8 * GiB, CurrentUsageBytes = 3 * GiB, AvailableForReservationBytes = 5 * GiB },
+            Vram = new VideoMemoryInfo { BudgetBytes = 8 * GiB, MachineUsedBytes = 3 * GiB, MachineTotalBytes = 8 * GiB, MachineUsageSource = "NVML(夹具)", AvailableForReservationBytes = 5 * GiB },
             Hags = true,
         };
 

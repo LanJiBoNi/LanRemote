@@ -87,23 +87,33 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     public H264Encoder(string ffmpegPath)
     {
         _ffmpegPath = ffmpegPath;
-        WarmEnvDecision();
+        ReadEnvDecision();
     }
 
     /// <summary>
-    /// 预先取环境决策。<b>必须</b>在 <see cref="_gate"/> 之外调用。
+    /// 读环境决策——**只读缓存，绝不阻塞、绝不探测**。
     ///
-    /// 探测是进程内一次性工作（真机实测约 390ms，含 DXGI/NVML/注册表），把它塞进 `_gate` 里做同步等待，
-    /// 会让 Stop / Dispose / TryUpdateQuality / RequestKeyframe 这些短临界区路径排到探测后面去。
-    /// 所以：构造时（锁外）预热，起流时只读字段。进程内第二次起流直接命中缓存，几乎零成本。
+    /// 缺陷背景（2026-12-15 真机）：首次探测 391ms，原先是在"按下连接、正在起流"那一刻同步跑的。
+    /// 现在探测改成 Agent 进程启动时的后台预取（<see cref="EnvAdaptation.StartPrefetch"/>），
+    /// 这里只取一次缓存字段；预取没就绪就立刻拿"未就绪"兜底决策，建流路径上零等待、不重探。
     /// </summary>
-    private void WarmEnvDecision()
+    private void ReadEnvDecision()
     {
-        if (_envDecision != null) return;
-
         try
         {
-            _envDecision = EnvAdaptation.Active.EnsureDecision();
+            var decision = EnvAdaptation.Active.TryGetDecision();
+            bool changed = !ReferenceEquals(decision, _envDecision);
+            _envDecision = decision;
+            if (!changed) return;
+
+            if (decision.PrefetchPending)
+            {
+                Log.Info("[环境] 预取未就绪 → 本次按原链路建流（建流路径不等待探测）");
+            }
+            else
+            {
+                Log.Info($"[环境] 用缓存决策接线：{decision.ChainSummary}");
+            }
         }
         catch (Exception ex)
         {
@@ -709,8 +719,9 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         _effectiveTrueColor = false;
 
         // ── 环境接线（第一层探测 / 第二层决策 / 第三层兜底）：进程内只算一次，切档重建不重探 ──
-        // 决策在构造时（锁外）已预热；这里只是兜底取一次，避免"锁内长等待"。
-        if (_envDecision == null) WarmEnvDecision();
+        // 决策已由 Agent 启动时的后台预取算好；这里只读缓存（微秒级），预取未就绪就拿"未就绪"兜底。
+        // 注意：绝不能在这里换成 EnsureDecision()，否则起流又会同步等 391ms 的探测。
+        if (_envDecision == null || _envDecision.PrefetchPending) ReadEnvDecision();
 
         // ddagrab：ffmpeg 自己在显存里抓屏；gdi：gdigrab 走 CPU BitBlt（虚拟屏那条路）。
         bool ddagrab = _grabOutputIndex >= 0 && !_gdi;

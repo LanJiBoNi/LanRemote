@@ -41,6 +41,9 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
     private static readonly Guid IidDxgiOutput1 = new("00cddea8-939b-4b83-a340-a685226666cc");
     private static readonly Guid IidTexture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
 
+    // 适配器身份取证（LUID → 设备接口路径），判物理/虚拟的唯一证据来源。
+    private readonly DisplayAdapterIdentityProbe _identityProbe = new();
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct DxgiAdapterDesc
     {
@@ -150,6 +153,29 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
     private static extern bool FreeLibrary(IntPtr handle);
     [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int index);
+
+    // PDH：机器级显存占用的 LUID 键控来源（实例名就是 luid_0x…_0x…）。
+    private const uint PdhFmtLarge = 0x00000400;
+    private const uint PdhMoreData = 0x800007D2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PdhCounterValueItem
+    {
+        public IntPtr Name;   // LPWSTR
+        public uint CStatus;
+        public long Value;    // PDH_FMT_COUNTERVALUE（Large 口径）
+    }
+
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    private static extern uint PdhOpenQueryW(string? dataSource, UIntPtr userData, out IntPtr query);
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    private static extern uint PdhAddEnglishCounterW(IntPtr query, string path, UIntPtr userData, out IntPtr counter);
+    [DllImport("pdh.dll")]
+    private static extern uint PdhCollectQueryData(IntPtr query);
+    [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+    private static extern uint PdhGetFormattedCounterArrayW(IntPtr counter, uint format, ref uint bufferSize, out uint itemCount, IntPtr buffer);
+    [DllImport("pdh.dll")]
+    private static extern uint PdhCloseQuery(IntPtr query);
     [DllImport("d3d11.dll", CharSet = CharSet.Unicode)]
     private static extern int D3D11CreateDevice(IntPtr pAdapter, uint driverType, IntPtr software, uint flags,
         IntPtr featureLevels, uint featureLevelCount, uint sdkVersion,
@@ -287,14 +313,21 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
 
             uint flags = ReadAdapterFlags(adapter);
             bool isSoftware = (flags & DxgiAdapterFlagSoftware) != 0;
-            bool isVirtual = !isSoftware && VirtualScreenMatcher.IsVirtual(string.Empty, desc.Description);
+            ulong luid = PackLuid(desc.AdapterLuid);
+
+            // 物理/虚拟取证：只认 LUID ↔ 设备接口路径（GET_ADAPTER_NAME）。
+            // 以前是 `VirtualScreenMatcher.IsVirtual("", desc.Description)` —— 按名字判，
+            // 而 MuMu / GameViewer 的 IddCx 虚拟屏直接冒用 5070 的 Description，
+            // 于是 1 块物理卡被枚举成 3 块"物理 5070"。描述/显存从此只做日志，不做判据。
+            var identity = _identityProbe.Query(luid);
+            var (role, isVirtual, roleSoftware) = AdapterIdentityClassifier.Classify(identity, desc.VendorId, isSoftware);
+            isSoftware |= roleSoftware;
 
             var vendor = VendorMap.FromVendorId(desc.VendorId);
-            var role = ClassifyRole(isSoftware, isVirtual, vendor);
 
             return new AdapterInfo
             {
-                Luid = PackLuid(desc.AdapterLuid),
+                Luid = luid,
                 Vendor = vendor,
                 VendorId = desc.VendorId,
                 DedicatedVideoMemoryBytes = desc.DedicatedVideoMemory.ToUInt64(),
@@ -302,6 +335,9 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
                 IsVirtualDisplay = isVirtual,
                 Role = role,
                 Description = desc.Description ?? string.Empty,
+                DevicePath = identity.DevicePath,
+                IdentitySource = identity.Source,
+                Identity = identity.Kind,
             };
         }
         finally
@@ -337,13 +373,6 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
         {
             Marshal.Release(adapter1);
         }
-    }
-
-    private static AdapterRole ClassifyRole(bool isSoftware, bool isVirtual, VendorCategory vendor)
-    {
-        if (isSoftware) return AdapterRole.Software;
-        if (isVirtual) return AdapterRole.Virtual;
-        return vendor == VendorCategory.Intel ? AdapterRole.PhysicalIntegrated : AdapterRole.PhysicalDiscrete;
     }
 
     private List<(IntPtr Output, string DeviceName)> EnumerateOutputs(IntPtr adapter)
@@ -517,12 +546,349 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
             }
         }
 
+        // 机器级占用单独取：DXGI 那条只给 per-process 用量，替不了"整机还剩多少"。
+        ProbeMachineVram(target?.Luid, target?.DedicatedVideoMemoryBytes ?? 0, target?.Vendor == VendorCategory.Nvidia,
+            out ulong machineUsed, out ulong machineTotal, out string machineSource);
+
         return new VideoMemoryInfo
         {
             BudgetBytes = budget,
-            CurrentUsageBytes = current,
+            ProcessUsageBytes = current,
             AvailableForReservationBytes = available,
+            MachineUsedBytes = machineUsed,
+            MachineTotalBytes = machineTotal,
+            MachineUsageSource = machineSource,
         };
+    }
+
+    /// <summary>
+    /// 机器级显存占用。DXGI `CurrentUsage` 是 per-process 语义（2026-12-15 实测：整机已用 ~9GB 时读 0.00MB），
+    /// 拿它算占用比永远接近 0，`HAGS + vram&gt;0.85 → high` 在真机上是死代码。这里分两级取真值：
+    /// <list type="number">
+    /// <item><b>NVML 单卡</b>（快，冷启动也只多几毫秒）：整机恰好 1 块 NVIDIA GPU 且主屏归属就是 NVIDIA 卡时，
+    ///   device#0 就是这块卡，不存在"对错卡"的风险；口径与 nvidia-smi 一致。</item>
+    /// <item><b>PDH</b> `\GPU Adapter Memory(*)\Dedicated Usage`（按 LUID 精确）：实例名本身就是
+    ///   `luid_0x{High}_0x{Low}_phys_0`。代价是首次要拉起 GPU 性能计数器提供程序（本机实测 ~1.6s），
+    ///   所以只在上一级给不出确定值时兜底，绝不放在建流路径上。</item>
+    /// </list>
+    /// 两级都拿不到就如实返回不可读，下游跳过水位判断。
+    /// </summary>
+    private void ProbeMachineVram(ulong? targetLuid, ulong dxgiDedicatedBytes, bool ownerIsNvidia,
+        out ulong used, out ulong total, out string source)
+    {
+        used = total = 0;
+        source = "不可读:未请求";
+
+        if (targetLuid is not ulong luid)
+        {
+            source = "不可读:归属适配器未知";
+            return;
+        }
+
+        if (ownerIsNvidia)
+        {
+            ProbeNvmlMachineVram(out used, out total, out source);
+            if (used > 0 && total > 0) return;
+        }
+
+        // 走到这里说明主屏归属不是 NVIDIA（或 NVML 单卡判定不成立）→ 按 LUID 用 PDH 精确取。
+        ProbePdhDedicatedUsage(luid, out used, out string pdhSource);
+        if (used == 0)
+        {
+            source = pdhSource;
+            used = 0;
+            return;
+        }
+
+        ProbeNvmlTotal(out total, out string totalSource);
+        if (total == 0)
+        {
+            total = dxgiDedicatedBytes;
+            totalSource = total > 0 ? "DXGI DedicatedVideoMemory(总量)" : totalSource;
+        }
+
+        if (total == 0)
+        {
+            source = $"不可读:有占用 {used / (1024.0 * 1024.0):F0}MB 但拿不到总量（{totalSource}）";
+            used = 0;
+            return;
+        }
+
+        source = $"{pdhSource}+{totalSource}";
+    }
+
+    /// <summary>NVML 单卡口径的机器级占用：只有整机恰好 1 块 NVIDIA GPU 时才用（不会拿错卡）。</summary>
+    private void ProbeNvmlMachineVram(out ulong used, out ulong total, out string source)
+    {
+        used = total = 0;
+        source = "不可读:NVML 单卡未取到";
+        IntPtr nvml = IntPtr.Zero;
+        try
+        {
+            nvml = LoadLibrary("nvml.dll");
+            if (nvml == IntPtr.Zero)
+            {
+                source = "不可读:nvml.dll 缺失";
+                return;
+            }
+
+            var init = GetDelegate<NvmlInitDelegate>(nvml, "nvmlInit_v2") ?? GetDelegate<NvmlInitDelegate>(nvml, "nvmlInit");
+            var getCount = GetDelegate<NvmlDeviceGetCountDelegate>(nvml, "nvmlDeviceGetCount_v2")
+                           ?? GetDelegate<NvmlDeviceGetCountDelegate>(nvml, "nvmlDeviceGetCount");
+            var getHandle = GetDelegate<NvmlDeviceGetHandleByIndexDelegate>(nvml, "nvmlDeviceGetHandleByIndex_v2")
+                            ?? GetDelegate<NvmlDeviceGetHandleByIndexDelegate>(nvml, "nvmlDeviceGetHandleByIndex");
+            var memV2 = GetDelegate<NvmlDeviceGetMemoryInfoV2Delegate>(nvml, "nvmlDeviceGetMemoryInfo_v2");
+            var memV1 = GetDelegate<NvmlDeviceGetMemoryInfoDelegate>(nvml, "nvmlDeviceGetMemoryInfo");
+
+            if (init == null || getCount == null || getHandle == null || (memV2 == null && memV1 == null))
+            {
+                source = "不可读:NVML 符号缺失";
+                return;
+            }
+
+            if (init() != 0)
+            {
+                source = "不可读:nvmlInit 失败";
+                return;
+            }
+
+            if (getCount(out uint count) != 0 || count == 0)
+            {
+                source = "不可读:无 NVML 设备";
+                return;
+            }
+
+            if (count > 1)
+            {
+                // Windows 的 nvml.dll 不导出 nvmlDeviceGetLuid（本机实测 0x0），多卡时无法按 LUID 对齐 → 不猜。
+                source = $"不可读:{count} 块 NVIDIA GPU 且无 nvmlDeviceGetLuid，无法按 LUID 对齐";
+                return;
+            }
+
+            if (getHandle(0, out IntPtr handle) != 0)
+            {
+                source = "不可读:nvmlDeviceGetHandleByIndex 失败";
+                return;
+            }
+
+            ReadNvmlMemory(memV2, memV1, handle, out used, out total, out source);
+        }
+        catch (Exception ex)
+        {
+            source = $"不可读:NVML {ex.GetType().Name}";
+        }
+        finally
+        {
+            if (nvml != IntPtr.Zero) FreeLibrary(nvml);
+        }
+    }
+
+    private static void ReadNvmlMemory(NvmlDeviceGetMemoryInfoV2Delegate? memV2, NvmlDeviceGetMemoryInfoDelegate? memV1,
+        IntPtr handle, out ulong used, out ulong total, out string source)
+    {
+        used = total = 0;
+        IntPtr block = Marshal.AllocHGlobal(48);
+        try
+        {
+            for (int z = 0; z < 48; z++) Marshal.WriteByte(block, z, 0);
+            if (memV2 != null && memV2(handle, block) == 0)
+            {
+                total = (ulong)Marshal.ReadInt64(block, 0);   // total
+                used = (ulong)Marshal.ReadInt64(block, 24);   // reserved(8) + free(16) + used(24)
+                source = "NVML 机器级(单卡)";
+            }
+            else if (memV1 != null && memV1(handle, block) == 0)
+            {
+                total = (ulong)Marshal.ReadInt64(block, 0);   // total
+                used = (ulong)Marshal.ReadInt64(block, 16);   // free(8) + used(16)
+                source = "NVML 机器级(单卡,legacy)";
+            }
+            else
+            {
+                source = "不可读:nvmlDeviceGetMemoryInfo 失败";
+            }
+
+            if (total == 0 || used == 0) used = total = 0;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(block);
+        }
+    }
+
+    /// <summary>PDH 读该 LUID 的机器级 Dedicated Usage（所有进程合计）。</summary>
+    private static void ProbePdhDedicatedUsage(ulong luid, out ulong used, out string source)
+    {
+        used = 0;
+        source = "不可读:PDH 未取到";
+        IntPtr query = IntPtr.Zero;
+        try
+        {
+            if (PdhOpenQueryW(null, UIntPtr.Zero, out query) != 0)
+            {
+                source = "不可读:PdhOpenQuery 失败";
+                return;
+            }
+
+            // 英文计数器路径：中文系统上本地化名字会变，PdhAddEnglishCounterW 才是稳定入口。
+            if (PdhAddEnglishCounterW(query, @"\GPU Adapter Memory(*)\Dedicated Usage", UIntPtr.Zero, out IntPtr counter) != 0)
+            {
+                source = "不可读:PDH 无 GPU Adapter Memory 计数器";
+                return;
+            }
+
+            if (PdhCollectQueryData(query) != 0)
+            {
+                source = "不可读:PdhCollectQueryData 失败";
+                return;
+            }
+
+            uint size = 0, count = 0;
+            uint rc = PdhGetFormattedCounterArrayW(counter, PdhFmtLarge, ref size, out count, IntPtr.Zero);
+            if (rc != PdhMoreData || size == 0)
+            {
+                source = $"不可读:PdhGetFormattedCounterArray 失败 rc=0x{rc:X}";
+                return;
+            }
+
+            IntPtr buffer = Marshal.AllocHGlobal((int)size);
+            try
+            {
+                rc = PdhGetFormattedCounterArrayW(counter, PdhFmtLarge, ref size, out count, buffer);
+                if (rc != 0)
+                {
+                    source = $"不可读:PdhGetFormattedCounterArray 二次失败 rc=0x{rc:X}";
+                    return;
+                }
+
+                // PDH 实例名形如 luid_0x00000000_0x00017a7c_phys_0（十六进制小写）。
+                string want = $"luid_0x{(uint)(luid >> 32):X8}_0x{(uint)(luid & 0xFFFFFFFF):X8}";
+                ulong sum = 0;
+                int hits = 0;
+                int stride = Marshal.SizeOf<PdhCounterValueItem>();
+
+                for (uint i = 0; i < count; i++)
+                {
+                    IntPtr item = buffer + (int)i * stride;
+                    var entry = Marshal.PtrToStructure<PdhCounterValueItem>(item);
+                    string name = entry.Name == IntPtr.Zero ? string.Empty : (Marshal.PtrToStringUni(entry.Name) ?? string.Empty);
+                    if (name.IndexOf(want, StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                    long value = Marshal.ReadInt64(item, IntPtr.Size + 8);
+                    if (value < 0) continue;
+                    sum += (ulong)value;
+                    hits++;
+                }
+
+                if (hits == 0)
+                {
+                    source = $"不可读:PDH 实例里没有 {want}";
+                    return;
+                }
+
+                used = sum;
+                source = $"PDH:GPU Adapter Memory/Dedicated Usage({hits} 段合计)";
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+        catch (Exception ex)
+        {
+            source = $"不可读:PDH {ex.GetType().Name}";
+        }
+        finally
+        {
+            if (query != IntPtr.Zero) PdhCloseQuery(query);
+        }
+    }
+
+    /// <summary>NVML 取该机 NVIDIA GPU 的总显存；只有"整机恰好 1 块 NVIDIA GPU"时才可信。</summary>
+    private void ProbeNvmlTotal(out ulong total, out string source)
+    {
+        total = 0;
+        source = "不可读:NVML 总量未取到";
+        IntPtr nvml = IntPtr.Zero;
+        try
+        {
+            nvml = LoadLibrary("nvml.dll");
+            if (nvml == IntPtr.Zero)
+            {
+                source = "不可读:nvml.dll 缺失";
+                return;
+            }
+
+            var init = GetDelegate<NvmlInitDelegate>(nvml, "nvmlInit_v2") ?? GetDelegate<NvmlInitDelegate>(nvml, "nvmlInit");
+            var getCount = GetDelegate<NvmlDeviceGetCountDelegate>(nvml, "nvmlDeviceGetCount_v2")
+                           ?? GetDelegate<NvmlDeviceGetCountDelegate>(nvml, "nvmlDeviceGetCount");
+            var getHandle = GetDelegate<NvmlDeviceGetHandleByIndexDelegate>(nvml, "nvmlDeviceGetHandleByIndex_v2")
+                            ?? GetDelegate<NvmlDeviceGetHandleByIndexDelegate>(nvml, "nvmlDeviceGetHandleByIndex");
+            var memV2 = GetDelegate<NvmlDeviceGetMemoryInfoV2Delegate>(nvml, "nvmlDeviceGetMemoryInfo_v2");
+            var memV1 = GetDelegate<NvmlDeviceGetMemoryInfoDelegate>(nvml, "nvmlDeviceGetMemoryInfo");
+
+            if (init == null || getCount == null || getHandle == null || (memV2 == null && memV1 == null))
+            {
+                source = "不可读:NVML 符号缺失";
+                return;
+            }
+
+            if (init() != 0)
+            {
+                source = "不可读:nvmlInit 失败";
+                return;
+            }
+
+            if (getCount(out uint count) != 0 || count == 0)
+            {
+                source = "不可读:无 NVML 设备";
+                return;
+            }
+
+            if (count > 1)
+            {
+                source = $"不可读:{count} 块 NVIDIA GPU 且 Windows NVML 无 nvmlDeviceGetLuid，无法按 LUID 对齐总量";
+                return;
+            }
+
+            if (getHandle(0, out IntPtr handle) != 0)
+            {
+                source = "不可读:nvmlDeviceGetHandleByIndex 失败";
+                return;
+            }
+
+            IntPtr block = Marshal.AllocHGlobal(48);
+            try
+            {
+                for (int z = 0; z < 48; z++) Marshal.WriteByte(block, z, 0);
+                if (memV2 != null && memV2(handle, block) == 0)
+                {
+                    total = (ulong)Marshal.ReadInt64(block, 0);
+                    source = "NVML 总量(单卡)";
+                }
+                else if (memV1 != null && memV1(handle, block) == 0)
+                {
+                    total = (ulong)Marshal.ReadInt64(block, 0);
+                    source = "NVML 总量(单卡,legacy)";
+                }
+                else
+                {
+                    source = "不可读:nvmlDeviceGetMemoryInfo 失败";
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(block);
+            }
+        }
+        catch (Exception ex)
+        {
+            source = $"不可读:NVML {ex.GetType().Name}";
+        }
+        finally
+        {
+            if (nvml != IntPtr.Zero) FreeLibrary(nvml);
+        }
     }
 
     private static ulong ReadLuid(IntPtr adapter)
@@ -838,4 +1204,12 @@ public sealed class DxgiEnvironmentProbe : IEnvironmentProbe
     private delegate int NvmlDeviceGetTemperatureDelegate(IntPtr handle, uint sensor, out uint tempC);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int NvmlDeviceGetThrottleDelegate(IntPtr handle, out ulong mask);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int NvmlDeviceGetCountDelegate(out uint count);
+    /// <summary>nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t, nvmlMemory_v2_t*)：total/reserved/free/used 四个 ull。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int NvmlDeviceGetMemoryInfoV2Delegate(IntPtr handle, IntPtr info);
+    /// <summary>nvmlDeviceGetMemoryInfo(nvmlDevice_t, nvmlMemory_t*)：total/free/used 三个 ull。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int NvmlDeviceGetMemoryInfoDelegate(IntPtr handle, IntPtr info);
 }

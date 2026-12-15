@@ -169,7 +169,7 @@ public static class EnvWiringTests
             Adapters = { Adapter(9, VendorCategory.Amd, AdapterRole.PhysicalDiscrete, 6 * GiB) },
             DisplayOwnerAdapterIndex = 0,
             EncoderBackends = { EncoderKind.Amf, EncoderKind.Software },
-            Vram = new VideoMemoryInfo { BudgetBytes = 6 * GiB, CurrentUsageBytes = 2 * GiB },
+            Vram = new VideoMemoryInfo { BudgetBytes = 6 * GiB, MachineUsedBytes = 2 * GiB, MachineTotalBytes = 6 * GiB, MachineUsageSource = "NVML(夹具)" },
         };
         var wireK = new EnvAdaptation(new CountingProbe(amdOnly), new EnvSwitches());
         var dK = wireK.EnsureDecision();
@@ -224,8 +224,8 @@ public static class EnvWiringTests
         var dL = wireL.EnsureDecision();
         Check("⑬ 分类不被「提示」改写（仍是原样计数）", dL.Env!.Adapters.Count(a => a.Role == AdapterRole.PhysicalDiscrete) == 3);
         Check("⑬ 主屏归属仍是 0 → 独显 DDA", dL.Plan?.Capture == CapturePath.DdaGrabLuidLocked, dL.Plan?.Capture.ToString());
-        Check("⑬ 自证链出现「冒充主机显卡」提示",
-            dL.Chain.Any(l => l.Contains("冒充主机显卡", StringComparison.Ordinal)));
+        Check("⑬ 自证链出现「冒用同一套」提示",
+            dL.Chain.Any(l => l.Contains("冒用同一套", StringComparison.Ordinal)));
 
         // ───────────── ⑭ 成功探测但判 gdi 采集 ≠ 兜底 ─────────────
         Console.WriteLine("EnvWiring ⑭ 成功探测 + gdi 采集不算兜底");
@@ -265,6 +265,145 @@ public static class EnvWiringTests
         Check("⑮ 候选表确实没有 mf（决策不能凭空造编码器）",
             !new[] { "h264_mf", "hevc_mf" }.Any(m => legacyN.Contains(m)));
 
+        // ───────────── ⑯ 缺陷①：显存占用必须机器级，DXGI per-process 读数为 0 不许让保护失效 ─────────────
+        Console.WriteLine("EnvWiring ⑯ 机器级显存读到 → high 保护真正生效");
+        var vramHigh = new EncodeEnvironment
+        {
+            Adapters = { Adapter(41, VendorCategory.Nvidia, AdapterRole.PhysicalDiscrete, 12 * GiB) },
+            DisplayOwnerAdapterIndex = 0,
+            EncoderBackends = { EncoderKind.Nvenc, EncoderKind.Software },
+            // 真机形态（2026-12-15 LAN 实测）：DXGI CurrentUsage=0，NVML 机器级 10.5/12GB
+            Vram = new VideoMemoryInfo
+            {
+                BudgetBytes = 8 * GiB,
+                ProcessUsageBytes = 0,
+                MachineUsedBytes = 10_752UL * 1024 * 1024, // 10.5GB
+                MachineTotalBytes = 12 * GiB,
+                MachineUsageSource = "NVML:LUID匹配(nvmlDeviceGetMemoryInfo_v2)",
+            },
+            Hags = true,
+        };
+        var pVramHigh = new EncodingPlanBuilder().Build(vramHigh);
+        Check("⑯ 机器级 0.875 > 0.85 且 HAGS → high（本进程用量为 0 不再拖死保护）",
+            pVramHigh.Priority == PriorityClass.High, pVramHigh.Priority.ToString());
+        Check("⑯ 理由里同时写出机器级占用比与来源",
+            pVramHigh.ReasonSteps.Any(r => r.Contains("0.88", StringComparison.Ordinal)
+                                            && r.Contains("NVML", StringComparison.Ordinal)),
+            string.Join(" / ", pVramHigh.ReasonSteps));
+        Check("⑯ 决策摘要标 high", pVramHigh.DecisionSummary.Contains("high", StringComparison.Ordinal),
+            pVramHigh.DecisionSummary);
+
+        Console.WriteLine("EnvWiring ⑰ 机器级显存读不到 → 跳过水位判断，不猜");
+        var vramUnknown = new EncodeEnvironment
+        {
+            Adapters = { Adapter(42, VendorCategory.Nvidia, AdapterRole.PhysicalDiscrete, 12 * GiB) },
+            DisplayOwnerAdapterIndex = 0,
+            EncoderBackends = { EncoderKind.Nvenc, EncoderKind.Software },
+            Vram = new VideoMemoryInfo
+            {
+                BudgetBytes = 8 * GiB,
+                ProcessUsageBytes = 0,
+                MachineUsageSource = "不可读:nvml.dll 缺失",
+            },
+            Hags = true,
+        };
+        var pVramUnknown = new EncodingPlanBuilder().Build(vramUnknown);
+        Check("⑰ 不可读 → realtime（不把 0 当占用比，也不臆测 high）",
+            pVramUnknown.Priority == PriorityClass.Realtime, pVramUnknown.Priority.ToString());
+        Check("⑰ 理由写明「不可读」并带原因",
+            pVramUnknown.ReasonSteps.Any(r => r.Contains("不可读", StringComparison.Ordinal)
+                                               && r.Contains("nvml.dll", StringComparison.Ordinal)),
+            string.Join(" / ", pVramUnknown.ReasonSteps));
+        Check("⑰ 决策摘要标「未判水位」",
+            pVramUnknown.DecisionSummary.Contains("未判水位", StringComparison.Ordinal), pVramUnknown.DecisionSummary);
+
+        // ───────────── ⑱ 缺陷②：物理/虚拟只认 LUID→设备路径，Description/显存不得参与 ─────────────
+        Console.WriteLine("EnvWiring ⑱ LUID 取证判物理/虚拟");
+        var idRoot = AdapterIdentityClassifier.Parse(
+            @"\\?\ROOT#DISPLAY#0000#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}", AdapterIdentity.AdapterNameSource);
+        var idPciNv = AdapterIdentityClassifier.Parse(
+            @"\\?\PCI#VEN_10DE&DEV_2F04&SUBSYS_88C81043&REV_A1#4&2b8c9d1&0&0008#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+            AdapterIdentity.AdapterNameSource);
+        var idPciIntel = AdapterIdentityClassifier.Parse(
+            @"\\?\PCI#VEN_8086&DEV_46A6&SUBSYS_00000000&REV_0C#3&11583659&0&10#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
+            AdapterIdentity.AdapterNameSource);
+        var idNone = AdapterIdentityClassifier.Parse(string.Empty, "不可读:GET_ADAPTER_NAME hr=0x80070005");
+
+        Check("⑱ ROOT# → 根枚举设备", idRoot.Kind == AdapterIdentityKind.RootEnumerated, idRoot.Kind.ToString());
+        Check("⑱ PCI# → PCI 设备且解析出 VEN_10DE",
+            idPciNv.Kind == AdapterIdentityKind.PciDevice && idPciNv.PciVendorId == 0x10DE,
+            $"{idPciNv.Kind}/{idPciNv.PciVendorId:X}");
+
+        var (rootRole, rootVirtual, rootSoft) = AdapterIdentityClassifier.Classify(idRoot, VendorMap.Nvidia, false);
+        Check("⑱ 根枚举 + 冒充 5070 的厂商/描述 → 仍判 Virtual（名字不参与判定）",
+            rootRole == AdapterRole.Virtual && rootVirtual && !rootSoft, $"{rootRole}/{rootVirtual}/{rootSoft}");
+        var (nvRole, _, nvSoft) = AdapterIdentityClassifier.Classify(idPciNv, VendorMap.Nvidia, false);
+        Check("⑱ PCI + NVIDIA → 物理独显", nvRole == AdapterRole.PhysicalDiscrete && !nvSoft, nvRole.ToString());
+        var (intelRole, _, _) = AdapterIdentityClassifier.Classify(idPciIntel, VendorMap.Intel, false);
+        Check("⑱ PCI + Intel → 物理核显", intelRole == AdapterRole.PhysicalIntegrated, intelRole.ToString());
+        var (swRole, _, swSoft) = AdapterIdentityClassifier.Classify(
+            AdapterIdentityClassifier.Parse(@"\\?\ROOT#BASICRENDER#0000#{x}", AdapterIdentity.AdapterNameSource),
+            0x1414, dxgiSoftwareFlag: true);
+        Check("⑱ DXGI SOFTWARE 标记 → 软件适配器", swRole == AdapterRole.Software && swSoft, swRole.ToString());
+        Check("⑱ 无取证 → Unknown 且来源写明不可读（不是默认物理就假装判过）",
+            idNone.Kind == AdapterIdentityKind.Unknown && idNone.Source.StartsWith("不可读", StringComparison.Ordinal),
+            idNone.Source);
+
+        Console.WriteLine("EnvWiring ⑱b 1 块物理 + 2 块冒名虚拟屏 → 物理计数回到 1");
+        var dedup = new EncodeEnvironment
+        {
+            Adapters =
+            {
+                AdapterEx(51, VendorCategory.Nvidia, AdapterRole.PhysicalDiscrete, 12 * GiB,
+                    "NVIDIA GeForce RTX 5070", idPciNv),
+                AdapterEx(52, VendorCategory.Nvidia, AdapterRole.Virtual, 12 * GiB,
+                    "NVIDIA GeForce RTX 5070", idRoot),
+                AdapterEx(53, VendorCategory.Nvidia, AdapterRole.Virtual, 12 * GiB,
+                    "NVIDIA GeForce RTX 5070", AdapterIdentityClassifier.Parse(
+                        @"\\?\ROOT#DISPLAY#0001#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}", AdapterIdentity.AdapterNameSource)),
+            },
+            DisplayOwnerAdapterIndex = 0,
+            EncoderBackends = { EncoderKind.Nvenc, EncoderKind.Software },
+            Vram = new VideoMemoryInfo { MachineUsedBytes = 3 * GiB, MachineTotalBytes = 12 * GiB, MachineUsageSource = "NVML(夹具)" },
+        };
+        Check("⑱b 物理适配器只算 1 块（描述与显存完全一样也不影响）",
+            dedup.Adapters.Count(a => a.Role is AdapterRole.PhysicalDiscrete or AdapterRole.PhysicalIntegrated) == 1,
+            dedup.Adapters.Count(a => a.Role is AdapterRole.PhysicalDiscrete or AdapterRole.PhysicalIntegrated).ToString());
+        Check("⑱b 两块冒名屏被判 Virtual", dedup.Adapters.Count(a => a.Role == AdapterRole.Virtual) == 2);
+        var pDedup = new EncodingPlanBuilder().Build(dedup);
+        Check("⑱b 采集路径从「3 块物理→按 LUID 锁 DDA」回到「单卡同卡直采」",
+            pDedup.Capture == CapturePath.SameCardDirect, pDedup.Capture.ToString());
+        Check("⑱b 重复提示仍照实记账（2 块与首块一致）", EnvAdaptation.CountDuplicateAdapters(dedup) == 2,
+            EnvAdaptation.CountDuplicateAdapters(dedup).ToString());
+
+        // ───────────── ⑲ 缺陷③：启动预取 + 建流读缓存，未就绪零等待兜底 ─────────────
+        Console.WriteLine("EnvWiring ⑲ 预取未就绪 → 建流零等待兜底");
+        var prefetchProbe = new CountingProbe(SingleNv());
+        var wireP = new EnvAdaptation(prefetchProbe, new EnvSwitches());
+        var swP = Stopwatch.StartNew();
+        var pending = wireP.TryGetDecision();
+        swP.Stop();
+        Check("⑲ 未就绪决策 50ms 内返回（零等待）", swP.ElapsedMilliseconds < 50, $"{swP.ElapsedMilliseconds}ms");
+        Check("⑲ 未就绪时一次都没探", prefetchProbe.Calls == 0, $"实际 {prefetchProbe.Calls}");
+        Check("⑲ 未就绪标记置位、不出计划、不改链路",
+            pending.PrefetchPending && pending.Plan == null && !pending.Applied);
+        Check("⑲ 自证串写明预取未就绪", pending.ChainSummary.Contains("预取未就绪", StringComparison.Ordinal),
+            pending.ChainSummary);
+        Check("⑲ 未就绪时候选顺序原样", SameOrder(wireP.ShapeOrder(Legacy(), hevc: false), Legacy()));
+
+        wireP.StartPrefetch();
+        bool prefetched = wireP.WaitPrefetch(3000);
+        var ready = wireP.TryGetDecision();
+        Check("⑲ 预取在 3s 内完成", prefetched);
+        Check("⑲ 预取只探一次", prefetchProbe.Calls == 1, $"实际 {prefetchProbe.Calls}");
+        Check("⑲ 缓存命中后拿到真计划",
+            !ready.PrefetchPending && ready.Plan?.Encoder == EncoderKind.Nvenc, $"{ready.PrefetchPending}/{ready.Plan?.Encoder}");
+        Check("⑲ 缓存命中后按计划前置 NVENC",
+            wireP.ShapeOrder(new[] { "libx264", "h264_nvenc" }, hevc: false)[0] == "h264_nvenc");
+        wireP.StartPrefetch();
+        wireP.WaitPrefetch(500);
+        Check("⑲ 重复 StartPrefetch 幂等（不重复探测）", prefetchProbe.Calls == 1, $"实际 {prefetchProbe.Calls}");
+
         return failed;
     }
 
@@ -280,7 +419,7 @@ public static class EnvWiringTests
         Adapters = { Adapter(1, VendorCategory.Nvidia, AdapterRole.PhysicalDiscrete, 8 * GiB) },
         DisplayOwnerAdapterIndex = 0,
         EncoderBackends = { EncoderKind.Nvenc, EncoderKind.Software },
-        Vram = new VideoMemoryInfo { BudgetBytes = 8 * GiB, CurrentUsageBytes = 3 * GiB },
+        Vram = new VideoMemoryInfo { BudgetBytes = 8 * GiB, MachineUsedBytes = 3 * GiB, MachineTotalBytes = 8 * GiB, MachineUsageSource = "NVML(夹具)" },
         Hags = true,
     };
 
@@ -298,6 +437,29 @@ public static class EnvWiringTests
         DedicatedVideoMemoryBytes = vram,
         Role = role,
         Description = "probe",
+    };
+
+    /// <summary>带 LUID 取证原文的适配器夹具（缺陷② 用：描述与显存可伪造，取证不可伪造）。</summary>
+    private static AdapterInfo AdapterEx(ulong luid, VendorCategory vendor, AdapterRole role, ulong vram,
+        string description, AdapterIdentity identity) => new()
+    {
+        Luid = luid,
+        Vendor = vendor,
+        VendorId = vendor switch
+        {
+            VendorCategory.Nvidia => VendorMap.Nvidia,
+            VendorCategory.Amd => VendorMap.Amd,
+            VendorCategory.Intel => VendorMap.Intel,
+            _ => 0,
+        },
+        DedicatedVideoMemoryBytes = vram,
+        Role = role,
+        IsVirtualDisplay = role == AdapterRole.Virtual,
+        IsSoftwareAdapter = role == AdapterRole.Software,
+        Description = description,
+        DevicePath = identity.DevicePath,
+        IdentitySource = identity.Source,
+        Identity = identity.Kind,
     };
 
     private sealed class CountingProbe : IEnvironmentProbe

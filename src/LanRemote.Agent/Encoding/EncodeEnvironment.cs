@@ -41,7 +41,9 @@ public enum EncoderKind
     Software,
 }
 
-/// <summary>一块 DXGI 适配器的探测结果（纯数据，无行为、无 IO）。</summary>
+/// <summary>
+/// 一块 DXGI 适配器的探测结果（纯数据，无行为、无 IO）。
+/// </summary>
 public sealed class AdapterInfo
 {
     /// <summary>LUID（LowPart 与 HighPart 打包为 ulong），DDA 锁适配器只认它。</summary>
@@ -67,13 +69,57 @@ public sealed class AdapterInfo
 
     /// <summary>适配器描述（仅诊断/日志用途，禁止拿来推断厂商或选路径）。</summary>
     public string Description { get; init; } = string.Empty;
+
+    /// <summary>
+    /// 身份取证原文：`DisplayConfigGetDeviceInfo(GET_ADAPTER_NAME)` 按 LUID 查到的设备接口路径，
+    /// 例如 `\\?\PCI#VEN_10DE&amp;DEV_2F04…` 或 `\\?\ROOT#DISPLAY#0000#…`。只做取证/日志。
+    /// </summary>
+    public string DevicePath { get; init; } = string.Empty;
+
+    /// <summary>身份取证来源（`QDC:GET_ADAPTER_NAME` / `不可读`），用来区分"判出来了"和"没证据"。</summary>
+    public string IdentitySource { get; init; } = AdapterIdentity.UnknownSource;
+
+    /// <summary>身份类别（由设备路径判定；<see cref="AdapterIdentityKind.Unknown"/> = 没有证据）。</summary>
+    public AdapterIdentityKind Identity { get; init; }
 }
 
-/// <summary>IDXGIAdapter3::QueryVideoMemoryInfo 的结果。</summary>
+/// <summary>
+/// IDXGIAdapter3::QueryVideoMemoryInfo 的结果 + 机器级显存占用。
+///
+/// 这里必须分清两个完全不同的量（2026-12-15 真机取证结论）：
+/// <list type="bullet">
+/// <item><see cref="ProcessUsageBytes"/> = DXGI `CurrentUsage`，语义是**本进程**占用了多少显存。
+///   被控端进程不建 D3D 设备时它恒为 0；分配 512MB 后才跳到 7.36MB（实测）。所以拿它算
+///   "整机显存占用比"永远是 0，那条 `HAGS 开 + vram&gt;0.85 → high` 保护等于死代码。</item>
+/// <item><see cref="MachineUsedBytes"/>/<see cref="MachineTotalBytes"/> = 机器级占用，来自 NVML
+///   （按 LUID 对齐到同一块卡），这才是"整机还剩多少显存"的真值。</item>
+/// </list>
+/// 机器级读不到时 <see cref="MachineUsageReadable"/> 为 false，决策层必须跳过显存水位判断、不猜。
+/// </summary>
 public sealed class VideoMemoryInfo
 {
+    /// <summary>DXGI 给本进程的本地段预算（Budget）。</summary>
     public ulong BudgetBytes { get; init; }
-    public ulong CurrentUsageBytes { get; init; }
+
+    /// <summary>本进程占用的本地显存（DXGI CurrentUsage，per-process）。</summary>
+    public ulong ProcessUsageBytes { get; init; }
+
+    /// <summary>机器级已用显存（NVML；不可读为 0）。</summary>
+    public ulong MachineUsedBytes { get; init; }
+
+    /// <summary>机器级显存总量（NVML；不可读为 0）。</summary>
+    public ulong MachineTotalBytes { get; init; }
+
+    /// <summary>机器级占用的来源说明（`NVML:LUID匹配` / `不可读:原因`），写进自证链。</summary>
+    public string MachineUsageSource { get; init; } = "不可读";
+
+    /// <summary>机器级占用量是否可信（true 才能拿来判水位）。</summary>
+    public bool MachineUsageReadable => MachineTotalBytes > 0 && MachineUsedBytes > 0;
+
+    /// <summary>机器级占用比 0..1；不可读为 null（下游必须跳过判断，不许当成 0）。</summary>
+    public double? MachineUsageRatio =>
+        MachineTotalBytes == 0 ? null : (double)MachineUsedBytes / MachineTotalBytes;
+
     public ulong AvailableForReservationBytes { get; init; }
 }
 

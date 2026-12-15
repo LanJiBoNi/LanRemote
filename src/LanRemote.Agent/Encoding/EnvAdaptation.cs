@@ -150,6 +150,12 @@ public sealed class EnvDecision
     /// </summary>
     public bool PlanBackendUnavailable { get; set; }
 
+    /// <summary>
+    /// 这份决策是"预取还没就绪"的兜底占位（<see cref="ProbeRan"/>=false、<see cref="Plan"/>=null）。
+    /// 建流路径拿到它就该一眼知道：本次没探、没改顺序，等下一轮预取完成后才可能有计划。
+    /// </summary>
+    public bool PrefetchPending { get; set; }
+
     /// <summary>①②③ 决策链（逐行，日志与诊断文件里原样输出）。</summary>
     public List<string> Chain { get; init; } = new();
 
@@ -179,7 +185,11 @@ public sealed class EnvAdaptation
     private readonly EncodingPlanBuilder _builder = new();
     private readonly object _gate = new();
     private EnvDecision? _decision;
+    private EnvDecision? _notReady;
     private bool _rolledBack;
+    // 预取状态：_prefetchStarted 防重复起线程，_prefetchCompleted 供诊断/单测确认预取已收尾。
+    private bool _prefetchStarted;
+    private bool _prefetchCompleted;
 
     public EnvAdaptation(IEnvironmentProbe probe, EnvSwitches? switches = null)
     {
@@ -218,6 +228,98 @@ public sealed class EnvAdaptation
                 return _decision;
             }
         }
+    }
+
+    /// <summary>
+    /// 进程启动时**后台预取**一次环境决策，建流时只读缓存。
+    ///
+    /// 缺陷背景（2026-12-15 真机）：首次探测 391ms，而它原来是在"按下连接、正在起流"那一刻同步跑的，
+    /// 于是建流平白多等 0.4 秒。现在把这次探测搬到进程启动后立即开始的独立后台线程上，
+    /// 与控制端连不连进来无关；建流路径上只做一次锁内字段读取（微秒级）。
+    /// 重复调用是幂等的：已经预取过就什么都不做。
+    /// </summary>
+    public void StartPrefetch()
+    {
+        lock (_gate)
+        {
+            if (_prefetchStarted) return;
+            _prefetchStarted = true;
+        }
+
+        var thread = new Thread(() =>
+        {
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                var decision = EnsureDecision();
+                sw.Stop();
+                Log.Info($"[环境] 预取完成：{decision.ChainSummary} · 预取耗时 {sw.ElapsedMilliseconds}ms"
+                         + $"（建流路径不再等探测）");
+            }
+            catch (Exception ex)
+            {
+                // 预取失败不是故障：建流时会拿到"未就绪"决策并走原链路兜底。
+                Log.Warn($"[环境] 预取异常（建流时按未就绪兜底）：{ex.GetType().Name}：{ex.Message}");
+            }
+            finally
+            {
+                Volatile.Write(ref _prefetchCompleted, true);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "env-prefetch",
+            // 探测不如 UI 重要，也不如被控端主业务重要：后台预取降优先级，别和起流抢 CPU。
+            Priority = ThreadPriority.BelowNormal,
+        };
+
+        try
+        {
+            thread.Start();
+        }
+        catch (Exception ex)
+        {
+            // 预取起不来不许拖住被控端启动：退化成"建流时拿未就绪决策 + 原链路"。
+            Volatile.Write(ref _prefetchCompleted, true);
+            Log.Warn($"[环境] 预取线程启动失败（建流按原链路）：{ex.GetType().Name}：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 非阻塞取决策，给建流路径用：缓存就绪就给缓存，没就绪立刻返回"未就绪"决策（零等待、不重探、不抛）。
+    ///
+    /// 关键：这里<b>不许</b>调 <see cref="EnsureDecision"/>。否则缓存没预热完时，建流又会退化成
+    /// "在起流那一刻同步探一次"，缺陷原样复发。
+    /// </summary>
+    public EnvDecision TryGetDecision()
+    {
+        lock (_gate)
+        {
+            if (_decision != null) return _decision;
+            return _notReady ??= new EnvDecision
+            {
+                Switches = Switches,
+                PrefetchPending = true,
+                Applied = false,
+                FallbackTakeover = false,
+                ChainSummary = $"预取未就绪（开关[{Switches.Describe()}]）→ 按原链路兜底，建流不等待探测",
+                Chain = { $"开关 {Switches.Describe()}", "本进程预取尚未完成 → 本次建流不探测、不改顺序（零等待兜底）" },
+            };
+        }
+    }
+
+    /// <summary>等待预取完成（诊断/单测用；建流路径禁止调用）。返回是否已完成。</summary>
+    public bool WaitPrefetch(int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < Math.Max(1, timeoutMs))
+        {
+            if (Volatile.Read(ref _prefetchCompleted)) return true;
+            if (Decision != null) return true;
+            Thread.Sleep(5);
+        }
+
+        return Volatile.Read(ref _prefetchCompleted) || Decision != null;
     }
 
     /// <summary>
@@ -268,7 +370,8 @@ public sealed class EnvAdaptation
                         string mark = env.DisplayOwnerAdapterIndex == i ? " ←主屏" : string.Empty;
                         chain.Add($"   适配器·#{i} {a.Vendor}/{a.Role} {a.DedicatedVideoMemoryBytes / (1024.0 * 1024.0):F0}MB"
                                   + $"{(a.IsSoftwareAdapter ? " 软件" : string.Empty)}{(a.IsVirtualDisplay ? " 虚拟" : string.Empty)}"
-                                  + $" '{a.Description}'{mark}");
+                                  + $" '{a.Description}' 取证={a.Identity}({a.IdentitySource}){mark}"
+                                  + (string.IsNullOrEmpty(a.DevicePath) ? string.Empty : $" path={a.DevicePath}"));
                     }
 
                     if (env.Adapters.Count > listed)
@@ -279,8 +382,8 @@ public sealed class EnvAdaptation
                     int dup = CountDuplicateAdapters(env);
                     if (dup > 0)
                     {
-                        chain.Add($"   提示：有 {dup} 块适配器的「描述+厂商+显存」与其它适配器完全一致，"
-                                  + "多半是虚拟屏驱动（IddCx）冒充主机显卡上报；本轮只提示不改分类，采集路径也不切换");
+                        chain.Add($"   提示：有 {dup} 块适配器冒用同一套「描述+厂商+显存」（IddCx 虚拟屏驱动的典型形态）；"
+                                  + "物理/虚拟已改由 LUID→设备路径取证判定，不再用描述或显存大小");
                     }
                 }
             }
@@ -536,9 +639,12 @@ public sealed class EnvAdaptation
 
         string owner = env.DisplayOwnerAdapterIndex is int idx ? $"#{idx}" : "未知";
         string backends = env.EncoderBackends.Count == 0 ? "无" : string.Join(",", env.EncoderBackends);
-        string vram = env.Vram.BudgetBytes == 0
-            ? "不可读"
-            : $"{env.Vram.CurrentUsageBytes / (1024.0 * 1024.0):F0}/{env.Vram.BudgetBytes / (1024.0 * 1024.0):F0}MB";
+        string vram = env.Vram.MachineUsageReadable
+            ? $"{env.Vram.MachineUsedBytes / (1024.0 * 1024.0):F0}/{env.Vram.MachineTotalBytes / (1024.0 * 1024.0):F0}MB(机器级)"
+              + $" 本进程 {env.Vram.ProcessUsageBytes / (1024.0 * 1024.0):F0}MB/预算 {env.Vram.BudgetBytes / (1024.0 * 1024.0):F0}MB"
+            : $"不可读({env.Vram.MachineUsageSource})" + (env.Vram.BudgetBytes == 0
+                ? string.Empty
+                : $" 预算 {env.Vram.BudgetBytes / (1024.0 * 1024.0):F0}MB");
         string power = env.Power.Readable
             ? (env.Power.DrawWatts is double draw && env.Power.LimitWatts is double limit
                 ? $"{draw:F0}/{limit:F0}W"

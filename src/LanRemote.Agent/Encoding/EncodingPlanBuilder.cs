@@ -82,12 +82,16 @@ public sealed class EncodingPlanBuilder
         var cap = EncoderCapabilityTable.For(encoder);
 
         // ② 优先级：HAGS 开 且 显存占用比超阈值 → high；否则 realtime。
-        double vramRatio = VramRatio(env.Vram);
-        bool highPriority = env.Hags && vramRatio > options.VramHighWatermarkRatio;
+        // 占用比只认机器级读数（NVML）；读不到就不触发 high，并在理由里写明"不可读"，不许当 0 也不许猜。
+        double? vramRatio = VramRatio(env.Vram);
+        bool highPriority = env.Hags && vramRatio is double vr && vr > options.VramHighWatermarkRatio;
         var priority = highPriority ? PriorityClass.High : PriorityClass.Realtime;
         reasons.Add(highPriority
-            ? $"HAGS 开启且 vram 占用比 {vramRatio:F2} > {options.VramHighWatermarkRatio:F2} → 优先级 high"
-            : $"未命中 high 条件（HAGS={env.Hags}，vram 占用比 {vramRatio:F2}）→ 优先级 realtime");
+            ? $"HAGS 开启且 vram 占用比 {vramRatio!.Value:F2} > {options.VramHighWatermarkRatio:F2} → 优先级 high"
+              + $"（机器级占用，来源 {env.Vram.MachineUsageSource}）"
+            : vramRatio is double r
+                ? $"未命中 high 条件（HAGS={env.Hags}，机器级 vram 占用比 {r:F2}，来源 {env.Vram.MachineUsageSource}）→ 优先级 realtime"
+                : $"机器级 vram 占用不可读（{env.Vram.MachineUsageSource}）→ 跳过水位判断，不触发 high，优先级 realtime");
 
         // ③ 能力表参数：后端不支持的组一律不加；低延迟方向默认 B 帧关、lookahead=0。
         int surfaces = options.DefaultSurfaces;
@@ -274,11 +278,17 @@ public sealed class EncodingPlanBuilder
         return DegradeLevel.None;
     }
 
-    private static double VramRatio(VideoMemoryInfo vram)
+    /// <summary>
+    /// 机器级显存占用比；读不到返回 null（**不许当 0**，否则水位保护又变成永远不触发）。
+    /// 只认 NVML 的机器级读数：DXGI `CurrentUsage` 是 per-process 语义，被控端进程不建 D3D 设备时恒 0。
+    /// </summary>
+    private static double? VramRatio(VideoMemoryInfo vram)
     {
-        if (vram.BudgetBytes == 0) return 0;
-        double ratio = (double)vram.CurrentUsageBytes / vram.BudgetBytes;
-        return ratio < 0 ? 0 : ratio;
+        if (!vram.MachineUsageReadable) return null;
+        double? ratio = vram.MachineUsageRatio;
+        if (ratio is not double r) return null;
+        if (r < 0) return 0;
+        return r > 1 ? 1 : r;
     }
 
     private static string DowngradePreset(string preset) => preset switch
@@ -329,7 +339,7 @@ public sealed class EncodingPlanBuilder
         };
     }
 
-    private static string BuildSummary(EncodingPlan plan, double vramRatio, PlanOptions options)
+    private static string BuildSummary(EncodingPlan plan, double? vramRatio, PlanOptions options)
     {
         string owner = plan.Capture switch
         {
@@ -342,7 +352,7 @@ public sealed class EncodingPlanBuilder
 
         string priority = plan.Priority == PriorityClass.High
             ? $"high（vram {vramRatio:F2}>{options.VramHighWatermarkRatio:F2}）"
-            : "realtime";
+            : vramRatio is null ? "realtime（vram 不可读，未判水位）" : "realtime";
 
         return $"因为 {owner} → 选 {plan.Capture} + {plan.Encoder}，优先级 {priority}";
     }

@@ -98,6 +98,12 @@ public static class AgentEntry
             Log.Init(options.LogFile, "LanRemote.Agent");
             Log.Verbose = options.Verbose;
 
+            // 环境自适应（探测→决策）改在**进程启动**时后台预取一次，建流时只读缓存。
+            // 缺陷背景（2026-12-15 真机）：首次探测 391ms，原来是在"按下连接、正在起流"那一刻同步跑的，
+            // 建流平白多等 0.4 秒。这里是独立低优先级后台线程，与控制端是否连入无关；
+            // 预取没跑完时建流走"未就绪"兜底，绝不在建流路径上等探测。
+            EnvAdaptation.Active.StartPrefetch();
+
             // 上次被强杀/蓝屏会把默认输出留在虚拟音频设备上（走不到 Dispose），
             // 这里先把默认端点拨回去，再开始干活。
             Audio.VirtualAudioRouter.RecoverStale();
