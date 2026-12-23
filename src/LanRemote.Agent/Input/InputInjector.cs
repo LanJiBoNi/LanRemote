@@ -549,33 +549,14 @@ public sealed class InputInjector : IDisposable
 
                 case MouseAction.MoveRelative:
                 {
-                    // 原生像素增量先按本机 DPI 缩放与实际屏尺寸折算成屏幕物理位移，再注入。
+                    // 相对模式永远发真正的相对位移（mouse_event(MOVE)），不再按 IsCursorCaptured 猜：
+                    // 3D 游戏/窗口化游戏常靠 Raw Input 读相对移动，但光标不一定隐藏或 ClipCursor，
+                    // 之前会被判成"未捕获"而走 SetCursorPos，游戏收不到相对位移，视角完全不跟手；
+                    // 而且点击时的绝对定位会把镜头瞬间拽回旧位置。相对位移单位是物理鼠标计数，与系统 DPI 无关。
                     var (ax, ay) = ConvertRelativeDelta(evt.X, evt.Y);
+                    if (ax == 0 && ay == 0) return true;
 
-                    // 目标窗口把光标锁进自己界面（全屏游戏 / 独占鼠标捕获）之后，
-                    // "读光标 + 加位移 + SetCursorPos" 这条路是空转的：光标被 ClipCursor 夹在一小块矩形里，
-                    // SetCursorPos 顶到边界就不再动，而且游戏根本不看光标位置——它要的是
-                    // "这一帧鼠标移动了多少"。所以这里必须发真的相对位移，否则视角纹丝不动、准星不跟手。
-                    // 发相对位移前先关掉指针加速，不然 1px 被加速曲线放大成 2~3px，甩枪全飘。
-                    if (IsCursorCaptured())
-                    {
-                        EnsureAccelOff();
-                        input.u.mi.dx = ax;
-                        input.u.mi.dy = ay;
-                        input.u.mi.dwFlags = MOUSEEVENTF_MOVE;
-                        break;
-                    }
-
-                    // 桌面场景保持"读当前坐标 → 加上位移 → 绝对定位"，1:1 精确、不吃加速。
-                    if (GetCursorPos(out var cur))
-                    {
-                        RefreshVirtualDesktop();
-                        int nx = Math.Clamp(cur.X + ax, _virtualX, _virtualX + _virtualWidth - 1);
-                        int ny = Math.Clamp(cur.Y + ay, _virtualY, _virtualY + _virtualHeight - 1);
-                        SetCursorPos(nx, ny);
-                        return true;
-                    }
-
+                    EnsureAccelOff();
                     input.u.mi.dx = ax;
                     input.u.mi.dy = ay;
                     input.u.mi.dwFlags = MOUSEEVENTF_MOVE;
@@ -714,6 +695,21 @@ public sealed class InputInjector : IDisposable
 
     public bool InjectKey(in KeyEvent evt)
     {
+        // 静音锁生效期间直接吞掉远端发来的音量键：Windows 收到 VK_VOLUME_UP / MUTE 会先解除静音再出声，
+        // 等 MuteLatch 的 CoreAudio 回调再按回去已经晚了一两帧，大音量下能听到极短漏音。
+        // 在注入前拦掉就不存在“先取消静音”这一步；扫描码 Set1：E0 20 静音 / E0 2E 音量- / E0 30 音量+。
+        if (Audio.MuteLatch.Active && evt.Extended && evt.ScanCode is 0x20 or 0x2E or 0x30)
+        {
+            long n = Interlocked.Increment(ref _muteKeysSwallowed);
+            long now = Environment.TickCount64;
+            if (now - _lastMuteKeyLogTick >= 1000)
+            {
+                _lastMuteKeyLogTick = now;
+                Log.Info($"[静音锁] 已拦截远端音量键（累计 {n} 次），静音期间不会被音量键取消静音");
+            }
+            return true;
+        }
+
         // UAC / 登录界面：只有跑在 Winlogon 桌面上的代理进程能被系统接受，
         // 本进程（在 default 桌面出生）怎么切线程桌面都点不动。
         if (Desktop.SecureInputAgent.IsSecureDesktopActive()
@@ -801,6 +797,40 @@ public sealed class InputInjector : IDisposable
                 Send(ref input);
             }
         }
+    }
+
+    /// <summary>
+    /// 退出相对模式 / 切回绝对时的远端鼠标全抬：三键 + 侧键幂等抬起，并复位相对设备状态位。
+    /// 重复 up 对系统与 HID 都是幂等（没按下时补发 up 会被直接忽略）；修饰键另由
+    /// <see cref="ReleaseSystemModifiers"/> 覆盖。对应故障：退出相对后远端鼠标/视角卡住、按键残留。
+    /// </summary>
+    public void ReleaseRemoteButtons()
+    {
+        lock (_gate)
+        {
+            _hidRelative = false;
+            _hidButtons = 0;
+
+            if (_hid != null)
+            {
+                try { _hid.MouseRelative(0, 0, 0, 0, 0); } catch { /* 设备已关闭 */ }
+            }
+
+            // MSG 后端：只发按键 up，不动光标（dx/dy=0），避免把光标甩到别处。
+            SendMouseUp(MOUSEEVENTF_LEFTUP);
+            SendMouseUp(MOUSEEVENTF_RIGHTUP);
+            SendMouseUp(MOUSEEVENTF_MIDDLEUP);
+            SendMouseUp(MOUSEEVENTF_XUP, XBUTTON1);
+            SendMouseUp(MOUSEEVENTF_XUP, XBUTTON2);
+        }
+    }
+
+    private static void SendMouseUp(uint flag, uint xbutton = 0)
+    {
+        var input = new INPUT { type = INPUT_MOUSE };
+        input.u.mi.dwFlags = flag;
+        if (xbutton != 0) input.u.mi.mouseData = xbutton;
+        Send(ref input);
     }
 
     /// <summary>会话结束/重建管线时释放虚拟 HID 句柄（句柄不关的话每开一次会话就漏一个）。</summary>
@@ -957,7 +987,10 @@ public sealed class InputInjector : IDisposable
                 {
                     // 绝对 HID 报文只覆盖主显示器（Windows 没有多屏绝对坐标的概念），
                     // 副屏继续走原来的 MOUSEEVENTF_VIRTUALDESK 路径。
+                    // 从相对迁回绝对：先把相对设备的按键位清成 0，避免相对模式残留的按键/视角状态带到绝对定位。
+                    if (_hidRelative) hid.MouseRelative(0, 0, 0, 0, 0);
                     _hidRelative = false;
+                    _hidButtons = 0;
                     if (_monitorX != 0 || _monitorY != 0) return false;
 
                     var (x, y) = ToScreen(evt.X, evt.Y, evt.Normalized);
@@ -984,9 +1017,10 @@ public sealed class InputInjector : IDisposable
                 {
                     bool down = evt.Action == MouseAction.Down;
 
-                    if (_hidRelative)
+                    if (_hidRelative || (evt.X < 0 && evt.Y < 0))
                     {
-                        // 相对模式下光标被游戏锁在窗口中心：按键必须由同一台设备发。
+                        _hidRelative = true;
+                        // 相对模式下光标被游戏锁在窗口中心：按键/滚轮必须由同一台相对设备发。
                         // 混用绝对设备会把光标拽到别处，点击就落到游戏窗口外了。
                         SetHidButton(evt.Button, down);
                         bool okRel = hid.MouseRelative(_hidButtons, 0, 0, 0, 0);
@@ -1044,7 +1078,11 @@ public sealed class InputInjector : IDisposable
                     int wheel = evt.Action == MouseAction.Wheel ? detents : 0;
                     int hwheel = evt.Action == MouseAction.HWheel ? detents : 0;
 
-                    if (_hidRelative) return hid.MouseRelative(_hidButtons, 0, 0, wheel, hwheel);
+                    if (_hidRelative || (evt.X < 0 && evt.Y < 0))
+                    {
+                        _hidRelative = true;
+                        return hid.MouseRelative(_hidButtons, 0, 0, wheel, hwheel);
+                    }
                     if (_monitorX != 0 || _monitorY != 0) return false;
                     if (!GetCursorPos(out var p)) return false;
 
@@ -1207,6 +1245,8 @@ public sealed class InputInjector : IDisposable
     private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
     private static long _failures;
+    private static long _muteKeysSwallowed;
+    private static long _lastMuteKeyLogTick;
     private static int _lastError;
     private static long _lastSendFailLog;
 

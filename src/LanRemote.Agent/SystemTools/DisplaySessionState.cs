@@ -20,12 +20,17 @@ public static class DisplaySessionState
     private static readonly object Gate = new();
     private static int _controllers;
 
+    /// <summary>无锁旁路：心跳节流路径上判断"还有没有控制端"，避免每次都抢 Gate。</summary>
+    private static int _controllersHint;
+
     /// <summary>控制端连上时调用，返回当前连着的控制端个数。</summary>
     public static int Acquire()
     {
         lock (Gate)
         {
             _controllers++;
+            Interlocked.Exchange(ref _controllersHint, _controllers);
+            PersistControllers();
             Log.Info($"[租约] 控制端接入，当前控制端数={_controllers}");
             return _controllers;
         }
@@ -37,8 +42,122 @@ public static class DisplaySessionState
         lock (Gate)
         {
             if (_controllers > 0) _controllers--;
+            Interlocked.Exchange(ref _controllersHint, _controllers);
+            PersistControllers();
             Log.Info($"[租约] 控制端断开，剩余控制端数={_controllers}{(_controllers == 0 ? "（允许还原显示模式）" : "（保持虚拟屏）")}");
             return _controllers;
+        }
+    }
+
+    private static long _lastPersistTicks;
+
+    /// <summary>
+    /// 活跃会话心跳（会话每秒的统计循环里调）。急救入口靠这份文件的"新鲜度"判断有没有人在用虚拟屏；
+    /// 不刷心跳，跑超过 2 分钟的会话就会被当成"过期记录"，急救于是一刀把它的虚拟屏抽走。
+    /// 节流到 15s 一次，落盘开销可忽略。
+    /// </summary>
+    public static void Heartbeat()
+    {
+        if (Volatile.Read(ref _controllersHint) <= 0) return;
+        long now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _lastPersistTicks) < 15000) return;
+        lock (Gate)
+        {
+            if (_controllers <= 0) return;
+            Interlocked.Exchange(ref _lastPersistTicks, now);
+            PersistControllers();
+        }
+    }
+
+    /// <summary>把"当前有几个控制端连着"落到磁盘（state/active-sessions.json）。
+    ///
+    /// 为什么要落盘：急救入口 <c>--restore-display</c> 是**另一个进程**，它内存里的计数恒为 0，
+    /// 光看自己的 Count 会把"正在用虚拟屏的在线会话"当成"没人用"，一跑急救就把会话的虚拟屏抽走——
+    /// 2026-12-18 采屏整条垮掉就是这条路。落盘之后急救进程能读到真实在坐人数。
+    /// </summary>
+    private static void PersistControllers()
+    {
+        try
+        {
+            string path = ActiveStatePath;
+            if (_controllers <= 0)
+            {
+                if (File.Exists(path)) File.Delete(path);
+                return;
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var st = new ActiveState { Controllers = _controllers, At = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") };
+            File.WriteAllText(path, JsonSerializer.Serialize(st, JsonOpts));
+            Interlocked.Exchange(ref _lastPersistTicks, Environment.TickCount64);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[租约] 活跃会话落盘失败（急救入口会读不到在坐人数）：{ex.Message}");
+        }
+    }
+
+    /// <summary>跨进程读"现在有几个控制端连着"（急救入口用）。读不到/文件过期一律当 0。</summary>
+    public static int ReadActiveFromDisk(out string detail)
+    {
+        detail = "无活跃会话记录";
+        try
+        {
+            string path = ActiveStatePath;
+            if (!File.Exists(path)) return 0;
+            var st = JsonSerializer.Deserialize<ActiveState>(File.ReadAllText(path), JsonOpts);
+            if (st is null || st.Controllers <= 0) return 0;
+
+            // 心跳过期就不算活跃：①早于本次开机（断电/重启前那份记录，进程早没了）；
+            // ②或 120s 内没刷新（进程被强杀留下的旧文件）。否则急救会被"幽灵会话"一直挡在 b 分支。
+            DateTime now = DateTime.Now;
+            DateTime bootAt = now.AddMilliseconds(-Environment.TickCount64);
+            DateTime at;
+            if (DateTime.TryParse(st.At, out at))
+            {
+                if (at < bootAt.AddSeconds(-5))
+                {
+                    detail = $"记录早于本次开机（{st.Controllers} 个，{st.At}，开机 {bootAt:HH:mm:ss}）→ 视为过期";
+                    return 0;
+                }
+
+                if ((now - at).TotalSeconds > 120)
+                {
+                    detail = $"记录已过期（{st.Controllers} 个，最后刷新 {st.At}）";
+                    return 0;
+                }
+            }
+
+            detail = $"磁盘记录 {st.Controllers} 个控制端（最后刷新 {st.At}）";
+            return st.Controllers;
+        }
+        catch (Exception ex)
+        {
+            detail = $"读取失败：{ex.Message}";
+            return 0;
+        }
+    }
+
+    private sealed class ActiveState
+    {
+        public int Controllers { get; set; }
+        public string At { get; set; } = string.Empty;
+    }
+
+    private static string ActiveStatePath
+    {
+        get
+        {
+            try
+            {
+                string dir = Path.Combine(AppContext.BaseDirectory, "state");
+                Directory.CreateDirectory(dir);
+                return Path.Combine(dir, "active-sessions.json");
+            }
+            catch
+            {
+                return Path.Combine(AppContext.BaseDirectory, "active-sessions.json");
+            }
         }
     }
 

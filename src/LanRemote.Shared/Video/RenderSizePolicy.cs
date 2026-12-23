@@ -86,14 +86,38 @@ public static class RenderSizePolicy
     /// </summary>
     public static (int W, int H) FitInto(int w, int h, int areaW, int areaH)
     {
-        if (w <= 0 || h <= 0) return (0, 0);
-        if (areaW < 320 || areaH < 200) return (w, h);   // 画面区域还没布局出来：先按 1:1
-        if (w <= areaW && h <= areaH) return (w, h);     // 装得下：1:1 不缩放（最清楚）
+        var r = FitDisplay(w, h, areaW, areaH);
+        return (r.W, r.H);
+    }
 
-        double k = Math.Min(areaW / (double)w, areaH / (double)h);
-        int nw = Even(Math.Max(320, (int)Math.Round(w * k)));
-        int nh = Even(Math.Max(180, (int)Math.Round(h * k)));
-        return (nw, nh);
+    /// <summary>
+    /// 画面在屏幕上的落点矩形（物理像素）：X/Y 是相对画面区域左上角的整数偏移，W/H 是偶数宽高。
+    ///
+    /// 和 <see cref="FitInto"/> 的区别只有一处：它把"居中位置"也一并算成<b>整数物理像素</b>，
+    /// 客户端据此把 Image 摆到整数像素上（见 MainWindow.ApplyImageGeometry）。
+    /// 非整数偏移会被 WPF 合成器做半像素重采样，整幅画面像蒙了层灰——这就是"像素不对齐"的观感来源。
+    /// </summary>
+    public readonly record struct DisplayRect(int X, int Y, int W, int H)
+    {
+        public bool IsEmpty => W <= 0 || H <= 0;
+    }
+
+    public static DisplayRect FitDisplay(int frameW, int frameH, int areaW, int areaH)
+    {
+        if (frameW <= 0 || frameH <= 0) return new DisplayRect(0, 0, 0, 0);
+        // 画面区域还没布局出来：先按 1:1，等布局完成再对齐。
+        if (areaW < 320 || areaH < 200) return new DisplayRect(0, 0, Even(frameW), Even(frameH));
+        // 装得下：1:1 不缩放（最清楚），居中留黑边，不做任何放大。
+        if (frameW <= areaW && frameH <= areaH)
+            return new DisplayRect((areaW - Even(frameW)) / 2, (areaH - Even(frameH)) / 2, Even(frameW), Even(frameH));
+
+        double k = Math.Min(areaW / (double)frameW, areaH / (double)frameH);
+        int nw = Even(Math.Max(320, (int)Math.Round(frameW * k)));
+        int nh = Even(Math.Max(180, (int)Math.Round(frameH * k)));
+        // 偶数取整可能多出 2px：夹回区域以内，保证不会盖到边框/侧栏上。
+        if (nw > areaW) nw = Even(areaW);
+        if (nh > areaH) nh = Even(areaH);
+        return new DisplayRect((areaW - nw) / 2, (areaH - nh) / 2, nw, nh);
     }
 
     private static int Even(int value) => value & ~1;

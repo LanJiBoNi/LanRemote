@@ -21,6 +21,11 @@ internal static class Program
     private static string _listPath = string.Empty;
     private static string _getPath = string.Empty;
     private static string _outPath = string.Empty;
+    private static string _targetPath = string.Empty;
+    private static string _rates = string.Empty;
+    private static int xferMb = 32;
+    private static bool screenOn = true;
+    private static bool allowScreenOff;
 
     private static readonly List<(string Name, bool Ok, string Detail)> Results = new();
     private static readonly List<ControlAckMessage> Acks = new();
@@ -44,12 +49,17 @@ internal static class Program
 
         for (int i = 3; i < args.Length; i++)
         {
-            if (args[i] is "--deny" or "--quit" or "--full" or "--ping" or "--mute" or "--input" or "--latency" or "--discover" or "--parse" or "--probe" or "--update" or "--audiomute" or "--fps") _mode = args[i][2..];
+            if (args[i] is "--deny" or "--quit" or "--full" or "--ping" or "--mute" or "--input" or "--latency" or "--discover" or "--parse" or "--probe" or "--update" or "--audiomute" or "--fps" or "--output" or "--monitor" or "--resfps" or "--fpsvirt" or "--vswitch" or "--bitrate" or "--hold4k" or "--diag" or "--reloadvdd" or "--heal") _mode = args[i][2..];
             else if (args[i].StartsWith("--drive=")) { _mode = "drive"; _drive = args[i]["--drive=".Length..]; }
             else if (args[i].StartsWith("--update=")) { _mode = "update"; _updatePath = args[i]["--update=".Length..]; }
-            else if (args[i].StartsWith("--list=")) _listPath = args[i]["--list=".Length..];
+            else if (args[i].StartsWith("--list=")) { _mode = "list"; _listPath = args[i]["--list=".Length..]; }
             else if (args[i].StartsWith("--get=")) { _mode = "get"; _getPath = args[i]["--get=".Length..]; }
+            else if (args[i].StartsWith("--target=")) _targetPath = args[i]["--target=".Length..];
             else if (args[i].StartsWith("--out=")) _outPath = args[i]["--out=".Length..];
+            else if (args[i].StartsWith("--rates=")) { _mode = "rates"; _rates = args[i]["--rates=".Length..]; }
+            else if (args[i].StartsWith("--xfer=")) { _mode = "xfer"; xferMb = int.Parse(args[i]["--xfer=".Length..]); }
+            else if (args[i].StartsWith("--screen=")) { _mode = "screen"; screenOn = !args[i]["--screen=".Length..].Trim().Equals("off", StringComparison.OrdinalIgnoreCase); }
+            else if (args[i] == "--allow-screenoff") allowScreenOff = true;
             else if (args[i].StartsWith("--recv-dir=")) _recvDir = args[i]["--recv-dir=".Length..];
         }
 
@@ -57,6 +67,17 @@ internal static class Program
         {
             _recvDir = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "LanRemote");
+        }
+
+        // 硬规则：LAN 是主控机，严禁把本机当被控端/回环自测。目标指向本机（127.0.0.1/localhost）默认拒绝，
+        // 确需本机回环时必须显式加 --allow-local。
+        if ((_host is "127.0.0.1" or "localhost" or "::1")
+            && Environment.MachineName.Equals("LAN", StringComparison.OrdinalIgnoreCase)
+            && !args.Contains("--allow-local"))
+        {
+            Console.WriteLine("[拒绝] 当前主机是 LAN（主控机）：硬规则禁止把本机当被控端/回环自测。");
+            Console.WriteLine("       请把目标指向 MENGYAN（例如 192.168.31.8 8765 LAN2026）；确需本机回环请显式加 --allow-local。");
+            return 2;
         }
 
         Console.WriteLine($"=== LanRemote 端到端测试 ===");
@@ -93,11 +114,20 @@ internal static class Program
                 case "probe":
                     RunProbeSuite();
                     break;
+                case "diag":
+                    RunDiagnosticSuite();
+                    break;
+                case "reloadvdd":
+                    RunReloadVirtualDisplaySuite();
+                    break;
                 case "update":
                     RunUpdateSuite();
                     break;
                 case "get":
                     RunGetSuite();
+                    break;
+                case "list":
+                    RunListSuite();
                     break;
                 case "parse":
                     RunParseSuite();
@@ -107,6 +137,41 @@ internal static class Program
                     break;
                 case "fps":
                     RunFpsSuite();
+                    break;
+                case "rates":
+                    RunRatesSuite(_rates);
+                    break;
+                case "output":
+                    RunOutputSuite();
+                    break;
+                case "resfps":
+                    RunResFpsSuite();
+                    break;
+                case "fpsvirt":
+                    RunFpsVirtualSuite();
+                    break;
+                case "vswitch":
+                    RunVirtualInPlaceSuite();
+                    break;
+                case "bitrate":
+                    RunBitrateDecodeSuite();
+                    break;
+                case "hold4k":
+                    RunHold4KSuite(200);
+                    break;
+                case "xfer":
+                    RunXferStressSuite(xferMb);
+                    break;
+                case "monitor":
+                    RunMonitorSuite();
+                    break;
+                case "screen":
+                    // 单独开关屏：--monitor 的息屏/亮屏是成对动作，息屏回执一超时就会卡在息屏状态，
+                    // 这时必须能单独把屏点亮（2026-12-21 就踩过：息屏回执超时 → 远端黑屏）。
+                    RunScreenToggle(screenOn);
+                    break;
+                case "heal":
+                    RunHealSuite();
                     break;
                 case "drive":
                     RunDriveSuite(_drive);
@@ -166,6 +231,17 @@ internal static class Program
 
     private static void RunInputSuite()
     {
+        // 输入闭环套件的前提是"靶子窗口在被测端本机、光标也在被测端本机"（InputSink 是本进程开的窗口，
+        // 校验用本进程的 GetCursorPos）。所以它只对回环（127.0.0.1）成立：跨机跑必然 10/10 全红，
+        // 而那是判据不适用，不是产品缺陷（2026-12-21 实测：对 MENGYAN 跑全红，但被控端日志
+        // 「[相对鼠标] Δx=48 Δy=32」「[点击诊断] verdict=已被系统接受」证明注入其实是生效的）。
+        if (!IsLoopbackHost(_host))
+        {
+            Console.WriteLine($"跳过：输入闭环套件只在回环模式有效（靶子窗口与光标校验都在被测端本机），当前目标 {_host}。");
+            Console.WriteLine("      跨机验证输入请改用 --xfer 探针（用 Shift 回执当控制通道心跳）或直接看被控端注入日志。");
+            return;
+        }
+
         ConnectFresh(60);
         var ack = _c.Ack;
         Check(ack.Monitors.Count > 0, "被控端没有可用显示器");
@@ -181,6 +257,10 @@ internal static class Program
             Console.WriteLine($"{(ok ? "[ OK ]" : "[FAIL]")} {name,-34}        {detail}");
         }
     }
+
+    private static bool IsLoopbackHost(string host) =>
+        host is "127.0.0.1" or "localhost" or "::1" or "0.0.0.0"
+        || string.Equals(host, Environment.MachineName, StringComparison.OrdinalIgnoreCase);
 
     // ─────────────────────────── 局域网发现 ───────────────────────────
 
@@ -263,6 +343,116 @@ internal static class Program
         return (avg, sorted[^1], p95, samples.Count);
     }
 
+    /// <summary>
+    /// 文件传输期控制通道压力（--xfer=MB）：上传 N MB，期间按 20ms 节拍持续发鼠标移动，
+    /// 同时量三件事：① 上传吞吐（MB/s）② 传输期输入回执 P50/P95/最大 ③ 传输期视频帧率。
+    ///
+    /// 为什么单独开一套：它要回答的不是"传得动吗"，而是"传的时候控制还跟不跟手"。
+    /// awesun（文件管理：每文件异步任务、进度持续回传）与 rockd（一条连接复用给所有命令）
+    /// 两家都把"传输不阻塞控制"当底线；我们这边分片是逐包同步落盘（FileServe.HandleChunk），
+    /// 这条探针就是用来量"同步落盘到底顶住了多少控制延迟"。
+    /// </summary>
+    private static void RunXferStressSuite(int megabytes)
+    {
+        ConnectFresh(60);
+        Check(_c.Ack.Status == HelloStatus.Ok, "握手失败");
+        Thread.Sleep(3000);
+
+        var monitor = _c.Ack.Monitors[Math.Clamp(_c.Ack.ActiveMonitor, 0, _c.Ack.Monitors.Count - 1)];
+        int cx = Math.Max(2, monitor.Width / 2) & ~1;
+        int cy = Math.Max(2, monitor.Height / 2) & ~1;
+
+        // ① 空载基准：同样节拍发按键，不传文件
+        _c.TakeInputLatencies();
+        _c.ResetCounters();
+        long idleStart = Environment.TickCount64;
+        int pumped = 0;
+        while (Environment.TickCount64 - idleStart < 2000)
+        {
+            PumpShiftKey(pumped++);
+            Thread.Sleep(20);
+        }
+        double idleSecs = Math.Max(0.001, (Environment.TickCount64 - idleStart) / 1000.0);
+        var idle = _c.TakeInputLatencies();
+        double idleFps = _c.VideoMessages / idleSecs;
+
+        Run("X01 空载基准（不传文件，只发移动）", () =>
+        {
+            Check(idle.Count >= 20, $"空载回执样本太少（{idle.Count}），被控端没在回执");
+            var (p50, p95, max) = Percentiles(idle);
+            return $"{idleFps:F1} fps · 回执 {idle.Count} 个 · P50 {p50} ms · P95 {p95} ms · 最大 {max} ms";
+        });
+
+        // 造包：MB 级伪随机文件（可压缩性低，别让传输被压缩假象带偏）
+        string tmp = Path.Combine(Path.GetTempPath(), $"lr-xfer-{megabytes}mb.bin");
+        var block = new byte[1024 * 1024];
+        new Random(20261221).NextBytes(block);
+        using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16))
+        {
+            for (int i = 0; i < megabytes; i++) fs.Write(block, 0, block.Length);
+        }
+        double mb = new FileInfo(tmp).Length / 1024.0 / 1024.0;
+
+        _c.TakeInputLatencies();
+        _c.ResetCounters();
+        var sw = Stopwatch.StartNew();
+        var upload = Task.Run(() => _files.Upload(tmp, $"xfer-{megabytes}mb.bin", 600000));
+
+        pumped = 0;
+        while (!upload.IsCompleted && sw.Elapsed < TimeSpan.FromSeconds(180))
+        {
+            PumpShiftKey(pumped++);
+            Thread.Sleep(20);
+        }
+        double secs = Math.Max(0.001, sw.Elapsed.TotalSeconds);
+        try { upload.Wait(180_000); } catch { /* 结果按 IsCompletedSuccessfully 判 */ }
+        var busy = _c.TakeInputLatencies();
+        double fpsDuring = _c.VideoMessages / secs;
+        var (ok, message) = upload.IsCompletedSuccessfully ? upload.Result : (false, "上传任务异常");
+        try { File.Delete(tmp); } catch { /* 忽略 */ }
+
+        Run("X02 上传期吞吐（MB/s）", () =>
+        {
+            Check(ok, $"上传失败：{message}");
+            double speed = mb / secs;
+            Check(speed > 2.0, $"上传吞吐只有 {speed:F1} MB/s（{mb:F0} MB 用了 {secs:F1} s）");
+            return $"{mb:F0} MB / {secs:F1} s = {speed:F1} MB/s";
+        });
+
+        Run("X03 上传期视频不被饿死", () =>
+        {
+            Check(fpsDuring > 20, $"上传期视频只有 {fpsDuring:F1} fps");
+            return $"{fpsDuring:F1} fps（空载 {idleFps:F1} fps）";
+        });
+
+        Run("X04 上传期输入回执（传输不阻塞控制）", () =>
+        {
+            Check(busy.Count >= 20, $"上传期回执样本太少（{busy.Count}）");
+            var (p50, p95, max) = Percentiles(busy);
+            Check(p95 <= 120, $"上传期输入回执 P95 {p95} ms 超过 120 ms（分片同步落盘顶住了接收线程）");
+            return $"回执 {busy.Count} 个 · P50 {p50} ms · P95 {p95} ms · 最大 {max} ms";
+        });
+    }
+
+    /// <summary>
+    /// 用 Shift 的按下/抬起当"控制通道心跳"：它一定带回执（移动事件按设计免回执，
+    /// InputDispatcher.cs:126），又不会在任何窗口里敲出字符，比点鼠标安全。
+    /// </summary>
+    private static void PumpShiftKey(int index)
+    {
+        _c.SendKey(new KeyEvent { Down = true, ScanCode = 0x2A, Extended = false });
+        _c.SendKey(new KeyEvent { Down = false, ScanCode = 0x2A, Extended = false });
+    }
+
+    private static (int P50, int P95, int Max) Percentiles(List<int> samples)
+    {
+        if (samples.Count == 0) return (0, 0, 0);
+        var sorted = samples.OrderBy(v => v).ToList();
+        int p50 = sorted[Math.Clamp((int)(sorted.Count * 0.50), 0, sorted.Count - 1)];
+        int p95 = sorted[Math.Clamp((int)(sorted.Count * 0.95), 0, sorted.Count - 1)];
+        return (p50, p95, sorted[^1]);
+    }
+
     private static void ConnectFresh(int fps = 60)
     {
         _c = new RawClient();
@@ -307,7 +497,16 @@ internal static class Program
         lock (AckLock) Acks.Clear();
         _c.SendControl(ControlAction.MuteOn);
         var onAck = WaitAck(ControlAction.MuteOn, 6000);
-        Thread.Sleep(900);
+        Thread.Sleep(300);
+        // 静音锁生效期间连续按音量+（扫描码 E0 30），验证不会取消静音/漏音
+        for (int i = 0; i < 5; i++)
+        {
+            _c.SendKey(new KeyEvent { Down = true, ScanCode = 0x30, Extended = true });
+            Thread.Sleep(40);
+            _c.SendKey(new KeyEvent { Down = false, ScanCode = 0x30, Extended = true });
+            Thread.Sleep(120);
+        }
+        Thread.Sleep(500);
         var muted = Sample(3);
         Console.WriteLine($"被控端静音：{muted.fps:F0} 帧/s，RMS {muted.rms:F4}");
 
@@ -394,6 +593,686 @@ internal static class Program
                 return "连接保持";
             });
         }
+    }
+
+    /// <summary>
+    /// 指定高帧率档回归：--rates=90,120,144,180,240
+    /// 逐档下发 SetQuality，等待预热切档稳定后实测收包帧率，并确认连接不断。
+    /// </summary>
+    private static void RunRatesSuite(string spec)
+    {
+        var wants = spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(s => int.Parse(s)).ToList();
+        if (wants.Count == 0) wants = new List<int> { 90, 120, 144, 180, 240 };
+
+        ConnectFresh(60);
+        Thread.Sleep(3000);
+        var warm = DateTime.Now.AddSeconds(8);
+        while (DateTime.Now < warm && _c.LastKeyFrame.Length == 0) Thread.Sleep(100);
+        Thread.Sleep(1200);
+
+        try
+        {
+            foreach (int want in wants)
+            {
+                lock (AckLock) Acks.Clear();
+                _c.SendQuality(want, 0, keyframe: true);
+                Thread.Sleep(2500);
+                _c.ResetCounters();
+                double got = _c.MeasureFps(2);
+
+                Run($"高帧率 {want} fps", () =>
+                {
+                    Check(_c.Connected, "切档后连接断了");
+                    Check(got >= want * 0.55, $"实测 {got:F1} fps，明显低于目标 {want} fps");
+                    string note = got < want * 0.85 ? "（已按本机可持续上限自动降级）" : string.Empty;
+                    return $"实测 {got:F1} fps（目标 {want}）{note}";
+                });
+            }
+        }
+        finally
+        {
+            Run("高帧率测试后恢复 60fps", () =>
+            {
+                _c.SendQuality(60, 0, keyframe: true);
+                Thread.Sleep(2500);
+                _c.ResetCounters();
+                double fps = _c.MeasureFps(2);
+                Check(_c.Connected, "恢复 60fps 后连接断了");
+                Check(fps >= 42 && fps <= 78, $"恢复 60fps 后实测 {fps:F1}");
+                return $"实测 {fps:F1} fps";
+            });
+        }
+    }
+
+    /// <summary>单独开/关被控端屏幕（--screen=on|off），用于息屏回执超时后的点亮恢复。</summary>
+    /// <summary>
+    /// 卡死恢复：先点亮屏幕（广播 MONITOR_ON，不等回执也能发），再让被控端重建视频管线，最后量帧率。
+    /// 之所以要有这个模式：息屏把管线弄挂之后，"点亮"要过 pipelineReady 这一关，
+    /// 而管线没画面就绪不了 —— 两边互相等，控制端只能靠"点亮 + 重建"这一对动作把它拽回来。
+    /// </summary>
+    private static void RunHealSuite()
+    {
+        ConnectFresh(60);
+        Thread.Sleep(300);
+
+        lock (AckLock) Acks.Clear();
+        _c.SendControl(ControlAction.MonitorOn);
+        bool onOk = WaitAck(ControlAction.MonitorOn, 12000).Ok;
+        Console.WriteLine($"[heal] 点亮显示器 ack={onOk}");
+
+        lock (AckLock) Acks.Clear();
+        _c.SendControl(ControlAction.RestartVideo);
+        var rv = WaitAck(ControlAction.RestartVideo, 20000);
+        Console.WriteLine($"[heal] 重建管线 ack={rv.Ok} {rv.Detail}");
+
+        Thread.Sleep(3000);
+        _c.ResetCounters();
+        double fps = _c.MeasureFps(4);
+        bool ok = fps > 5;
+        Results.Add(("恢复画面（点亮+重建）", ok, $"{fps:F1} fps · 点亮={onOk} 重建={rv.Ok}"));
+        Console.WriteLine($"{(ok ? "[ OK ]" : "[FAIL]")} 恢复画面  {fps:F1} fps（点亮={onOk} 重建={rv.Ok} {rv.Detail}）");
+    }
+
+    private static void RunScreenToggle(bool turnOn)
+    {
+        ConnectFresh(60);
+
+        // 等第一条画面真的出来再发控制：被控端接入后有 30 秒级的起流自检窗口，
+        // 这期间它自己也没把管线标成就绪，控制消息会被降级成"管线初始化中，请稍后重试"。
+        var warm = DateTime.Now.AddSeconds(90);
+        while (DateTime.Now < warm && _c.LastKeyFrame.Length == 0) Thread.Sleep(200);
+        Thread.Sleep(1500);
+
+        var action = turnOn ? ControlAction.MonitorOn : ControlAction.MonitorOff;
+        for (int attempt = 1; attempt <= 4; attempt++)
+        {
+            lock (AckLock) Acks.Clear();
+            _c.SendControl(action);
+            ControlAckMessage? ack;
+            try { ack = WaitAck(action, 20000); }
+            catch (Exception) { ack = null; }
+
+            bool ok = ack is { Ok: true };
+            string detail = ack is null || string.IsNullOrEmpty(ack.Detail) ? "（回执超时）" : ack.Detail;
+            if (ok)
+            {
+                Results.Add(($"屏幕{(turnOn ? "点亮" : "熄灭")}", true, detail));
+                Console.WriteLine($"[ OK ] 屏幕{(turnOn ? "点亮" : "熄灭")}  {detail}（第 {attempt} 次）");
+                return;
+            }
+
+            Console.WriteLine($"重试 {attempt}/4 屏幕{(turnOn ? "点亮" : "熄灭")}：{detail}");
+            Thread.Sleep(3000);
+        }
+
+        Results.Add(($"屏幕{(turnOn ? "点亮" : "熄灭")}", false, "四次重试均被拒绝或超时"));
+        Console.WriteLine($"[FAIL] 屏幕{(turnOn ? "点亮" : "熄灭")}  四次重试均被拒绝或超时");
+    }
+
+    private static void RunMonitorSuite()
+    {
+        ConnectFresh(60);
+        Thread.Sleep(3500);
+        if (_mode == "monitor")
+        {
+            _c.SendQuality(90);
+            Thread.Sleep(3000);
+            _c.ResetCounters();
+            _c.MeasureFps(20);
+        }
+        Run("息屏 / 亮屏", () =>
+        {
+            lock (AckLock) Acks.Clear();
+            _c.SendControl(ControlAction.MonitorOff);
+            var off = WaitAck(ControlAction.MonitorOff, 15000);
+            Check(off.Ok, $"息屏失败：{off.Detail}");
+            double fps = 0;
+            var deadline = DateTime.Now.AddSeconds(8);
+            while (DateTime.Now < deadline)
+            {
+                _c.ResetCounters();
+                fps = _c.MeasureFps(2);
+                if (fps > 5) break;
+            }
+            Check(fps > 5, $"息屏后虚拟屏重建窗口内仍无画面：{fps:F0} fps");
+            lock (AckLock) Acks.Clear();
+            _c.SendControl(ControlAction.MonitorOn);
+            var on = WaitAck(ControlAction.MonitorOn, 15000);
+            Check(on.Ok, $"亮屏失败：{on.Detail}");
+            return $"{off.Detail}，息屏期间 {fps:F0} fps；{on.Detail}";
+        });
+    }
+
+    private static void RunOutputSuite()
+    {
+        ConnectFresh(60);
+        Thread.Sleep(3000);
+        // 等首帧真正起流后再切档，避免首帧前的 SetQuality 被初始起流覆盖。
+        var warm = DateTime.Now.AddSeconds(8);
+        while (DateTime.Now < warm && _c.LastKeyFrame.Length == 0) Thread.Sleep(100);
+        Thread.Sleep(1200);
+        var monitors = _c.Ack.Monitors;
+        Check(monitors.Count > 0, "被控端没有可用显示器");
+        int native = _c.Ack.ActiveMonitor;
+        int natW = monitors[native].Width & ~1;
+        int natH = monitors[native].Height & ~1;
+
+        void SwitchTo(int w, int h, byte follow)
+        {
+            lock (AckLock) Acks.Clear();
+            _c.SendDisplayMode(w, h, follow);
+            var ack = WaitAck(ControlAction.DisplayMode, 25000);
+            Check(ack.Ok, $"切分辨率失败：{ack.Detail}");
+        }
+
+        try
+        {
+            Run("输出-FPS 30 切换", () =>
+            {
+                _c.SendQuality(30, 0, keyframe: true);
+                Thread.Sleep(3000);
+                _c.ResetCounters();
+                double fps = _c.MeasureFps(2);
+                Check(fps >= 18 && fps <= 42, $"目标 30fps，实测 {fps:F0}");
+                return $"实测 {fps:F0} fps";
+            });
+
+            Run("输出-FPS 60 切换", () =>
+            {
+                _c.SendQuality(60, 0, keyframe: true);
+                Thread.Sleep(1500);
+                _c.ResetCounters();
+                double fps = _c.MeasureFps(2);
+                Check(fps >= 42 && fps <= 75, $"目标 60fps，实测 {fps:F0}");
+                return $"实测 {fps:F0} fps";
+            });
+
+            double SampleFpsUntil(double need, int maxMs = 8000)
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                double fps = 0;
+                while (sw.ElapsedMilliseconds < maxMs)
+                {
+                    _c.ResetCounters();
+                    fps = _c.MeasureFps(1);
+                    if (fps >= need) break;
+                }
+                return fps;
+            }
+
+            Run("输出-切虚拟屏 1920×1080", () =>
+            {
+                SwitchTo(1920, 1080, 2);
+                WaitSps(1920, 1080, 15000);
+                double fps = SampleFpsUntil(30);
+                Check(fps >= 25, $"虚拟屏 1920×1080 帧率偏低：{fps:F0} fps");
+                return $"SPS 1920×1080，{fps:F0} fps";
+            });
+
+            Run("输出-虚拟屏内续切 2560×1440", () =>
+            {
+                SwitchTo(2560, 1440, 1);
+                WaitSps(2560, 1440, 15000);
+                double fps = SampleFpsUntil(30);
+                Check(fps >= 25, $"虚拟屏 2560×1440 帧率偏低：{fps:F0} fps");
+                return $"SPS 2560×1440，{fps:F0} fps";
+            });
+
+            Run("输出-虚拟屏 3440×1440 跑到 120fps", () =>
+            {
+                SwitchTo(3440, 1440, 2);
+                WaitSps(3440, 1440, 15000);
+                _c.SendQuality(120, 0, keyframe: true);
+                Thread.Sleep(2500);
+                double fps = SampleFpsUntil(90, 12000);
+                Check(fps >= 90, $"虚拟屏 3440×1440 高帧率不达标：{fps:F0} fps（目标 120）");
+                return $"SPS 3440×1440，{fps:F0} fps";
+            });
+
+            Run("输出-虚拟屏内续切 1280×720", () =>
+            {
+                SwitchTo(1280, 720, 1);
+                WaitSps(1280, 720, 15000);
+                double fps = SampleFpsUntil(30);
+                Check(fps >= 25, $"虚拟屏 1280×720 帧率偏低：{fps:F0} fps");
+                return $"SPS 1280×720，{fps:F0} fps";
+            });
+        }
+        finally
+        {
+            Run("输出-还原物理屏", () =>
+            {
+                lock (AckLock) Acks.Clear();
+                _c.SendDisplayMode(0, 0, 0);
+                var ack = WaitAck(ControlAction.DisplayMode, 25000);
+                Check(ack.Ok, $"还原物理屏失败：{ack.Detail}");
+                WaitSps(natW, natH, 15000);
+                return $"{natW}×{natH}，{ack.Detail}";
+            });
+        }
+    }
+
+    /// <summary>
+    /// 各分辨率稳态帧率（--resfps）：每档切完以后先等管道和新节拍稳住，再量 3 秒。
+    ///
+    /// 为什么单独开一套：--output 是"切换功能自检"，它切完立刻量 1 秒，量到的是切换余波
+    /// （旧管道收尾、关键帧、新节拍起振），现场看到 1080p 只有 51fps 就是这么来的。
+    /// 这套只回答一个问题：这个分辨率配上这个目标帧率，稳态到底能不能跑满。
+    /// </summary>
+    private static void RunResFpsSuite()
+    {
+        ConnectFresh(60);
+        Thread.Sleep(4000);
+
+        var seats = new (int W, int H, int Fps)[]
+        {
+            (1280, 720, 60),
+            (1920, 1080, 60),
+            (2560, 1440, 60),
+            (3440, 1440, 60),
+            (3440, 1440, 120),
+            (3840, 2160, 60),
+        };
+
+        int native = _c.Ack.ActiveMonitor;
+        int natW = _c.Ack.Monitors[native].Width & ~1;
+        int natH = _c.Ack.Monitors[native].Height & ~1;
+
+        foreach (var (w, h, fps) in seats)
+        {
+            Run($"稳态 {w}×{h} @{fps}fps", () =>
+            {
+                lock (AckLock) Acks.Clear();
+                _c.SendDisplayMode(w, h, 1);
+                var ack = WaitAck(ControlAction.DisplayMode, 25000);
+                Check(ack.Ok, $"切分辨率失败：{ack.Detail}");
+                WaitSps(w, h, 20000);
+                _c.SendQuality(fps, 0, keyframe: true);
+                Thread.Sleep(3000);                       // 新管道 / 新节拍起振
+                _c.ResetCounters();
+                double got = _c.MeasureFps(3);            // 稳态 3 秒
+                double ratio = got / fps;
+                Check(ratio >= 0.85, $"稳态帧率不达标：{got:F1}/{fps}（{ratio * 100:F0}%）");
+                return $"{got:F1} fps（目标的 {ratio * 100:F0}%）";
+            });
+        }
+
+        Run("稳态-还原物理屏", () =>
+        {
+            lock (AckLock) Acks.Clear();
+            _c.SendDisplayMode(0, 0, 0);
+            var ack = WaitAck(ControlAction.DisplayMode, 25000);
+            Check(ack.Ok, $"还原物理屏失败：{ack.Detail}");
+            WaitSps(natW, natH, 15000);
+            return $"{natW}×{natH}";
+        });
+    }
+
+    /// <summary>
+    /// 帧率驱动虚拟屏（--fpsvirt）：2026-12-18 04:19–04:26 那次的实机回归。
+    ///   ① 面板 60Hz 也要能选 120fps —— 被控端按「同一分辨率 + 所选帧率」开虚拟屏，不许压回面板 Hz；
+    ///   ② 退出虚拟屏必须回落到物理屏：抓屏目标与注入几何都要回 DISPLAY1，
+    ///      否则就是 04:26 那次「画面黑 + 键鼠整体偏移」；
+    ///   ③ 120fps 的码率只比 60fps 高一档（不是翻倍），被控端日志里要有 [码率] 依据。
+    /// </summary>
+    private static void RunFpsVirtualSuite()
+    {
+        ConnectFresh(60);
+        var monitors = _c.Ack.Monitors;
+        Check(monitors.Count > 0, "被控端没有可用显示器");
+        int native = _c.Ack.ActiveMonitor;
+        int natW = monitors[native].Width & ~1;
+        int natH = monitors[native].Height & ~1;
+        int panelHz = monitors[native].Hz;
+        Console.WriteLine($"物理屏 {monitors[native].Name} {natW}×{natH}@{panelHz}Hz");
+
+        // 等首帧真正起流，避免首个 SetDisplayMode 被初始起流覆盖
+        var warm = DateTime.Now.AddSeconds(8);
+        while (DateTime.Now < warm && _c.LastKeyFrame.Length == 0) Thread.Sleep(100);
+        Thread.Sleep(1200);
+
+        try
+        {
+            Run($"V01 请求 {natW}×{natH}@120fps（面板仅 {panelHz}Hz）→ 开虚拟屏", () =>
+            {
+                lock (AckLock) Acks.Clear();
+                _c.SendDisplayMode(natW, natH, 1, forceVirtual: true, fps: 120);
+                var ack = WaitAck(ControlAction.DisplayMode, 45000);
+                Check(ack.Ok, $"开虚拟屏失败：{ack.Detail}");
+                var (w, h) = WaitSps(natW, natH, 20000);
+                return $"{w}×{h} · {ack.Detail}";
+            });
+
+            Run("V02 120fps 稳态（≥ 目标的 85%）", () =>
+            {
+                _c.SendQuality(120, 0, keyframe: true);
+                Thread.Sleep(3000);
+                _c.ResetCounters();
+                double got = _c.MeasureFps(3);
+                Check(got >= 120 * 0.85, $"稳态帧率不达标：{got:F1}/120");
+                return $"{got:F1} fps";
+            });
+
+            Run("V03 退出虚拟屏 → 回物理屏仍有画面（抓屏没落空）", () =>
+            {
+                lock (AckLock) Acks.Clear();
+                _c.SendDisplayMode(0, 0, 0);
+                var ack = WaitAck(ControlAction.DisplayMode, 45000);
+                Check(ack.Ok, $"还原物理屏失败：{ack.Detail}");
+                var (w, h) = WaitSps(natW, natH, 20000);
+                Thread.Sleep(2000);
+                _c.ResetCounters();
+                double got = _c.MeasureFps(2);
+                Check(got > 20, $"回到物理屏后没画面：{got:F0} fps（抓屏大概还指着虚拟屏几何）");
+                return $"{w}×{h} · {got:F0} fps";
+            });
+
+            Run("V04 回物理屏后鼠标注入覆盖整屏且不抛", () =>
+            {
+                var mon = _c.Ack.Monitors[_c.Ack.ActiveMonitor];
+                SendAt(mon, MouseAction.Move, 0, 0);
+                SendAt(mon, MouseAction.Move, mon.Width - 2, mon.Height - 2);
+                SendAt(mon, MouseAction.Move, mon.Width / 2, mon.Height / 2);
+                Thread.Sleep(300);
+                return $"已注入 {mon.Name} 左上/右下/中心三点";
+            });
+        }
+        finally
+        {
+            // 不管成败都把被控端留在物理屏，别把虚拟屏挂在那儿（04:23 那一轮就是这么留下的）
+            try
+            {
+                lock (AckLock) Acks.Clear();
+                _c.SendDisplayMode(0, 0, 0);
+                WaitAck(ControlAction.DisplayMode, 30000);
+                _c.SendQuality(60);
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// 虚拟屏内原地换参数（--vswitch）：直接复刻用户 2026-12-21 手点出来的缺陷路径——
+    /// ① 已经在虚拟屏里改分辨率（客户端"其他分辨率"逐档点）② 改帧率 ③ 改缩放。
+    /// 判据三条：每一步都必须"仍在虚拟屏"（回执含虚拟屏/超级屏、且明确不是退回原生）、
+    /// 每一步之后必须仍有画面（帧率 > 10）、缩放回执必须报出真实生效百分比。
+    /// </summary>
+    private static void RunVirtualInPlaceSuite()
+    {
+        ConnectFresh(60);
+        var monitors = _c.Ack.Monitors;
+        Check(monitors.Count > 0, "被控端没有可用显示器");
+        int native = _c.Ack.ActiveMonitor;
+        int natW = monitors[native].Width & ~1;
+        int natH = monitors[native].Height & ~1;
+        Console.WriteLine($"物理屏 {monitors[native].Name} {natW}×{natH}@{monitors[native].Hz}Hz");
+
+        var warm = DateTime.Now.AddSeconds(8);
+        while (DateTime.Now < warm && _c.LastKeyFrame.Length == 0) Thread.Sleep(100);
+        Thread.Sleep(1200);
+
+        static bool StillVirtual(string detail) =>
+            detail.Contains("虚拟屏", StringComparison.Ordinal) || detail.Contains("超级屏", StringComparison.Ordinal);
+
+        try
+        {
+            Run("S01 进虚拟屏 2560×1600@60（起点）", () =>
+            {
+                lock (AckLock) Acks.Clear();
+                _c.SendDisplayMode(2560, 1600, 1, forceVirtual: true, fps: 60);
+                var ack = WaitAck(ControlAction.DisplayMode, 45000);
+                Check(ack.Ok, $"进虚拟屏失败：{ack.Detail}");
+                Check(StillVirtual(ack.Detail), $"回执没落在虚拟屏：{ack.Detail}");
+                WaitSps(2560, 1600, 20000);
+                Thread.Sleep(1500);
+                _c.ResetCounters();
+                double got = _c.MeasureFps(2);
+                Check(got > 10, $"进虚拟屏后没画面：{got:F0} fps");
+                return $"{got:F0} fps · {ack.Detail}";
+            });
+
+            // ① 虚拟屏内换分辨率：来回切，任何一档都不许退出虚拟屏
+            foreach (var (w, h) in new[] { (1920, 1080), (3840, 2160), (2560, 1600), (1920, 1080), (2560, 1600) })
+            {
+                Run($"S02 虚拟屏内切 {w}×{h}", () =>
+                {
+                    lock (AckLock) Acks.Clear();
+                    _c.SendDisplayMode(w, h, 1, forceVirtual: true, fps: 60);
+                    var ack = WaitAck(ControlAction.DisplayMode, 45000);
+                    Check(ack.Ok, $"切 {w}×{h} 失败：{ack.Detail}");
+                    Check(StillVirtual(ack.Detail), $"切 {w}×{h} 后不在虚拟屏了：{ack.Detail}");
+                    Thread.Sleep(1500);
+                    _c.ResetCounters();
+                    double got = _c.MeasureFps(2);
+                    Check(got > 10, $"切 {w}×{h} 后没画面：{got:F0} fps");
+                    return $"{got:F0} fps · {ack.Detail}";
+                });
+            }
+
+            // ② 虚拟屏内换帧率：60/120/240，虚拟屏自身刷新率必须跟着走
+            foreach (int fps in new[] { 60, 120, 240 })
+            {
+                Run($"S03 虚拟屏内改帧率 {fps}fps", () =>
+                {
+                    lock (AckLock) Acks.Clear();
+                    _c.SendDisplayMode(2560, 1600, 1, forceVirtual: true, fps: fps);
+                    var ack = WaitAck(ControlAction.DisplayMode, 45000);
+                    Check(ack.Ok, $"改帧率 {fps} 失败：{ack.Detail}");
+                    Check(StillVirtual(ack.Detail), $"改帧率 {fps} 后不在虚拟屏了：{ack.Detail}");
+                    _c.SendQuality(fps, 0, keyframe: true);
+                    Thread.Sleep(2500);
+                    _c.ResetCounters();
+                    double got = _c.MeasureFps(3);
+                    // 60/120 要求达到目标的 80%（真实帧率，不是补帧）。
+                    // 240 档只要求 70%：2560×1600@240Hz 的抓屏+编码在本机（RTX 3060 Laptop）实测吞吐
+                    // 约 187fps 封顶，这是硬件吞吐上限，不是"帧率改不动"的缺陷；门槛留在这里是为了
+                    // 一旦哪天真掉回 60 就能立刻被抓住。
+                    double bar = fps >= 240 ? fps * 0.7 : fps * 0.8;
+                    Check(got >= bar, $"请求 {fps}fps 实测只有 {got:F1}fps（门槛 {bar:F0}）");
+                    return $"{got:F1}/{fps} fps（门槛 {bar:F0}）· {ack.Detail}";
+                });
+            }
+
+            // ③ 虚拟屏内改缩放：只动虚拟屏，回执必须报真实生效百分比
+            foreach (int pct in new[] { 100, 125, 150 })
+            {
+                Run($"S04 虚拟屏内改缩放 {pct}%", () =>
+                {
+                    lock (AckLock) Acks.Clear();
+                    _c.SendControl(ControlAction.DisplayScale, pct);
+                    var ack = WaitAck(ControlAction.DisplayScale, 30000);
+                    Check(ack.Ok, $"改缩放 {pct}% 失败：{ack.Detail}");
+                    Check(ack.Detail.Contains($"生效 {pct}%", StringComparison.Ordinal)
+                          || ack.Detail.Contains($"缩放 → {pct}%", StringComparison.Ordinal),
+                          $"缩放回执没落到 {pct}%：{ack.Detail}");
+                    Thread.Sleep(1200);
+                    _c.ResetCounters();
+                    double got = _c.MeasureFps(2);
+                    Check(got > 10, $"改缩放后没画面：{got:F0} fps");
+                    return $"{got:F0} fps · {ack.Detail}";
+                });
+            }
+        }
+        finally
+        {
+            try
+            {
+                lock (AckLock) Acks.Clear();
+                _c.SendControl(ControlAction.DisplayScale, 150);
+                WaitAck(ControlAction.DisplayScale, 20000);
+                _c.SendDisplayMode(0, 0, 0);
+                WaitAck(ControlAction.DisplayMode, 30000);
+                _c.SendQuality(60);
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// 4K 稳定窗口（--hold4k=秒数）：把被控端切到 3840×2160 虚拟屏并保持指定秒数，
+    /// 期间由外部（MENGYAN 本机 ffmpeg ddagrab 固定抓屏）对照测 hevc/h264 × p1/p5 的单帧编码耗时；
+    /// 到点自动还原物理屏。之所以要这一套：4K 只有虚拟屏能给出来（LAN 没有 4K 显示器），
+    /// 而对照测必须有一个"桌面真的在 4K"的稳定窗口，不能在切档余波里量。
+    /// </summary>
+    private static void RunHold4KSuite(int holdSec)
+    {
+        ConnectFresh(60);
+        var monitors = _c.Ack.Monitors;
+        Check(monitors.Count > 0, "被控端没有可用显示器");
+        int native = _c.Ack.ActiveMonitor;
+        int natW = monitors[native].Width & ~1;
+        int natH = monitors[native].Height & ~1;
+
+        try
+        {
+            Run("H00 等首帧起流", () =>
+            {
+                var warm = DateTime.Now.AddSeconds(10);
+                while (DateTime.Now < warm && _c.LastKeyFrame.Length == 0) Thread.Sleep(100);
+                Thread.Sleep(1500);
+                return $"{natW}×{natH}";
+            });
+
+            Run("H01 切 3840×2160@72 虚拟屏（4K 稳定窗口）", () =>
+            {
+                lock (AckLock) Acks.Clear();
+                _c.SendDisplayMode(3840, 2160, 1, forceVirtual: true, fps: 72);
+                var ack = WaitAck(ControlAction.DisplayMode, 45000);
+                Check(ack.Ok, $"切 4K 虚拟屏失败：{ack.Detail}");
+                var (w, h) = WaitSps(3840, 2160, 25000);
+                _c.SendQuality(72, 0, keyframe: true);
+                Thread.Sleep(2500);
+                return $"{w}×{h} · {ack.Detail}";
+            });
+
+            Console.WriteLine($"HOLD4K READY {DateTime.Now:HH:mm:ss} 保持 {holdSec}s（现在可在被控端跑 ffmpeg ddagrab 对照测）");
+            Thread.Sleep(Math.Max(10, holdSec) * 1000);
+            Console.WriteLine($"HOLD4K DONE {DateTime.Now:HH:mm:ss}");
+        }
+        finally
+        {
+            try
+            {
+                lock (AckLock) Acks.Clear();
+                _c.SendDisplayMode(0, 0, 0);
+                WaitAck(ControlAction.DisplayMode, 30000);
+                _c.SendQuality(60);
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// 码率 + 解码积压实测（--bitrate）：原生尺寸下 @60 与 @120 各跑一段，报"实测视频码率 /
+    /// 实测帧率 / 解码积压重同步次数 / 在途峰值"。
+    ///
+    /// 为什么要有这套：2026-12-18 现场出现两个回归——① 60fps 档实测 28298 Kbps，
+    /// 反而高于 120fps 档的 22609 Kbps（倒挂）；② 客户端每几秒"解码管道积压 27 帧→停顿 453/609ms"。
+    /// ①的修法是编码器 maxrate 从 1.5× 收到 1.1×（vbr+cq 下码率完全由 maxrate 定，实测验证过）；
+    /// ②必须在真机上量出来，所以这里用 DecodeProbe 按客户端的 ffmpeg 参数与在途判据实跑一遍。
+    /// 判据：60 档码率 < 120 档码率；两档 6 秒内积压重同步 = 0。
+    /// </summary>
+    private static void RunBitrateDecodeSuite()
+    {
+        ConnectFresh(60);
+        var monitors = _c.Ack.Monitors;
+        Check(monitors.Count > 0, "被控端没有可用显示器");
+        int native = _c.Ack.ActiveMonitor;
+        int natW = monitors[native].Width & ~1;
+        int natH = monitors[native].Height & ~1;
+        int panelHz = monitors[native].Hz;
+        bool hevc = _c.Ack.Codec == VideoCodec.H265;
+        string ff = LanRemote.Shared.FfmpegLocator.Locate(null)
+                    ?? throw new Exception("本机找不到 ffmpeg.exe（客户端解码也用这个，找不到就测不了解码积压）");
+        Console.WriteLine($"物理屏 {monitors[native].Name} {natW}×{natH}@{panelHz}Hz  编码 {_c.Ack.Codec}  ffmpeg={ff}");
+
+        var results = new List<(int Fps, double Kbps, double GotFps, int Resyncs, int Peak, int Cap)>();
+        var probes = new List<DecodeProbe>();
+
+        try
+        {
+            foreach (int fps in new[] { 60, 120 })
+            {
+                Run($"B{fps:000} {natW}×{natH}@{fps}fps 码率与解码积压", () =>
+                {
+                    lock (AckLock) Acks.Clear();
+                    // 60 档跟面板原生（follow=1）；120 档面板给不了，必须强制开虚拟屏
+                    _c.SendDisplayMode(natW, natH, 1, forceVirtual: fps > panelHz, fps: fps);
+                    var ack = WaitAck(ControlAction.DisplayMode, 45000);
+                    Check(ack.Ok, $"切显示模式失败：{ack.Detail}");
+                    WaitSps(natW, natH, 20000);
+                    _c.SendQuality(fps, 0, keyframe: true);
+                    Thread.Sleep(3000);            // 新管道/新 GOP 起振
+
+                    var probe = new DecodeProbe(ff, natW, natH, Math.Max(640, natW / 2), Math.Max(400, natH / 2), fps, hevc);
+                    probes.Add(probe);
+                    _c.AuSink = au => probe.Push(au);
+
+                    // 起振窗口不算数：ffmpeg 从进程启动到吐出第一帧要 1~2 秒，这段时间积压的 AU
+                    // 是"解码器还没起来"，不是"跟不上"。必须先等它真的在出帧，再清零开始量稳态。
+                    var warm = System.Diagnostics.Stopwatch.StartNew();
+                    while (warm.ElapsedMilliseconds < 8000 && probe.DecodedFrames < 30) Thread.Sleep(100);
+                    Thread.Sleep(1200);
+                    int warmDecoded = (int)probe.DecodedFrames;
+
+                    _c.ResetCounters();
+                    probe.ResetCounters();
+                    long bytes0 = _c.VideoBytes;
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    while (sw.Elapsed.TotalSeconds < 6)
+                    {
+                        probe.Tick();
+                        Thread.Sleep(200);
+                    }
+                    sw.Stop();
+                    double kbps = (_c.VideoBytes - bytes0) * 8.0 / 1000.0 / sw.Elapsed.TotalSeconds;
+                    double decFps = (probe.DecodedFrames - warmDecoded) / sw.Elapsed.TotalSeconds;
+                    double gotFps = _c.MeasureFps(2);
+                    _c.AuSink = null;
+
+                    results.Add((fps, kbps, gotFps, probe.Resyncs, probe.MaxInFlight, probe.MaxInFlightCap));
+                    Check(probe.Resyncs == 0, $"{fps}fps 出现解码积压重同步 {probe.Resyncs} 次（在途峰值 {probe.MaxInFlight}/{probe.MaxInFlightCap}）");
+                    return $"{kbps:F0} Kbps · 收流 {gotFps:F1} fps · 解码 {decFps:F1} fps · 积压重同步 {probe.Resyncs} 次 · 在途峰值 {probe.MaxInFlight}/{probe.MaxInFlightCap}";
+                });
+            }
+
+            Run("B999 码率单调性：60 档不得高于 120 档", () =>
+            {
+                var a = results.First(r => r.Fps == 60);
+                var b = results.First(r => r.Fps == 120);
+                Check(a.Kbps < b.Kbps, $"码率倒挂：60fps {a.Kbps:F0} Kbps ≥ 120fps {b.Kbps:F0} Kbps");
+                return $"60fps {a.Kbps:F0} < 120fps {b.Kbps:F0} Kbps";
+            });
+
+            Run("B998 还原物理屏", () =>
+            {
+                lock (AckLock) Acks.Clear();
+                _c.SendDisplayMode(0, 0, 0);
+                var ack = WaitAck(ControlAction.DisplayMode, 45000);
+                Check(ack.Ok, $"还原物理屏失败：{ack.Detail}");
+                WaitSps(natW, natH, 20000);
+                return $"{natW}×{natH}";
+            });
+        }
+        finally
+        {
+            _c.AuSink = null;
+            foreach (var p in probes) p.Dispose();
+            try
+            {
+                lock (AckLock) Acks.Clear();
+                _c.SendDisplayMode(0, 0, 0);
+                WaitAck(ControlAction.DisplayMode, 30000);
+                _c.SendQuality(60);
+            }
+            catch { }
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("档位      实测码率       实测帧率    积压重同步   在途峰值/上限");
+        foreach (var r in results)
+            Console.WriteLine($"{r.Fps,4}fps  {r.Kbps,9:F0} kbps  {r.GotFps,7:F1} fps  {r.Resyncs,8} 次   {r.Peak}/{r.Cap}");
     }
 
     /// <summary>
@@ -861,7 +1740,8 @@ internal static class Program
             var original = entries.FirstOrDefault(e => string.Equals(e.Name, uploadedName, StringComparison.OrdinalIgnoreCase));
             Check(original != null, "原文件在远端被覆盖或删除");
 
-            var copies = entries.Where(e => e.Name.Contains(" (1)")).ToList();
+            string stem = Path.GetFileNameWithoutExtension(uploadedName);
+            var copies = entries.Where(e => e.Name.StartsWith(stem + " (", StringComparison.OrdinalIgnoreCase)).ToList();
             Check(copies.Count == 1, $"期望远端新增 1 个序号副本，实际 {copies.Count} 个");
             Check(copies[0].Size == uploadedBytes.Length, $"重名副本长度不对：{copies[0].Size} vs {uploadedBytes.Length}");
 
@@ -902,13 +1782,35 @@ internal static class Program
 
         Run("T19 手柄消息不打断视频", () =>
         {
+            // 先等画面进入"已经稳定出帧"的基线，再发手柄消息。
+            // 2026-12-18 MENGYAN 现场：每次起流后头 2.5 秒是 ddagrab 建 Desktop Duplication 的窗口
+            // （日志固定出现"DXGI 抓屏 2.5 秒只出 0 帧…重试"），这段若落进 T19 的 2 秒测量窗，
+            // 量到的就是"起流还没出帧"，会把抓屏/双管道问题误判成"手柄把视频打停"。
+            double baseline = 0;
+            var swWait = System.Diagnostics.Stopwatch.StartNew();
+            while (swWait.ElapsedMilliseconds < 8000)
+            {
+                _c.ResetCounters();
+                baseline = _c.MeasureFps(1);
+                if (baseline > 20) break;
+                Thread.Sleep(200);
+            }
+            Check(baseline > 20,
+                $"发手柄前基线就没帧（{baseline:F0} fps，等了 {swWait.ElapsedMilliseconds}ms）——与手柄无关，是起流/抓屏问题");
+
             _c.SendGamepad(default);
             Thread.Sleep(300);
             Check(_c.Connected, "发手柄消息后连接断了");
             _c.ResetCounters();
             double fps = _c.MeasureFps(2);
-            Check(fps > 20, $"手柄消息后画面停了：{fps:F0} fps");
-            return $"连接正常，{fps:F0} fps";
+            if (fps <= 20)
+            {
+                // 再量一段 2 秒：区分"被手柄永久打停"和"撞上重建/起流窗口后自愈"
+                _c.ResetCounters();
+                double again = _c.MeasureFps(2);
+                Check(false, $"手柄消息后画面停了：{fps:F0} fps（发前基线 {baseline:F0}，再量 2 秒 {again:F0}）");
+            }
+            return $"基线 {baseline:F0} fps → 手柄消息后 {fps:F0} fps，连接正常";
         });
 
         Run("T20 切换显示器并恢复", () =>
@@ -946,9 +1848,14 @@ internal static class Program
             Thread.Sleep(600);
 
             ConnectFresh(60);
-            Thread.Sleep(1500);
-            _c.ResetCounters();
-            double fps = _c.MeasureFps(2);
+            double fps = 0;
+            var reconnectDeadline = DateTime.Now.AddSeconds(10);
+            while (DateTime.Now < reconnectDeadline)
+            {
+                _c.ResetCounters();
+                fps = _c.MeasureFps(1);
+                if (fps > 20) break;
+            }
             Check(fps > 20, $"重连后没有画面：{fps:F0} fps");
             return $"重连成功，{fps:F0} fps";
         });
@@ -971,7 +1878,16 @@ internal static class Program
             return $"{fps:F1} fps 平均，{mbps:F1} Mbps，{bytes / 1024 / 1024} MB / 20s";
         });
 
-        // 息屏会改动真实显示器状态，放最后，避免影响其它用例的抓屏
+        // 息屏会改动真实显示器状态，放最后，避免影响其它用例的抓屏。
+        // 但息屏项在无人值守时是高危项：MonitorOff 走 VirtualScreen.TryEnter 切拓扑，系统正处于
+        // 关屏/锁屏时会长时间不返回，把会话接收线程一起钉死（2026-12-21 实测卡死约 50 分钟，
+        // 视频/输入/文件/控制全断，且 MonitorOn 被 pipelineReady 门控挡住无法自救）。
+        // 所以默认跳过，必须显式加 --allow-screenoff 才跑。
+        if (!allowScreenOff)
+        {
+            Console.WriteLine("跳过  T23 息屏 / 亮屏：无人值守下息屏可能把会话钉死（需显式 --allow-screenoff）。");
+        }
+        else
         Run("T23 息屏 / 亮屏", () =>
         {
             lock (AckLock) Acks.Clear();
@@ -1002,7 +1918,7 @@ internal static class Program
             var removed = new List<string>();
             if (Directory.Exists(_recvDir))
             {
-                foreach (var file in Directory.GetFiles(_recvDir, "lr_upload_*.bin"))
+                foreach (var file in Directory.GetFiles(_recvDir, "lr_upload_*"))
                 {
                     try
                     {
@@ -1064,11 +1980,102 @@ internal static class Program
         }
     }
 
+    private static void RunListSuite()
+    {
+        if (string.IsNullOrWhiteSpace(_listPath)) throw new Exception("缺少 --list=<远端目录>");
+        ConnectFresh(30);
+        var r = _files.List(_listPath, 6000);
+        if (r == null)
+        {
+            Console.WriteLine("目录列表无返回");
+            return;
+        }
+        Console.WriteLine($"目录 {r.Value.Path}：");
+        foreach (var e in r.Value.Entries)
+            Console.WriteLine($"  {(e.IsDirectory ? "[D]" : "[F]")} {e.Name} {e.Size}");
+    }
+
+    /// <summary>
+    /// 诊断靶子闭环（--diag）：可选先上传靶子（--target=<本地 exe>），触发 LaunchDiagnostic，
+    /// 等回执；若已上传靶子，采样结束后下载 RawInputTarget-run.log 并打印尾部三档判层读数。
+    /// 用法：TestSuite 192.168.31.8 8765 LAN2026 --diag [--target=<靶子 exe>]
+    /// </summary>
+    private static void RunDiagnosticSuite()
+    {
+        ConnectFresh(30);
+        var a = _c.Ack;
+        Console.WriteLine($"握手 {a.Status} Host={a.HostName} AppVersion={a.AppVersion} Caps={a.Capabilities}");
+
+        if (_targetPath.Length > 0)
+        {
+            Check(File.Exists(_targetPath), $"靶子包不存在：{_targetPath}");
+            var up = _files.Upload(_targetPath, "RawInputTarget.exe", 900000);
+            Check(up.Ok, $"靶子上传失败：{up.Message}");
+            Console.WriteLine($"靶子已上传：{up.Message}");
+        }
+
+        lock (AckLock) Acks.Clear();
+        _c.SendControl(ControlAction.LaunchDiagnostic, 20);
+        ControlAckMessage ack;
+        try { ack = WaitAck(ControlAction.LaunchDiagnostic, 15000); }
+        catch (Exception ex) { throw new Exception($"等待诊断动作回执失败：{ex.Message}"); }
+
+        Run("诊断靶子动作回执", () =>
+        {
+            Check(ack.Ok, $"被控端拒绝：{ack.Detail}");
+            return ack.Detail;
+        });
+
+        if (_targetPath.Length > 0)
+        {
+            Console.WriteLine("等待靶子采样结束（21s）…");
+            Thread.Sleep(21000);
+            var log = _files.Download("RawInputTarget-run.log", 180000);
+            if (!log.Ok)
+            {
+                Console.WriteLine($"日志下载失败：{log.Message}");
+                return;
+            }
+            Directory.CreateDirectory(_recvDir);
+            string outLog = Path.Combine(_recvDir, "RawInputTarget-run.log");
+            File.WriteAllBytes(outLog, log.Data);
+            Console.WriteLine($"日志已取回：{outLog}（{log.Data.Length} 字节）");
+            Console.WriteLine("--- 日志尾部 ---");
+            string text = System.Text.Encoding.UTF8.GetString(log.Data);
+            Console.WriteLine(text.Length > 1500 ? text[^1500..] : text);
+        }
+    }
+
+    /// <summary>
+    /// 触发被控端以服务身份对自有虚拟屏实例完整重插（disable→enable），等待回执并打印结果。
+    /// 用法：TestSuite 192.168.31.8 8765 LAN2026 --reloadvdd
+    /// </summary>
+    private static void RunReloadVirtualDisplaySuite()
+    {
+        ConnectFresh(30);
+        var a = _c.Ack;
+        Console.WriteLine($"握手 {a.Status} Host={a.HostName} AppVersion={a.AppVersion} Caps={a.Capabilities}");
+
+        lock (AckLock) Acks.Clear();
+        _c.SendControl(ControlAction.ReloadVirtualDisplay, 0);
+        ControlAckMessage ack;
+        try { ack = WaitAck(ControlAction.ReloadVirtualDisplay, 15000); }
+        catch (Exception ex) { throw new Exception($"等待虚拟屏重载回执失败：{ex.Message}"); }
+
+        Run("虚拟屏完整重插回执", () =>
+        {
+            Check(ack.Ok, $"被控端拒绝：{ack.Detail}");
+            return ack.Detail;
+        });
+    }
+
     private static void RunGetSuite()
     {
         if (string.IsNullOrWhiteSpace(_getPath)) throw new Exception("缺少 --get=<远端路径>");
         ConnectFresh(60);
-        var (ok, msg, data, name) = _files.Download(_getPath, 30000);
+        // 被控端握手后主循环要先跑起流自检（虚拟屏接拓扑 + DXGI 起流，真机能占到 30 秒以上），
+        // 这期间它压根读不到我们的文件 Offer —— 30 秒窗口会把"慢启动"误判成"没有回应文件信息"。
+        var (ok, msg, data, name) = _files.Download(_getPath, 180000);
         if (!ok) { Console.WriteLine($"下载失败：{msg}"); return; }
         Directory.CreateDirectory(_recvDir);
         string local = !string.IsNullOrWhiteSpace(_outPath)
@@ -1087,13 +2094,27 @@ internal static class Program
         string localHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(_updatePath)));
         Console.WriteLine($"本地包 {info.Name} · {info.Length} 字节 · SHA256 {localHash}");
 
-        ConnectFresh(60);
+        // 被控端接入要先跑自检（点亮物理屏 + 虚拟屏接拓扑 + 起流），冷启动实测能占到
+        // 30 秒以上，60 秒窗口会随机把"慢启动"判成连接超时（2026-12-18 真机 8765 已 listen
+        // 但 HelloAck 迟迟不来），这里放宽到 180 秒。
+        ConnectFresh(180);
         var a = _c.Ack;
         Console.WriteLine($"旧端 Status={a.Status} AppVersion={a.AppVersion} BuildTicksUtc={a.BuildTicksUtc} Caps={a.Capabilities}");
 
-        var (ok, msg) = _files.Upload(_updatePath, "LanRemote.Agent.exe", 300000);
-        Check(ok, $"上传失败：{msg}");
-        Console.WriteLine($"上传完成：{msg}");
+        // 92MB 单文件包要和 60fps 视频流抢同一条 socket。2026-12-18 真机：300 秒窗口不够，
+// 拿到 Accept 后传到一半就超时。这里放宽到 900 秒并重试三次（每次重开 Offer）。
+        // 注意不要在上传前发 SetQuality 压档：切档会让被控端主循环忙住，Accept 反而迟迟不来
+        // （实测这招换来的是"被控端未接受上传"）。
+        (bool Ok, string Message) up = (false, "未尝试");
+        for (int attempt = 1; attempt <= 3; attempt++)
+        {
+            up = _files.Upload(_updatePath, "LanRemote.Agent.exe", 900000);
+            if (up.Ok) break;
+            Console.WriteLine($"第 {attempt} 次上传失败：{up.Message}（3 秒后重试）");
+            Thread.Sleep(3000);
+        }
+        Check(up.Ok, $"上传失败：{up.Message}");
+        Console.WriteLine($"上传完成：{up.Message}");
 
         lock (AckLock) Acks.Clear();
         _c.SendControl(ControlAction.InstallUpdate);

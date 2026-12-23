@@ -538,6 +538,7 @@ public static class AgentService
                 .Replace("__SVC__", Quoted(ServiceName))
                 .Replace("__HB__", Quoted(Path.Combine(dir, "worker.hb")))
                 .Replace("__AGENTLOG__", Quoted(agentLog))
+                .Replace("__EXE__", Quoted(exe))
                 .Replace("__PORT__", port.ToString());
 
             File.WriteAllText(ps1, body, new UTF8Encoding(false));
@@ -626,6 +627,11 @@ if ($state -match 'RUNNING') {
 }
 
 if (-not $healthy) {
+    # First path taken after a power loss: restore the physical panel BEFORE restarting the
+    # service. Without this the box can come back with every panel detached (virtual screen
+    # left in the topology) and the user sees a black screen with a perfectly healthy service.
+    $rd = (& __EXE__ --restore-display 2>&1 | Out-String).Trim()
+    W "restore-display: exit=$LASTEXITCODE $rd"
     & sc.exe stop $svc | Out-Null
     Start-Sleep -Seconds 2
     Get-Process -Name 'LanRemote.Agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

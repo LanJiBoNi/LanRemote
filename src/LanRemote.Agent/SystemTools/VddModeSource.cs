@@ -81,6 +81,70 @@ public static class VddModeSource
     }
 
     /// <summary>
+    /// 确保表里有 (宽,高,刷新率) 三元组；只改文件，不重启驱动（重启由 VddProvisioner 统一做一次）。
+    /// added=true 表示这次真的往表里补了一条。
+    /// </summary>
+    public static bool EnsureExact(int width, int height, int hz, out bool added, out bool reloadOk, out string detail)
+    {
+        lock (Gate)
+        {
+            added = false;
+            reloadOk = false;
+            width &= ~1;
+            height &= ~1;
+            if (width <= 0 || height <= 0 || hz <= 0)
+            {
+                detail = "非法尺寸/刷新率";
+                return false;
+            }
+
+            string path = ConfigPath;
+            if (!File.Exists(path))
+            {
+                detail = $"配置文件不存在：{path}";
+                return false;
+            }
+
+            try
+            {
+                string xml = File.ReadAllText(path);
+                string? updated = VddConfigXml.EnsureModeHz(xml, width, height, hz, out bool didAdd, out string note);
+                if (updated == null)
+                {
+                    detail = $"改写失败：{note}";
+                    Log.Warn("[VDD] " + detail);
+                    return false;
+                }
+
+                if (!didAdd)
+                {
+                    detail = note;
+                    return true;
+                }
+
+                string backup = $"{path}.bak-{DateTime.Now:yyyyMMdd-HHmmss}";
+                try { File.Copy(path, backup, overwrite: true); } catch { /* 备份失败不挡主线 */ }
+
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, updated, new System.Text.UTF8Encoding(false));
+                File.Copy(tmp, path, overwrite: true);
+                try { File.Delete(tmp); } catch { /* 忽略 */ }
+
+                added = true;
+                detail = $"{note}（备份 {System.IO.Path.GetFileName(backup)}）";
+                Log.Info("[VDD] " + detail);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                detail = $"改写 {path} 失败：{ex.Message}（多为只读/无权限）";
+                Log.Warn("[VDD] " + detail);
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
     /// 确保 XML 里有这一档：有 → 什么都不做（返回 true）；没有 → 加进去并重启驱动。
     /// added=true 表示本次真的改了文件。reloadOk=false 表示文件改了但驱动没重载成功
     /// （多为没有管理员权限），调用方必须把它当失败如实上报，不能以为模式已经可用。
@@ -175,37 +239,75 @@ public static class VddModeSource
         }
     }
 
-    /// <summary>重启虚拟屏设备实例，让新加的模式表被驱动真正载入。</summary>
+    /// <summary>重启虚拟屏设备实例，让新加的模式表被驱动真正载入。与 ReplugFull 共用 Gate，避免并发重插同一实例。</summary>
     public static bool ReloadDriver(out string detail)
     {
-        var sb = new System.Text.StringBuilder();
-
-        var (code, output) = Run("pnputil.exe", $"/restart-device \"{InstanceId}\"");
-        sb.Append($"restart-device → exit={code} {Trim(output)}");
-        bool ok = code == 0;
-
-        if (!ok)
+        lock (Gate)
         {
-            // 有些系统对 IddCx 设备不接受 restart，退回 disable + enable
+            var sb = new System.Text.StringBuilder();
+
+            var (code, output) = Run("pnputil.exe", $"/restart-device \"{InstanceId}\"");
+            sb.Append($"restart-device → exit={code} {Trim(output)}");
+            bool ok = code == 0;
+
+            if (!ok)
+            {
+                // 有些系统对 IddCx 设备不接受 restart，退回 disable + enable
+                var (c1, o1) = Run("pnputil.exe", $"/disable-device \"{InstanceId}\" /force");
+                sb.Append($"；disable-device → exit={c1} {Trim(o1)}");
+                var (c2, o2) = Run("pnputil.exe", $"/enable-device \"{InstanceId}\"");
+                sb.Append($"；enable-device → exit={c2} {Trim(o2)}");
+                ok = c1 == 0 && c2 == 0;
+            }
+
+            if (!ok)
+            {
+                detail = $"驱动没重启成功（需要管理员权限，或实例号 {InstanceId} 不对）：{sb}";
+                Log.Warn("[VDD] " + detail);
+                return false;
+            }
+
+            // 给驱动一点时间把新表挂上去；之后由调用方用 EnumDisplaySettings 轮询"模式真的出现了"才算数
+            Thread.Sleep(1200);
+            detail = $"驱动已重启（{sb}）";
+            Log.Info("[VDD] " + detail);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// 完整重插虚拟屏实例：直接 disable→enable（不先走 restart-device）。
+    /// 用于实例已被禁用（Code 22）或 IddCx 会话退化、restart 拉不活的场景。
+    /// disable 失败不阻塞（设备可能本就处于禁用态），以 enable 退出码为准；
+    /// 调用方需具备 LocalSystem / 管理员身份，否则两步都会被拒绝。
+    /// </summary>
+    public static bool ReplugFull(out string detail)
+    {
+        lock (Gate)
+        {
+            var sb = new System.Text.StringBuilder();
+
             var (c1, o1) = Run("pnputil.exe", $"/disable-device \"{InstanceId}\" /force");
-            sb.Append($"；disable-device → exit={c1} {Trim(o1)}");
+            sb.Append($"disable-device → exit={c1} {Trim(o1)}");
+            Thread.Sleep(800);
+
             var (c2, o2) = Run("pnputil.exe", $"/enable-device \"{InstanceId}\"");
             sb.Append($"；enable-device → exit={c2} {Trim(o2)}");
-            ok = c1 == 0 && c2 == 0;
-        }
 
-        if (!ok)
-        {
-            detail = $"驱动没重启成功（需要管理员权限，或实例号 {InstanceId} 不对）：{sb}";
-            Log.Warn("[VDD] " + detail);
-            return false;
-        }
+            bool ok = c2 == 0;
+            if (!ok)
+            {
+                detail = $"虚拟屏完整重插失败（需要 LocalSystem/管理员，或实例号 {InstanceId} 不对）：{sb}";
+                Log.Warn("[VDD] " + detail);
+                return false;
+            }
 
-        // 给驱动一点时间把新表挂上去；之后由调用方用 EnumDisplaySettings 轮询"模式真的出现了"才算数
-        Thread.Sleep(1200);
-        detail = $"驱动已重启（{sb}）";
-        Log.Info("[VDD] " + detail);
-        return true;
+            // 等 IddCx 会话重新挂桌面；之后由调用方用 CCD/GDI 探针复核模式表是否回来。
+            Thread.Sleep(1200);
+            detail = $"虚拟屏已完整重插（{sb}）";
+            Log.Info("[VDD] " + detail);
+            return true;
+        }
     }
 
     private static (int Code, string Output) Run(string exe, string args)

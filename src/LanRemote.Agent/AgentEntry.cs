@@ -38,11 +38,26 @@ public static class AgentEntry
             // 服务模式下没有控制台，设编码会抛异常，忽略即可
         }
 
+        // 显示提交代理：服务/worker 是 SYSTEM，CCD 的 APPLY 只认登录用户（详见 CcdSessionBridge 注释）。
+        // 由 SYSTEM 侧用登录用户令牌拉起本进程，跑完一次提交就退出，不监听端口、不装服务、不提权。
+        if (Array.IndexOf(args, SystemTools.CcdSessionBridge.HelperSwitch) >= 0)
+        {
+            return SystemTools.CcdSessionBridge.RunHelper(args);
+        }
+
         // 只读体检：不切模式、不改配置、不监听端口，打印可 grep 的分辨率链路日志。
         // 必须在提权/服务分流之前返回，避免"只想看一份日志"却把被控端服务拉起来。
         if (Array.IndexOf(args, "--probe-display") >= 0)
         {
             return DisplayProbe.Run(args);
+        }
+
+        // 显示急救入口：断电/强杀后物理屏全黑时，用户或开机任务直接跑这一条。
+        // 不连控制端、不读配置、不装服务、不提权——只做"物理屏挂回 + 虚拟屏摘下 + 物理屏设主屏"。
+        if (Array.IndexOf(args, "--restore-display") >= 0)
+        {
+            // --force：覆盖"物理屏正常 + 有活跃会话 → 跳过"的分级（供现场人工强制）。
+            return DisplaySelfHeal.RunRestoreCli(force: Array.IndexOf(args, "--force") >= 0);
         }
 
         var options = AgentOptions.Parse(args);
@@ -140,14 +155,26 @@ public static class AgentEntry
             // 进程一起来就先清残留，不等控制端连进来：
             // 上次被强杀（Kill/TerminateProcess）不会触发任何收尾，桌面可能还挂着虚拟屏、
             // 物理屏被摘、缩放停在远程值。用户看到的就是"没连就被拉成 2926×1646 / 界面变小"。
+            //
+            // 2026-12-18 现场（MENGYAN 强制关机后重启 → 物理屏全黑，用户在机器前什么都看不到）：
+            // 这里必须先判"上次有没有正常收尾 / 桌面还有没有物理屏"，再决定怎么摘虚拟屏。
+            // 原来的顺序是直接 DetachVirtualIfAttached（非 force）→ 被白名单挡死
+            // （日志「拒绝摘虚拟屏 \\.\DISPLAY36：它是本软件的抓屏目标（白名单保护）」）→
+            // 残留虚拟屏正好是上次的抓屏目标 → 一块物理屏都没挂回来 → 物理屏永远黑着。
             try
             {
-                VirtualScreen.DetachVirtualIfAttached(out string dvResidual);
-                if (!string.IsNullOrEmpty(dvResidual)) Log.Info($"启动自检：{dvResidual}");
+                if (DisplaySelfHeal.RecoverOnStartup(out string healDetail))
+                {
+                    Log.Ok($"启动自愈：{healDetail}");
+                }
+                else if (!string.IsNullOrEmpty(healDetail))
+                {
+                    Log.Info(healDetail);
+                }
             }
             catch (Exception ex)
             {
-                Log.Warn("启动自检摘虚拟屏异常：" + ex.Message);
+                Log.Warn("启动自愈异常：" + ex.Message);
             }
 
             try

@@ -19,6 +19,8 @@ public sealed partial class MainWindow
     {
         public string Text = string.Empty;
         public string? Hint;
+        /// <summary>动态提示：打开菜单/重画时按当前状态求值；优先于固定 <see cref="Hint"/>。</summary>
+        public Func<string?>? HintGetter;
         public Func<bool>? Checked;
         public Action? Invoke;
         public bool Enabled = true;
@@ -56,27 +58,27 @@ public sealed partial class MainWindow
         {
             new()
             {
-                Text = "虚拟屏",
+                Text = "分辨率 / 虚拟屏",
                 Items =
                 {
                     new CcItem
                     {
                         Text = "跟随当前显示屏",
-                        Hint = "按你这台电脑的屏幕分辨率出图",
+                        Hint = "按本机屏尺寸建虚拟屏（物理屏无信号）",
                         Checked = () => _outputMode == OutputMode.ClientScreen,
                         Invoke = () => SetOutputMode(0),
                     },
                     new CcItem
                     {
                         Text = "跟随被控端（原始分辨率）",
-                        Hint = "被控端多少像素就传多少像素",
+                        Hint = "退出虚拟屏，恢复被控端物理屏",
                         Checked = () => _outputMode == OutputMode.Native,
                         Invoke = () => SetOutputMode(1),
                     },
                     new CcItem
                     {
                         Text = "其他分辨率",
-                        Hint = "从低于本机屏幕的档位里挑",
+                        Hint = "选清晰度档位（自动建虚拟屏）",
                         Checked = () => _outputMode == OutputMode.Custom,
                         Invoke = () => SetOutputMode(2),
                     },
@@ -94,10 +96,11 @@ public sealed partial class MainWindow
                         Checked = () => _autoQualitySwitch.IsChecked == true,
                         Invoke = ToggleAutoQuality,
                     },
-                    new CcItem { Text = "144 帧", Checked = () => _autoQualitySwitch.IsChecked != true && _targetFps == 144, Invoke = () => SetFps(144) },
-                    new CcItem { Text = "90 帧", Checked = () => _autoQualitySwitch.IsChecked != true && _targetFps == 90, Invoke = () => SetFps(90) },
-                    new CcItem { Text = "60 帧", Checked = () => _autoQualitySwitch.IsChecked != true && _targetFps == 60, Invoke = () => SetFps(60) },
-                    new CcItem { Text = "30 帧（省电）", Checked = () => _autoQualitySwitch.IsChecked != true && _targetFps == 30, Invoke = () => SetFps(30) },
+                    MakeFpsItem("144 帧", 144),
+                    MakeFpsItem("90 帧", 90),
+                    MakeFpsItem("120 帧", 120),
+                    MakeFpsItem("60 帧", 60),
+                    MakeFpsItem("30 帧（省电）", 30),
                 },
             },
             new()
@@ -166,7 +169,7 @@ public sealed partial class MainWindow
                     new CcItem
                     {
                         Text = "相对鼠标",
-                        Hint = "锁定光标，适合 3D 游戏视角",
+                        HintGetter = RelativeHint,
                         Checked = () => _relativeSwitch.IsChecked == true,
                         Invoke = () => SetSwitch(_relativeSwitch, _relativeSwitch.IsChecked != true, ApplyRelativeMouse),
                     },
@@ -559,12 +562,12 @@ public sealed partial class MainWindow
         if (first != null) HighlightRow(first);
         ShowGroup(new CcGroup
         {
-            Text = "虚拟屏",
+            Text = "分辨率 / 虚拟屏",
             Items =
             {
-                new CcItem { Text = "跟随当前显示屏", Checked = () => _outputMode == OutputMode.ClientScreen, Invoke = () => SetOutputMode(0) },
-                new CcItem { Text = "跟随被控端（原始分辨率）", Checked = () => _outputMode == OutputMode.Native, Invoke = () => SetOutputMode(1) },
-                new CcItem { Text = "其他分辨率（在侧栏挑）", Checked = () => _outputMode == OutputMode.Custom, Invoke = () => SetOutputMode(2) },
+                new CcItem { Text = "跟随当前显示屏", Hint = "按本机屏尺寸建虚拟屏", Checked = () => _outputMode == OutputMode.ClientScreen, Invoke = () => SetOutputMode(0) },
+                new CcItem { Text = "跟随被控端（原始分辨率）", Hint = "退出虚拟屏，恢复物理屏", Checked = () => _outputMode == OutputMode.Native, Invoke = () => SetOutputMode(1) },
+                new CcItem { Text = "其他分辨率（在侧栏挑）", Hint = "自动建虚拟屏", Checked = () => _outputMode == OutputMode.Custom, Invoke = () => SetOutputMode(2) },
             },
         });
     }
@@ -688,11 +691,12 @@ public sealed partial class MainWindow
             FontSize = 13,
         });
 
-        if (!string.IsNullOrEmpty(item.Hint))
+        var hint = item.HintGetter != null ? item.HintGetter() : item.Hint;
+        if (!string.IsNullOrEmpty(hint))
         {
             stack.Children.Add(new TextBlock
             {
-                Text = item.Hint,
+                Text = hint,
                 Foreground = CcMuted,
                 FontSize = 10.5,
                 Margin = new Thickness(0, 2, 0, 0),
@@ -743,14 +747,52 @@ public sealed partial class MainWindow
         ShowToast($"输出画面：{((ComboBoxItem)_outputBox.Items[index]).Content}");
     }
 
+    /// <summary>帧率菜单项：先按当前已知的被控屏刷新率决定能不能点，拉到手再刷一遍（RefreshCcFpsItems）。</summary>
+    private readonly List<(CcItem Item, string Label, int Fps)> _ccFpsItems = new();
+
+    private CcItem MakeFpsItem(string label, int fps)
+    {
+        var item = new CcItem
+        {
+            Text = label,
+            Checked = () => _autoQualitySwitch.IsChecked != true && _targetFps == fps,
+            Invoke = () => SetFps(fps),
+        };
+        _ccFpsItems.Add((item, label, fps));
+        ApplyFpsItemCap(item, label, fps);
+        return item;
+    }
+
+    private void ApplyFpsItemCap(CcItem item, string label, int fps)
+    {
+        int cap = _remoteHz;
+        bool over = cap > 0 && fps > cap;
+        // 2026-12-18 口径：面板 Hz 做不到的帧率不再禁用，而是"点它 = 按同分辨率开虚拟屏跑这个帧率"。
+        // 禁用只能让用户明白"做不到"，他真正要的是"做到"，被控端本来就有这块虚拟屏。
+        item.Enabled = true;
+        item.Text = over ? $"{label}（开虚拟屏 {fps}Hz）" : label;
+        item.Hint = over
+            ? $"被控端面板只有 {cap}Hz：选它会把虚拟屏按 {fps}Hz 建起来（同分辨率），物理屏断开、画面改由虚拟屏输出"
+            : null;
+    }
+
+    private void RefreshCcFpsItems()
+    {
+        foreach (var (item, label, fps) in _ccFpsItems) ApplyFpsItemCap(item, label, fps);
+    }
+
     private void SetFps(int fps)
     {
         for (int i = 0; i < _fpsBox.Items.Count; i++)
         {
-            if (_fpsBox.Items[i] is ComboBoxItem item && item.Content?.ToString() == fps.ToString())
+            // 下拉项文字会被 RefreshFpsLabels 改写成 "60 fps（...）"；按 Tag 里的数值匹配，不能按 Content 字符串。
+            // 超过面板 Hz 的档位也照常选中：由 OnFpsChanged 走"开虚拟屏"那条路（不再在这里拦下来）。
+            if (_fpsBox.Items[i] is ComboBoxItem item && item.Tag is int v && v == fps)
             {
                 _fpsBox.SelectedIndex = i;
-                ShowToast($"帧率：{fps}");
+                ShowToast(_remoteHz > 0 && fps > _remoteHz
+                    ? $"帧率：{fps} fps（面板 {_remoteHz}Hz 不够 → 开虚拟屏）"
+                    : $"帧率：{fps}");
                 return;
             }
         }

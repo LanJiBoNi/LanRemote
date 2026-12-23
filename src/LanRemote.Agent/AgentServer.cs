@@ -1,18 +1,24 @@
 using System.Net;
 using System.Net.Sockets;
 using LanRemote.Shared;
+using LanRemote.Shared.Roles;
 
 namespace LanRemote.Agent;
 
 /// <summary>TCP 监听与连接调度。同一时刻只允许一个控制端会话。</summary>
 public sealed class AgentServer
 {
+    /// <summary>同时存在的会话上限（含尚未通过鉴权的握手连接）；超过就直接关闭新连接，避免线程/连接被刷爆。</summary>
+    private const int MaxConcurrentSessions = 8;
+
     private readonly AgentOptions _options;
     private readonly string? _ffmpegPath;
+    private readonly AuthRateLimiter _authLimiter = new();
+    private readonly object _gate = new();
+    private readonly HashSet<AgentSession> _sessions = new();
     private TcpListener? _listener;
     private Thread? _acceptThread;
     private volatile bool _running;
-    private AgentSession? _session;
 
     public AgentServer(AgentOptions options, string? ffmpegPath)
     {
@@ -20,7 +26,13 @@ public sealed class AgentServer
         _ffmpegPath = ffmpegPath;
     }
 
-    public bool IsBusy => _session != null;
+    public bool IsBusy
+    {
+        get
+        {
+            lock (_gate) return _sessions.Count > 0;
+        }
+    }
 
     public void Start()
     {
@@ -76,32 +88,41 @@ public sealed class AgentServer
                 return;
             }
 
-            bool allowStart = true;
-
-            // 新连接优先：旧会话如果还挂着（对端其实已经掉线、但 TCP 还没超时），
-            // 必须把它踢掉再放新连接进来。否则新连接会被判 Busy 拒掉，
-            // 控制端就出现「显示已连接、画面 0 fps、点哪都没反应」的死状态。
-            var previous = Volatile.Read(ref _session);
-            if (previous != null)
+            // 来源加固：默认只接受私网/本机/组网来源，公网扫描连接直接关掉，不进入握手与会话统计。
+            if (!_options.AllowPublicSource)
             {
-                Log.Warn($"有新控制端接入，先结束旧会话：{previous.RemoteEndPoint}");
-                previous.RequestStop();
-
-                // 最多等 1.2 秒让它把编码器/抓屏释放掉，避免两个 ffmpeg 抢同一块屏
-                for (int i = 0; i < 24 && Volatile.Read(ref _session) != null; i++)
+                IPAddress? remoteAddress = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                if (!SourceAddressPolicy.IsAllowed(remoteAddress))
                 {
-                    Thread.Sleep(50);
+                    Log.Warn($"拒绝非局域网来源连接：{client.Client.RemoteEndPoint}");
+                    try { client.Close(); } catch { /* 忽略 */ }
+                    continue;
                 }
             }
 
-            var session = new AgentSession(client, _options, _ffmpegPath, allowStart);
-            Volatile.Write(ref _session, session);
+            lock (_gate)
+            {
+                if (_sessions.Count >= MaxConcurrentSessions)
+                {
+                    Log.Warn($"并发连接已达上限 {MaxConcurrentSessions}，暂时拒绝新连接");
+                    try { client.Close(); } catch { /* 忽略 */ }
+                    continue;
+                }
+            }
 
+            bool allowStart = true;
+            var session = new AgentSession(client, _options, _ffmpegPath, allowStart, _authLimiter, OnSessionAuthenticated);
+            lock (_gate)
+            {
+                _sessions.Add(session);
+            }
+
+            var newSession = session;
             var thread = new Thread(() =>
             {
                 try
                 {
-                    session.Run();
+                    newSession.Run();
                 }
                 catch (Exception ex)
                 {
@@ -109,7 +130,11 @@ public sealed class AgentServer
                 }
                 finally
                 {
-                    Interlocked.CompareExchange(ref _session, null, session);
+                    lock (_gate)
+                    {
+                        _sessions.Remove(newSession);
+                    }
+                    newSession.MarkExited();
                 }
             })
             {
@@ -118,6 +143,39 @@ public sealed class AgentServer
             };
 
             thread.Start();
+        }
+    }
+
+    /// <summary>
+    /// 先鉴权、再抢占：只有新连接完成 token 校验并拿到握手成功之后，才允许它收掉其它会话。
+    /// 错码/扫描/超时连接不会影响在线会话（它们的清理只关自己的 socket）。
+    /// 保留"新连接优先"的可用性：鉴权通过后旧的半死会话仍会被收干净，避免新连接被判 Busy。
+    /// </summary>
+    private void OnSessionAuthenticated(AgentSession current)
+    {
+        AgentSession[] others;
+        lock (_gate)
+        {
+            others = _sessions.Where(s => !ReferenceEquals(s, current)).ToArray();
+        }
+
+        if (others.Length == 0) return;
+
+        foreach (AgentSession old in others)
+        {
+            Log.Warn($"新控制端已通过鉴权，接管并结束旧会话：{old.RemoteEndPoint}");
+            old.RequestStop();
+        }
+
+        // 最多等 1.2 秒让旧会话把编码器/抓屏释放掉，避免两个 ffmpeg 抢同一块屏。
+        long deadline = Environment.TickCount64 + 1200;
+        foreach (AgentSession old in others)
+        {
+            int remain = (int)Math.Max(0, deadline - Environment.TickCount64);
+            if (!old.WaitExit(remain))
+            {
+                Log.Warn($"旧会话 {old.RemoteEndPoint} 在 1.2s 内未完全退出，由新会话接管逻辑兜底");
+            }
         }
     }
 

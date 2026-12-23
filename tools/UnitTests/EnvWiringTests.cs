@@ -74,26 +74,32 @@ public static class EnvWiringTests
         var sw = Stopwatch.StartNew();
         var dD = wireD.EnsureDecision();
         sw.Stop();
+        Check("④ 默认探测阈值 ≥2000ms（真机实测 575–810ms，800ms 阈值会随机判超时）",
+            EnvSwitches.DefaultProbeTimeoutMs >= 2000, EnvSwitches.DefaultProbeTimeoutMs.ToString());
         Check("④ 判为超时", dD.TimedOut);
         Check("④ 实测耗时未被拖住（<400ms，探针要睡 600ms）", sw.ElapsedMilliseconds < 400, $"{sw.ElapsedMilliseconds}ms");
         Check("④ 超时结果落保守环境", dD.Env != null && dD.Env.ProbeFailed, dD.Env?.DegradeReason);
         Check("④ 兜底原因写明超时", (dD.Env?.DegradeReason ?? string.Empty).Contains("超时", StringComparison.Ordinal));
-        Check("④ 计划退 gdigrab", dD.Plan?.Capture == CapturePath.GdiGrab, dD.Plan?.Capture.ToString());
-        Check("④ 计划退软编", dD.Plan?.Encoder == EncoderKind.Software, dD.Plan?.Encoder.ToString());
-        Check("④ 兜底接管默认关 → 未改动链路", !dD.Applied);
-        Check("④ 自证链写明「只记录不接管」", dD.Chain.Any(l => l.Contains("只记录不接管", StringComparison.Ordinal)));
+        // 2026-12-18 硬口径：探测超时**不得**产出 GdiGrab+Software 采集决策。
+        // 现场 `决策=GdiGrab+Software+Realtime` 就是超时那份"保守环境"算出来的，
+        // 而它一旦真接管，DDA+NVENC 会被换成每帧 BitBlt → 虚拟屏 1800ms 无帧 → 采屏整条垮掉。
+        Check("④ 超时不出采集决策（计划=空）", dD.Plan is null, dD.Plan?.Capture.ToString());
+        Check("④ 自证链写明「探测未完成 → 沿用上次成功决策」",
+            dD.Chain.Any(l => l.Contains("探测未完成 → 沿用上次成功决策", StringComparison.Ordinal)));
+        Check("④ 自证链不再印「保守环境（gdigrab+软编）」这种像已选 GDI 的字样",
+            dD.Chain.All(l => !l.Contains("保守环境（gdigrab+软编）", StringComparison.Ordinal)));
+        Check("④ 未改动链路", !dD.Applied);
         Check("④ 编码器顺序原样（不静默降级成软编）", SameOrder(wireD.ShapeOrder(Legacy(), hevc: false), Legacy()));
 
-        // ───────────── ⑤ 兜底接管=开：软编前置，但仍是一次可回退的"建议" ─────────────
-        Console.WriteLine("EnvWiring ⑤ 兜底接管=开");
+        // ───────────── ⑤ 兜底接管=开 + 超时：同样不许接管（超时一律保持原链路） ─────────────
+        Console.WriteLine("EnvWiring ⑤ 兜底接管=开 + 超时");
         var wireE = new EnvAdaptation(new SlowProbe(SingleNv(), 600),
             new EnvSwitches { ProbeTimeoutMs = 100, FallbackTakeover = true });
         var dE = wireE.EnsureDecision();
         var shapedE = wireE.ShapeOrder(Legacy(), hevc: false);
-        Check("⑤ 兜底接管生效", dE.Applied && dE.FallbackTakeover);
-        Check("⑤ 软编被前置", shapedE.Count == 4 && shapedE[0] == "libx264", string.Join("→", shapedE));
-        Check("⑤ 其余保持原顺序且不重复", shapedE.Skip(1).SequenceEqual(new[] { "h264_nvenc", "h264_qsv", "h264_amf" }),
-            string.Join("→", shapedE));
+        Check("⑤ 超时即便兜底接管=开也不接管", !dE.Applied && !dE.FallbackTakeover, $"Applied={dE.Applied} Fallback={dE.FallbackTakeover}");
+        Check("⑤ 计划为空（不产出 GdiGrab+软编）", dE.Plan is null);
+        Check("⑤ 编码器顺序原样且不重复", SameOrder(shapedE, Legacy()), string.Join("→", shapedE));
 
         // ───────────── ⑥ 正常环境：计划后端前置，其余保序去重 ─────────────
         Console.WriteLine("EnvWiring ⑥ 正常环境 → 计划后端前置");

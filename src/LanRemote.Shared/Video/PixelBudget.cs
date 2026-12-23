@@ -33,6 +33,29 @@ public static class PixelBudget
     /// <summary>ddagrab → scale_cuda → NVENC（缩放与色度转换全在显存里）。</summary>
     public const double GpuScaleMps = 600;
 
+    /// <summary>
+    /// 进程内抓屏（WGC 不可用时的 DXGI 复制 + GPU 转 NV12）→ 裸流管道喂 ffmpeg 那条路的字节吞吐上限（MB/s）。
+    ///
+    /// 这条路和 ddagrab/gdigrab 完全不同：每一帧都要从显存复制到进程内存，再写进 ffmpeg 的 stdin，
+    /// 成本几乎与"每帧字节数"成正比。用"像素/秒"预算去算它会得出明显偏高的帧率。
+    /// 2026-12-18 现场实测（MENGYAN 3840×2160 虚拟屏，客户端 05:34 日志）：
+    ///   1440p 120fps（6.14MB/帧 = 737MB/s）→ 与目标相符（收流 118fps），可持续；
+    ///   4K 72fps（12.44MB/帧 = 896MB/s，是 PixelBudget 600MP/s 算出来的 72）→ 实际只能产 38~50fps，
+    ///   被控端 [分段] S2 从 100ms 一路涨到 700ms（积压线性增长），客户端"收包 38~50、被控编码 16~22ms"。
+    /// 所以取 760MB/s：1440p 120fps（737）刚好在预算内不受影响，4K 按它算出 ~61fps 而不是 72。
+    /// </summary>
+    public const double PipeNv12MBps = 760;
+
+    /// <summary>按"字节吞吐"算可持续帧率（nv12 = 1.5 字节/像素）。</summary>
+    public static int SustainableByBytes(int w, int h, int want, double mbps)
+    {
+        long px = (long)Math.Max(1, w) * Math.Max(1, h);
+        double frameBytes = px * 1.5;
+        if (frameBytes <= 0 || mbps <= 0) return Math.Clamp(want, 15, 240);
+        int cap = (int)Math.Floor(mbps * 1_000_000.0 / frameBytes);
+        return Math.Clamp(cap, 15, Math.Clamp(want, 15, 240));
+    }
+
     /// <summary>按预算能跑到多少帧（未取整、未夹取）。</summary>
     public static double FpsFor(int w, int h, double budgetMps)
     {

@@ -1,9 +1,12 @@
 using LanRemote.Shared;
 using LanRemote.Shared.Audio;
+using LanRemote.Shared.Input;
 using LanRemote.Shared.Roles;
 using LanRemote.Shared.Video;
 using LanRemote.Shared.Net;
 using LanRemote.Shared.Diag;
+using LanRemote.Agent.SystemTools;
+using LanRemote.Agent.Diag;
 using LanRemote.UnitTests;
 
 // 纯策略单元测试：不引第三方框架（构建机可能没外网），退出码 = 失败数。
@@ -221,9 +224,9 @@ Check("对齐标记 ClockAligned 往返一致", alignedBack.ClockAligned, aligne
 Check("对齐偏移 ClockOffsetMs 往返一致", alignedBack.ClockOffsetMs == -37, alignedBack.ClockOffsetMs.ToString());
 Check("带回对齐标记 HasClockAlignment=true", alignedBack.HasClockAlignment, alignedBack.HasClockAlignment.ToString());
 
-// 截掉尾部 5 字节（1 U8 对齐位 + 4 I32 偏移），模拟旧版本只写到 ScalePercent 的短 payload。
+// 截掉尾部 6 字节（1 U8 对齐位 + 4 I32 偏移 + 1 U8 后端字节），模拟旧版本只写到 ScalePercent 的短 payload。
 var alignedBytes = alignedAck.Serialize();
-var legacyTailPayload = alignedBytes[..^5];
+var legacyTailPayload = alignedBytes[..^6];
 HelloAckMessage legacyAlign;
 try
 {
@@ -282,9 +285,9 @@ if (rtAckBack.Monitors.Count == 2)
         $"{m2.Name} {m2.Hz}/{m2.ScalePercent}/{m2.Dpi}");
 }
 
-// ③ 截掉尾段（count×6 字节）模拟旧被控端：解析不抛异常，三字段缺省 0，其余字段正确。
+// ③ 截掉尾段（count×6 显示器字节 + 1 后端字节）模拟旧被控端：解析不抛异常，三字段缺省 0，其余字段正确。
 var rtBytes = rtAck.Serialize();
-var tailLen = rtMonitors.Count * 6;
+var tailLen = rtMonitors.Count * 6 + 1;
 HelloAckMessage strippedAck;
 try
 {
@@ -301,6 +304,30 @@ Check("截尾段：显示器数量与几何保留",
 Check("截尾段：Hz/Scale/Dpi 缺省 0",
     strippedAck.Monitors.All(m => m.Hz == 0 && m.ScalePercent == 0 && m.Dpi == 0));
 
+// ───────────────── 输入后端尾段字节（E1） ─────────────────
+// 新字段在消息最末追加：往返回填一致；旧短载荷缺省 MSG（0），不抛异常。
+Console.WriteLine("HelloAck 输入后端字节");
+
+var backendAck = new HelloAckMessage { Status = HelloStatus.Ok, HostName = "MENGYAN", InputBackend = InputBackendKind.Vhid };
+var backendBack = HelloAckMessage.Parse(backendAck.Serialize());
+Check("输入后端 VHID 往返一致", backendBack.InputBackend == InputBackendKind.Vhid, backendBack.InputBackend.ToString());
+
+// 截掉最末 1 字节（后端字节）：模拟旧被控端没带这段，缺省 MSG。
+var backendBytes = backendAck.Serialize();
+HelloAckMessage noBackend;
+try
+{
+    noBackend = HelloAckMessage.Parse(backendBytes[..^1]);
+    Check("缺后端字节 payload 解析不抛异常", true);
+}
+catch (Exception ex)
+{
+    noBackend = new HelloAckMessage();
+    Check("缺后端字节 payload 解析不抛异常", false, ex.Message);
+}
+Check("缺后端字节缺省 MSG", noBackend.InputBackend == InputBackendKind.Msg, noBackend.InputBackend.ToString());
+Check("完全旧格式 HelloAck 缺省 MSG", legacyParsed.InputBackend == InputBackendKind.Msg, legacyParsed.InputBackend.ToString());
+
 // ④ DisplayInfoMessage 同口径：新往返一致；截尾段旧载荷三字段缺省 0。
 var diMsg = new DisplayInfoMessage { ActiveMonitor = 1, Monitors = rtMonitors };
 var diBack = DisplayInfoMessage.Parse(diMsg.Serialize());
@@ -308,10 +335,11 @@ Check("DisplayInfo 往返：Hz/Scale/Dpi 一致",
     diBack.Monitors.Count == 2 && diBack.Monitors[0].Hz == 120 && diBack.Monitors[1].Dpi == 96,
     $"{diBack.Monitors.Count} 台");
 var diBytes = diMsg.Serialize();
+var diTailLen = rtMonitors.Count * 6;
 DisplayInfoMessage diStripped;
 try
 {
-    diStripped = DisplayInfoMessage.Parse(diBytes[..^tailLen]);
+    diStripped = DisplayInfoMessage.Parse(diBytes[..^diTailLen]);
     Check("DisplayInfo 截尾段解析不抛异常", true);
 }
 catch (Exception ex)
@@ -770,6 +798,42 @@ Check("1920×1080 装进 2560×1600 → 1:1", RenderSizePolicy.FitInto(1920, 108
 // 画面区域还没布局出来：先按 1:1，别算出 0 宽
 Check("画面区域未就绪（0×0）→ 保持原尺寸", RenderSizePolicy.FitInto(2560, 1440, 0, 0) == (2560, 1440));
 
+// ───────────────── 像素对齐落点（RenderSizePolicy.FitDisplay） ─────────────────
+// 现场坏法：画面尺寸对了，但控件被 WPF 等比拉伸到 1448.4 这种非整数尺寸、居中偏移又是 0.5 像素，
+// 整幅画面每帧被重采样一次 —— 文字发虚、细线变灰。契约：宽高偶数、落点整数、永不越界。
+Console.WriteLine("RenderSizePolicy.FitDisplay（像素对齐落点）");
+
+void CheckDisplay(string name, int fw, int fh, int aw, int ah, int exW, int exH, int exX, int exY)
+{
+    var r = RenderSizePolicy.FitDisplay(fw, fh, aw, ah);
+    bool inBounds = r.X >= 0 && r.Y >= 0 && r.W <= aw && r.H <= ah
+                    && r.X + r.W <= aw && r.Y + r.H <= ah;
+    bool even = (r.W & 1) == 0 && (r.H & 1) == 0;
+    bool centered = Math.Abs(r.X * 2 + r.W - aw) <= 2 && Math.Abs(r.Y * 2 + r.H - ah) <= 2;
+    double srcRatio = (double)fw / fh;
+    double err = Math.Abs((double)r.W / r.H - srcRatio) / srcRatio * 100;
+    bool ok = r.W == exW && r.H == exH && r.X == exX && r.Y == exY
+              && inBounds && even && centered && err < 0.5;
+    Check($"{name}：{fw}×{fh} → {r.W}×{r.H} @({r.X},{r.Y})", ok,
+        $"期望 {exW}×{exH} @({exX},{exY})，实际 {r.W}×{r.H} @({r.X},{r.Y})，比例误差 {err:F2}%");
+}
+
+// 1:1 装得下：居中、整数偏移（1448-1920 为负 → 这里换成能装下的一例）
+CheckDisplay("1920×1080 装进 2560×1600（1:1 居中）", 1920, 1080, 2560, 1600, 1920, 1080, 320, 260);
+CheckDisplay("1280×720 装进 3440×1440（1:1 居中）", 1280, 720, 3440, 1440, 1280, 720, 1080, 360);
+// 2560×1600 的帧宽高都偶数时，偏移自然是整数；奇数区域要向下取整，不能四舍五入到半像素
+CheckDisplay("1440×900 装进 1447×905（奇数区域，偏移仍取整）", 1440, 900, 1447, 905, 1440, 900, 3, 2);
+// 装不下：等比收 + 偶数宽高 + 不越界
+CheckDisplay("2560×1440 装进 1448×904", 2560, 1440, 1448, 904, 1448, 814, 0, 45);
+CheckDisplay("3440×1440 装进 1448×904", 3440, 1440, 1448, 904, 1448, 606, 0, 149);
+CheckDisplay("3840×2160 装进 3440×1440（4K 全屏到 21:9）", 3840, 2160, 3440, 1440, 2560, 1440, 440, 0);
+// 极端窄条：偶数取整后不得比区域多出 2px（否则会被 ClipToBounds 切掉一条）
+CheckDisplay("2560×1600 装进 1000×300（极端条）", 2560, 1600, 1000, 300, 480, 300, 260, 0);
+// 宽高 1:1 与 21:9 都不许改比例
+Check("FitDisplay 不改比例：3440×1440 收进 1448×904",
+    Math.Abs((double)RenderSizePolicy.FitDisplay(3440, 1440, 1448, 904).W
+             / RenderSizePolicy.FitDisplay(3440, 1440, 1448, 904).H - 3440.0 / 1440) < 0.01);
+
 // ───────────────── 「改了分辨率没变化」的第一根因（RenderSizePolicy.ClientScreen） ─────────────────
 // 现场（2026-12-12 22:28 MENGYAN）：被控端原生 2560×1600，控制端本机屏 3440×1440，
 // 选「跟随当前显示屏（3440×1440）」后，旧实现用 contain-fit：min(3440/2560, 1440/1600)=0.9，
@@ -958,9 +1022,13 @@ Check("舞台 100px → 远端原生 177px", rel.Dx == 177 && rel.Dy == 0, $"实
 var p100 = RemoteInputMath.ToScreenPhysical(177, 0, 2560, 1600, 2560, 1600, 100);
 Check("DPI 100%：位移 177px", p100.Ax == 177 && p100.Ay == 0, $"实际 ({p100.Ax},{p100.Ay})");
 
-// 125% DPI：位移 = 177/1.25 ≈ 142px
+// 125% DPI：相对位移单位是物理鼠标计数，不随系统缩放折算，仍为 177px（3D 游戏手感不再慢 1.25 倍）
 var p125 = RemoteInputMath.ToScreenPhysical(177, 0, 2560, 1600, 2560, 1600, 125);
-Check("DPI 125%：位移 ≈142px（177/1.25）", p125.Ax == 142 && p125.Ay == 0, $"实际 ({p125.Ax},{p125.Ay})");
+Check("DPI 125%：相对位移仍 177px（不除 DPI）", p125.Ax == 177 && p125.Ay == 0, $"实际 ({p125.Ax},{p125.Ay})");
+
+// 150% 同样不折算
+var p150 = RemoteInputMath.ToScreenPhysical(177, 0, 2560, 1600, 2560, 1600, 150);
+Check("DPI 150%：相对位移仍 177px（不除 DPI）", p150.Ax == 177 && p150.Ay == 0, $"实际 ({p150.Ax},{p150.Ay})");
 
 // 屏尺寸与原生基线不一致时按比例折算：原生 2560 宽 → 实际屏 3440 宽，177px → 238px
 var ps = RemoteInputMath.ToScreenPhysical(177, 0, 3440, 1440, 2560, 1600, 100);
@@ -1086,6 +1154,15 @@ Check("极低预算下限 15fps",
     PixelBudget.Sustainable(7680, 4320, 30, PixelBudget.Cpu444Mps) == 15,
     PixelBudget.Sustainable(7680, 4320, 30, PixelBudget.Cpu444Mps).ToString());
 
+// 裸流管道（进程内抓屏 → stdin）按字节吞吐封顶：1440p@120（737MB/s）必须原样放行，
+// 4K 的 72fps（896MB/s）必须降到管道上限以内（实测这条路 4K 只能产 38~50fps）。
+Check("管道预算：1440p@120 不降档",
+    PixelBudget.SustainableByBytes(2560, 1600, 120, PixelBudget.PipeNv12MBps) == 120,
+    PixelBudget.SustainableByBytes(2560, 1600, 120, PixelBudget.PipeNv12MBps).ToString());
+Check("管道预算：4K@72 降到 ≤64fps",
+    PixelBudget.SustainableByBytes(3840, 2160, 72, PixelBudget.PipeNv12MBps) is > 55 and <= 64,
+    PixelBudget.SustainableByBytes(3840, 2160, 72, PixelBudget.PipeNv12MBps).ToString());
+
 // 真彩 4:4:4 是否值得保留：4K@120 下 4:4:4 只够 36fps、nv12 有 72fps → 降到 nv12（帧率优先）。
 Check("4K 4:4:4 让路给 nv12", !PixelBudget.WorthTrueColor(3840, 2160, 120, PixelBudget.Gdi444Mps, PixelBudget.GdiNv12Mps));
 // 1080p@60 两者都装得下 → 保留 4:4:4（画质优先）。
@@ -1095,6 +1172,24 @@ Check("1440p@60 保留 4:4:4 不降档",
     PixelBudget.WorthTrueColor(2560, 1600, 60, PixelBudget.Gdi444Mps, PixelBudget.GdiNv12Mps)
     && PixelBudget.Sustainable(2560, 1600, 60, PixelBudget.Gdi444Mps) == 60,
     PixelBudget.Sustainable(2560, 1600, 60, PixelBudget.Gdi444Mps).ToString());
+
+// 急救入口分级（2026-12-18 定策）：判据先看"物理屏在不在活动拓扑"，再看有没有活跃会话。
+// 现场事故就是 b 分支缺失：急救把在线会话的虚拟屏抽走 → 会话退 GDI+软编 → 采屏整条垮掉。
+Console.WriteLine("显示急救分级");
+Check("分级：无物理屏 → a 无条件恢复（有会话也照摘）",
+    DisplaySelfHeal.DecideBranch(false, true, 3, false) == "a", DisplaySelfHeal.DecideBranch(false, true, 3, false));
+Check("分级：无物理屏 + --force → 仍是 a",
+    DisplaySelfHeal.DecideBranch(false, false, 0, true) == "a", DisplaySelfHeal.DecideBranch(false, false, 0, true));
+Check("分级：物理屏正常 + 有会话用虚拟屏 → b 跳过",
+    DisplaySelfHeal.DecideBranch(true, true, 1, false) == "b", DisplaySelfHeal.DecideBranch(true, true, 1, false));
+Check("分级：b 现场加 --force → c 强制",
+    DisplaySelfHeal.DecideBranch(true, true, 1, true) == "c", DisplaySelfHeal.DecideBranch(true, true, 1, true));
+Check("分级：物理屏正常 + 无会话 → d 只清残留",
+    DisplaySelfHeal.DecideBranch(true, true, 0, false) == "d", DisplaySelfHeal.DecideBranch(true, true, 0, false));
+Check("分级：物理屏正常 + 无虚拟屏（无会话）→ d",
+    DisplaySelfHeal.DecideBranch(true, false, 0, false) == "d");
+Check("分级：物理屏正常 + 无虚拟屏（有会话）→ d 不动拓扑",
+    DisplaySelfHeal.DecideBranch(true, false, 2, false) == "d");
 
 // ───────────────── A3 断链重连策略（1s/2s/4s/8s，最多 8 次） ─────────────────
 Console.WriteLine("A3 重连策略");
@@ -1467,6 +1562,10 @@ Check("只有 PPS 没有 SPS 返回 null",
     SpsSize.Parse(Convert.FromHexString("0000000168CB83CB20")) == null);
 Check("SPS 被截断返回 null",
     SpsSize.Parse(Convert.FromHexString("000000016742C0")) == null);
+// 现场 ffmpeg hevc_nvenc 编码 1360×768 的真实 SPS：coded_width=1376，靠 conformance window 裁回 1360。
+var spsHevc1360 = Convert.FromHexString("00000001420101016000000300900000030000030078A002B080301C4F96674A421191BF50C0404000000300400000079801779440002DC6C0000F424040");
+Check("HEVC 1360×768 的 SPS 解析为显示宽度 1360 而非对齐宽度 1376",
+    SpsSize.Parse(spsHevc1360) == (1360, 768), $"实际 {SpsSize.Parse(spsHevc1360)}");
 
 // 环境探测 → 决策 → 兜底 三层的矩阵单测（6 种伪造环境 + 探测抛异常兜底 + 降级/恢复链路）。
 // 故意把它的失败数并入 failed，使进程退出码仍是"失败总数"，不会出现"跑了但没算进退出码"。
@@ -1488,6 +1587,173 @@ failed += LanRemote.UnitTests.AudioLatencyTests.Run();
 Console.WriteLine();
 Console.WriteLine("=== e2e 帧戳（帧头 / 兼容 / 能力位 / 聚合） ===");
 failed += LanRemote.UnitTests.E2eLatencyTests.Run();
+
+Console.WriteLine();
+Console.WriteLine("=== 被控端能力闸门（CapabilityPolicy / --no-* 参数） ===");
+failed += LanRemote.UnitTests.CapabilityPolicyTests.Run();
+
+Console.WriteLine();
+Console.WriteLine("=== 连接码失败限流（AuthRateLimiter） ===");
+failed += LanRemote.UnitTests.AuthRateLimiterTests.Run();
+
+Console.WriteLine();
+Console.WriteLine("=== T2 网络加固（私网来源 / DPAPI 连接码） ===");
+failed += LanRemote.UnitTests.SecurityHardeningTests.Run();
+
+// 2026-12-18：码率不再随 fps 线性翻倍 + DisplayMode 尾部 ForceVirtual/Fps 的旧载荷兼容。
+Console.WriteLine();
+Console.WriteLine("=== 帧率驱动虚拟屏（码率补偿 / DisplayMode 尾字段） ===");
+failed += LanRemote.UnitTests.FpsBitrateTests.Run();
+
+// 2026-12-20：下载路径对称（相对名落接收目录）+ 活动文件下载接受口径。
+Console.WriteLine();
+Console.WriteLine("=== FileServe 下载侧策略 ===");
+failed += LanRemote.UnitTests.FileServePolicyTests.Run();
+
+// ───────────────── 受控诊断靶子（白名单 / 钳制 / 往返） ─────────────────
+
+Console.WriteLine();
+Console.WriteLine("DiagnosticLauncher 诊断靶子");
+
+Check("秒数 0 → 默认 20", DiagnosticLauncher.ClampSeconds(0) == 20);
+Check("秒数负数 → 默认 20", DiagnosticLauncher.ClampSeconds(-3) == 20);
+Check("秒数低于下限 → 钳到 5", DiagnosticLauncher.ClampSeconds(3) == 5);
+Check("秒数高于上限 → 钳到 60", DiagnosticLauncher.ClampSeconds(999) == 60);
+Check("边界 5 保持", DiagnosticLauncher.ClampSeconds(5) == 5);
+Check("边界 60 保持", DiagnosticLauncher.ClampSeconds(60) == 60);
+
+Check("参数仅含白名单秒数（默认档）",
+    DiagnosticLauncher.BuildArguments(20) == "--seconds 20", DiagnosticLauncher.BuildArguments(20));
+Check("参数秒数被钳制到下限",
+    DiagnosticLauncher.BuildArguments(3) == "--seconds 5");
+Check("参数秒数被钳制到上限",
+    DiagnosticLauncher.BuildArguments(999) == "--seconds 60");
+
+var launchRoot = Path.Combine(Path.GetTempPath(), "lanremote-diag-test", Guid.NewGuid().ToString("N"));
+var diagInside = Path.Combine(launchRoot, DiagnosticLauncher.TargetFileName);
+Check("根目录内固定名文件 → 路径在接收目录内", DiagnosticLauncher.IsInsideRoot(launchRoot, diagInside));
+var diagEscape = Path.GetFullPath(Path.Combine(launchRoot, "..", "..", "evil.exe"));
+Check(".. 穿越路径 → 越出接收目录", !DiagnosticLauncher.IsInsideRoot(launchRoot, diagEscape));
+Check("空根目录 → 判越界", !DiagnosticLauncher.IsInsideRoot("", diagInside));
+
+var (missPath, missReason) = DiagnosticLauncher.ResolveTarget(launchRoot);
+Check("靶子文件缺失 → 回执原因非空", missPath == null && !string.IsNullOrWhiteSpace(missReason), missReason);
+var (emptyPath, emptyReason) = DiagnosticLauncher.ResolveTarget("");
+Check("接收目录未配置 → 回执原因非空", emptyPath == null && !string.IsNullOrWhiteSpace(emptyReason));
+
+// 协议往返：动作 16 + 秒数，序列化/解析一致（老载荷缺 Value 按 0）
+var diagMsg = new ControlMessage { Action = ControlAction.LaunchDiagnostic, Value = 30 };
+var diagBack = ControlMessage.Parse(diagMsg.Serialize());
+Check("LaunchDiagnostic=16 协议往返动作一致", diagBack.Action == ControlAction.LaunchDiagnostic);
+Check("LaunchDiagnostic=16 协议往返秒数一致", diagBack.Value == 30, $"实际 {diagBack.Value}");
+
+// 协议往返：动作 17 虚拟屏重载，序列化/解析一致
+var reloadMsg = new ControlMessage { Action = ControlAction.ReloadVirtualDisplay, Value = 0 };
+var reloadBack = ControlMessage.Parse(reloadMsg.Serialize());
+Check("ReloadVirtualDisplay=17 协议往返动作一致", reloadBack.Action == ControlAction.ReloadVirtualDisplay);
+
+// 守卫复位：靶子缺失属于可重试失败，失败出口必须释放守卫，不能把后续启动永久拒成"已在运行"
+var diagEmptyDir = Path.Combine(Path.GetTempPath(), "lanremote-diag-empty", Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(diagEmptyDir);
+var firstTry = DiagnosticLauncher.TryStart(diagEmptyDir, 20);
+var secondTry = DiagnosticLauncher.TryStart(diagEmptyDir, 20);
+Check("靶子缺失：首次启动被拒", !firstTry.Ok);
+Check("靶子缺失：第二次仍可进入（守卫已复位，不判为已在运行）",
+    !secondTry.Ok && secondTry.Detail != "诊断靶子已在运行", secondTry.Detail);
+
+// ───────────────── 安全快捷键修饰键归类（通用码 + 左右专属码） ─────────────────
+Console.WriteLine("HotkeyModifiers");
+
+// Ctrl：通用 0x11 / 左 0xA2 / 右 0xA3
+Check("Ctrl 通用码 0x11 归类", HotkeyModifiers.IsCtrl(0x11));
+Check("Ctrl 左码 0xA2 归类", HotkeyModifiers.IsCtrl(0xA2));
+Check("Ctrl 右码 0xA3 归类", HotkeyModifiers.IsCtrl(0xA3));
+Check("Ctrl 不误判 Alt", !HotkeyModifiers.IsCtrl(0x12) && !HotkeyModifiers.IsCtrl(0xA4));
+Check("Ctrl 不误判 Shift", !HotkeyModifiers.IsCtrl(0x10) && !HotkeyModifiers.IsCtrl(0xA0));
+
+// Alt：通用 0x12 / 左 0xA4 / 右 0xA5
+Check("Alt 通用码 0x12 归类", HotkeyModifiers.IsAlt(0x12));
+Check("Alt 左码 0xA4 归类", HotkeyModifiers.IsAlt(0xA4));
+Check("Alt 右码 0xA5 归类", HotkeyModifiers.IsAlt(0xA5));
+Check("Alt 不误判 Ctrl", !HotkeyModifiers.IsAlt(0x11) && !HotkeyModifiers.IsAlt(0xA2));
+Check("Alt 不误判 Shift", !HotkeyModifiers.IsAlt(0x10) && !HotkeyModifiers.IsAlt(0xA1));
+
+// Shift：通用 0x10 / 左 0xA0 / 右 0xA1
+Check("Shift 通用码 0x10 归类", HotkeyModifiers.IsShift(0x10));
+Check("Shift 左码 0xA0 归类", HotkeyModifiers.IsShift(0xA0));
+Check("Shift 右码 0xA1 归类", HotkeyModifiers.IsShift(0xA1));
+Check("Shift 不误判 Ctrl", !HotkeyModifiers.IsShift(0x11) && !HotkeyModifiers.IsShift(0xA3));
+Check("Shift 不误判 Alt", !HotkeyModifiers.IsShift(0x12) && !HotkeyModifiers.IsShift(0xA5));
+
+// 普通键/功能键不属于任何修饰键
+Check("普通键 Q(0x51) 非修饰", !HotkeyModifiers.IsCtrl(0x51) && !HotkeyModifiers.IsAlt(0x51) && !HotkeyModifiers.IsShift(0x51));
+Check("Esc(0x1B) 非修饰", !HotkeyModifiers.IsCtrl(0x1B) && !HotkeyModifiers.IsAlt(0x1B) && !HotkeyModifiers.IsShift(0x1B));
+Check("F11(0x7A) 非修饰", !HotkeyModifiers.IsCtrl(0x7A) && !HotkeyModifiers.IsAlt(0x7A) && !HotkeyModifiers.IsShift(0x7A));
+
+// ───────────────── CCD 整表提交判据（DisplaySubmitPolicy） ─────────────────
+//
+// 背景（2026-12-21 现场）：整表里有"目标可用但模式索引无效"的 path 时，
+// 带 SDC_SAVE_TO_DATABASE 的提交会把坏条目写进显示数据库，之后整机任何
+// SetDisplayConfig 都返回 87（连空路径 SDC_TOPOLOGY_EXTEND 都被拒）。
+
+Console.WriteLine("DisplaySubmitPolicy");
+
+const uint SaveToDb = 0x00000200;
+uint[] flagSets =
+{
+    0x86A0, // supplied|apply|virtual|save_to_db|allow_changes（唯一带存库位的一档）
+    0x84A0, // 同上去掉存库
+    0x80A0, // 只 supplied|apply|virtual
+    0x90A0, // + force_mode_enumeration
+};
+
+// 干净表：档位原样保留（顺序也不能动——第一档最啰嗦、通常一次就过）
+uint[] cleanPlan = DisplaySubmitPolicy.PlanFlags(flagSets, 0, SaveToDb, out string cleanNote);
+Check("干净表不改档位顺序", cleanPlan.Length == flagSets.Length && cleanPlan[0] == flagSets[0] && cleanNote.Length == 0,
+    $"实际 {cleanPlan.Length} 档 / note='{cleanNote}'");
+
+// 有坏条目：带存库位的档位必须全部剔除
+uint[] dirtyPlan = DisplaySubmitPolicy.PlanFlags(flagSets, 2, SaveToDb, out string dirtyNote);
+Check("坏条目剔除全部存库档", dirtyPlan.All(f => (f & SaveToDb) == 0), string.Join(",", dirtyPlan.Select(f => $"0x{f:X}")));
+Check("坏条目仍保留提交机会", dirtyPlan.Length == flagSets.Length - 1 && dirtyPlan.Length > 0, $"实际 {dirtyPlan.Length} 档");
+Check("坏条目写明原因", dirtyNote.Contains("存库"), dirtyNote);
+
+// 极端：调用方给的档位全都带存库位时，也必须给出一档非存库的提交，不能空手
+uint[] onlySave = { 0x86A0, 0x86A0 };
+uint[] forcedPlan = DisplaySubmitPolicy.PlanFlags(onlySave, 1, SaveToDb, out _);
+Check("全存库档位也能降级出非存库档", forcedPlan.Length == 1 && (forcedPlan[0] & SaveToDb) == 0, $"实际 0x{forcedPlan[0]:X}");
+
+// 计数口径：只有"目标可用且模式信息不全"才算坏
+var states = new[]
+{
+    new DisplaySubmitPolicy.PathModeState(TargetAvailable: true, SourceModeValid: true, TargetModeValid: true),   // 健康
+    new DisplaySubmitPolicy.PathModeState(TargetAvailable: true, SourceModeValid: false, TargetModeValid: false), // 现场那种死 path
+    new DisplaySubmitPolicy.PathModeState(TargetAvailable: true, SourceModeValid: true, TargetModeValid: false),  // 只有 target 缺
+    new DisplaySubmitPolicy.PathModeState(TargetAvailable: false, SourceModeValid: false, TargetModeValid: false),// phantom，不算
+};
+Check("只数「目标可用但模式不全」", DisplaySubmitPolicy.CountModeLessAvailable(states) == 2,
+    $"实际 {DisplaySubmitPolicy.CountModeLessAvailable(states)}");
+Check("全健康表允许存库", DisplaySubmitPolicy.AllowSaveToDatabase(0));
+Check("有坏条目禁止存库", !DisplaySubmitPolicy.AllowSaveToDatabase(1));
+
+// 显示提交代理（CcdSessionBridge 走文件交换，格式错了会"代理报成功、主进程读成失败"）
+Console.WriteLine("CcdProxyResponse");
+
+string okBody = CcdProxyResponse.Parse(CcdProxyResponse.Format(true, "已激活 \\\\.\\DISPLAY37"), out bool okFlag);
+Check("OK 帧解析成功", okFlag, okBody);
+Check("OK 帧明细完整", okBody.Contains("DISPLAY37"), okBody);
+
+string ngBody = CcdProxyResponse.Parse(CcdProxyResponse.Format(false, "rc=87 flags 0x8084"), out bool ngFlag);
+Check("NG 帧解析为失败", !ngFlag, ngBody);
+
+// 明细自带 '|' 时只能按第一个 '|' 切，否则 rc 那段会被吃掉
+string piped = CcdProxyResponse.Parse("OK|四档：0x86A0|0x84A0|0x80A0", out bool pipedFlag);
+Check("明细里的竖线不被当分隔符", pipedFlag && piped == "四档：0x86A0|0x84A0|0x80A0", piped);
+
+Check("小写 ok 也认", CcdProxyResponse.Parse("ok|好", out bool lowerFlag) == "好" && lowerFlag);
+Check("没有分隔符按整串当头", CcdProxyResponse.Parse("OK", out bool bareFlag) == string.Empty && bareFlag);
+Check("空结果判失败", CcdProxyResponse.Parse("", out bool emptyFlag) == "代理返回空结果" && !emptyFlag);
+Check("乱码头判失败", !CcdProxyResponse.Parse("PHP|WARNING", out _).Contains("OK"));
 
 Console.WriteLine();
 Console.WriteLine(failed == 0 ? "全部通过" : $"失败 {failed} 项");

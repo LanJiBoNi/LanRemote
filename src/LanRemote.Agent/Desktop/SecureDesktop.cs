@@ -51,6 +51,21 @@ public static class SecureDesktop
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern bool GetUserObjectInformationW(IntPtr obj, int index, StringBuilder info, int length, out int needed);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetProcessWindowStation();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool ProcessIdToSessionId(uint pid, out uint sessionId);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint WTSGetActiveConsoleSessionId();
+
     private static readonly object Gate = new();
     private static IntPtr _handle = IntPtr.Zero;
     private static string _name = "Default";
@@ -58,6 +73,8 @@ public static class SecureDesktop
     private static bool _deniedLogged;
     private static long _lastBindFailLog;
     private static Thread? _watcher;
+    private static int _selfCorrect;          // 误判自纠次数（只用于日志）
+    private static string _lastDiag = string.Empty;
 
     [ThreadStatic] private static IntPtr _bound;
 
@@ -76,6 +93,12 @@ public static class SecureDesktop
 
     /// <summary>桌面切换计数：抓屏侧据此判断要不要重建管线。</summary>
     public static long Version => Interlocked.Read(ref _version);
+
+    /// <summary>最近一次桌面判定的依据（窗口站/会话号/前台桌面/explorer/LogonUI），排障用。</summary>
+    public static string LastDiagnosis => _lastDiag;
+
+    /// <summary>误判自纠次数（OpenInputDesktop 报了非 Default 但交叉验证为误报的次数）。</summary>
+    public static int SelfCorrectCount => _selfCorrect;
 
     public const string Unknown = "未知桌面";
 
@@ -140,7 +163,136 @@ public static class SecureDesktop
 
         _deniedLogged = false;
         string name = NameOf(handle);
+
+        // 2026-12-18 现场：agent.log 反复打「输入桌面切换为「Winlogon」（安全桌面，抓屏走 GDI，注入需 SYSTEM 权限）」，
+        // 但那一刻 quser 显示 23108 在 console 会话 6 Active、explorer 在跑、没有 LogonUI —— 明明是普通桌面。
+        // 一旦程序按"安全桌面"去走 GDI 抓屏 + SYSTEM 注入分支，键鼠必然全废（这就是"键鼠完全不可控"的真因）。
+        // 所以名字不能单靠 OpenInputDesktop 一个信号，必须拿"前台窗口所在桌面 / 窗口站 / 会话号 / 有没有人登录"
+        // 交叉验证；判成误报就自纠回 Default，并把判断依据一次性打到日志里。
+        if (!string.Equals(name, "Default", StringComparison.OrdinalIgnoreCase) && name != Unknown)
+        {
+            string verdict = DiagnoseSecure(name);
+            if (verdict.StartsWith("MISJUDGE", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref _selfCorrect);
+                _lastDiag = verdict;
+                Log.Warn("[桌面] 误判自纠：" + verdict + $"（累计 {_selfCorrect} 次）");
+                CloseDesktop(handle);
+                SetState(IntPtr.Zero, "Default");
+                return;
+            }
+
+            _lastDiag = verdict;
+            Log.Warn("[桌面] 确认安全桌面：" + verdict);
+        }
+
         SetState(handle, name);
+    }
+
+    /// <summary>
+    /// 交叉验证 OpenInputDesktop 报出来的桌面名到底可不可信。
+    /// 返回 "MISJUDGE ..." 表示判定为误报（调用方按 Default 处理），否则返回判定依据供日志留痕。
+    ///
+    /// 判据（任何一个成立就认定误报）：
+    ///   ① 前台窗口所在线程的桌面是 Default —— 用户正在点的就是普通桌面，不可能是安全桌面；
+    ///   ② 进程所在会话号 == 活动控制台会话号，且该会话里有 explorer、没有 LogonUI（没有登录/锁屏界面）。
+    /// 反过来，"前台桌面也是 Winlogon + 有 LogonUI（或没有 explorer）"才是真的安全桌面。
+    /// </summary>
+    private static string DiagnoseSecure(string rawName)
+    {
+        string fgDesktop = ForegroundDesktopName(out uint fgPid);
+        string winsta = WindowStationName();
+        uint mySession = OurSessionId();
+        uint console = WTSGetActiveConsoleSessionId();
+        bool explorer = HasProcess("explorer");
+        bool logonUi = HasProcess("LogonUI");
+
+        string basis = $"OpenInputDesktop=「{rawName}」｜窗口站={winsta}｜本进程会话={mySession}（活动控制台={console}）"
+                       + $"｜前台窗口所在桌面={fgDesktop}（fgPid={fgPid}）｜explorer={(explorer ? "是" : "否")}"
+                       + $"｜LogonUI={(logonUi ? "是" : "否")}";
+
+        if (string.Equals(fgDesktop, "Default", StringComparison.OrdinalIgnoreCase))
+        {
+            return "MISJUDGE 前台窗口就在 Default 桌面上（用户能点的东西在普通桌面），" + basis;
+        }
+
+        if (mySession == console && explorer && !logonUi)
+        {
+            return "MISJUDGE 会话 " + mySession + " 是活动控制台、explorer 在跑且没有 LogonUI（没有登录/锁屏界面），" + basis;
+        }
+
+        // ③ 登录过渡窗口：2026-12-18 22:31:06–09 连续 6 条"确认安全桌面"，同一行里
+        // explorer=是 且 LogonUI=是 同时成立 —— 那是登录动画/首屏接管的那一刻，
+        // 桌面壳已经起来了、LogonUI 还没退，既不是长期安全桌面，也不该把整条管线切 GDI。
+        // 判据：两块进程都在场，但前台窗口不在 Winlogon 上（真锁屏/UAC 时前台一定在 Winlogon）。
+        if (explorer && logonUi && !string.Equals(fgDesktop, "Winlogon", StringComparison.OrdinalIgnoreCase))
+        {
+            return "MISJUDGE 登录过渡窗口（explorer 与 LogonUI 同时在场，前台不在 Winlogon），" + basis;
+        }
+
+        return basis;
+    }
+
+    private static uint OurSessionId()
+    {
+        try
+        {
+            return ProcessIdToSessionId((uint)Environment.ProcessId, out uint sid) ? sid : 0xFFFFFFFF;
+        }
+        catch
+        {
+            return 0xFFFFFFFF;
+        }
+    }
+
+    private static string WindowStationName()
+    {
+        try
+        {
+            IntPtr ws = GetProcessWindowStation();
+            if (ws == IntPtr.Zero) return "?";
+            var sb = new StringBuilder(256);
+            return GetUserObjectInformationW(ws, UOI_NAME, sb, sb.Capacity * 2, out _) ? sb.ToString() : "?";
+        }
+        catch
+        {
+            return "?";
+        }
+    }
+
+    /// <summary>前台窗口所在线程绑定的桌面名（排障/自纠用；没有前台窗口时返回 "-"）。</summary>
+    private static string ForegroundDesktopName(out uint pid)
+    {
+        pid = 0;
+        try
+        {
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return "-";
+            uint tid = GetWindowThreadProcessId(fg, out pid);
+            if (tid == 0) return "-";
+            IntPtr h = GetThreadDesktop(tid);
+            if (h == IntPtr.Zero) return "-";
+            return NameOf(h);
+        }
+        catch
+        {
+            return "-";
+        }
+    }
+
+    private static bool HasProcess(string name)
+    {
+        try
+        {
+            var ps = System.Diagnostics.Process.GetProcessesByName(name);
+            bool any = ps.Length > 0;
+            foreach (var p in ps) p.Dispose();
+            return any;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static void SetState(IntPtr handle, string name)
@@ -167,7 +319,9 @@ public static class SecureDesktop
                 ? "输入桌面：无法访问（前台是安全桌面，但本进程没有 SYSTEM 权限）"
                 : name == "Default"
                     ? "输入桌面：Default（普通桌面）"
-                    : $"输入桌面切换为「{name}」（安全桌面，抓屏走 GDI，注入需 SYSTEM 权限）");
+                    : $"输入桌面切换为「{name}」（安全桌面，抓屏走 GDI，注入需 SYSTEM 权限）"
+                      + $"｜依据：windowSta={WindowStationName()} session={OurSessionId()} console={WTSGetActiveConsoleSessionId()}"
+                      + $" fgDesktop={ForegroundDesktopName(out _)}");
         }
     }
 

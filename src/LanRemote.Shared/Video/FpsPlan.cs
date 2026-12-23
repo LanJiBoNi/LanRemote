@@ -30,4 +30,17 @@ public static class FpsPlan
 
         return oldFps;
     }
+
+    /// <summary>
+    /// 建到某块屏（物理/虚拟）后，会话目标帧率与屏刷新取小，得到实际可达帧率。
+    /// 会话请求值不被低刷新屏封顶污染：屏刷新抬升后据此把可达帧率抬回。
+    /// 钳制沿用既有口径 5..240；屏刷新未知（≤0）时不压请求值。
+    /// </summary>
+    public static int AttainableAfterScreen(int requestedFps, int modeRefreshHz)
+    {
+        int requested = requestedFps > 0 ? requestedFps : modeRefreshHz;
+        if (requested <= 0) requested = 60;
+        int attainable = modeRefreshHz > 0 ? Math.Min(requested, modeRefreshHz) : requested;
+        return Math.Clamp(attainable, 5, 240);
+    }
 }

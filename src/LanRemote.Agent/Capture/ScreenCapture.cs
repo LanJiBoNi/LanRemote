@@ -112,6 +112,9 @@ public static class Monitors
                 ? LanRemote.Agent.SystemTools.DpiReading.ReadOne(hMonitor, info.szDevice)
                 : default(LanRemote.Agent.SystemTools.DpiReading.Reading);
 
+            // 身份：这块 \\.\DISPLAYn 到底是物理面板还是虚拟屏驱动
+            var identity = ok ? DisplayDevices.Find(info.szDevice) : null;
+
             result.Add(new MonitorInfo
             {
                 X = source.Left,
@@ -123,6 +126,9 @@ public static class Monitors
                 ScalePercent = dpiRead.Percent,
                 Dpi = dpiRead.Dpi,
                 Name = ok ? info.szDevice : $"DISPLAY{result.Count + 1}",
+                Virtual = identity?.Virtual ?? false,
+                MaxHz = identity?.MaxHz ?? 0,
+                Adapter = identity?.Adapter ?? string.Empty,
             });
             return true;
         };
@@ -144,8 +150,14 @@ public static class Monitors
             });
         }
 
-        // 主屏排第一位，方便客户端默认选择
-        result = result.OrderByDescending(m => m.Primary).ToList();
+        // 物理优先：用户机上常年挂着 MTT / OrayIdd / GameViewer / MuMu 等虚拟屏，
+        // 它们经常被设成"主屏 + 2560×1600@60"，按 Primary 排序就会把虚拟屏排在第一位、
+        // 被默认抓走（2026-12-16 现场：抓的是虚拟屏，物理 240Hz 面板一帧没采到）。
+        // 所以先按 物理/虚拟 分组，再在组内按 Primary 排：索引 0 永远是能代表用户眼前画面的那块。
+        result = result
+            .OrderBy(m => m.Virtual)
+            .ThenByDescending(m => m.Primary)
+            .ToList();
         return result;
     }
 }

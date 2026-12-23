@@ -1,14 +1,18 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using LanRemote.Agent.Capture;
+using LanRemote.Agent.Diag;
 using LanRemote.Agent.Encoding;
 using LanRemote.Agent.Input;
+using LanRemote.Agent.Input.Hid;
 using LanRemote.Agent.Net;
 using LanRemote.Agent.SystemTools;
 using LanRemote.Shared;
 using LanRemote.Shared.Diag;
+using LanRemote.Shared.Roles;
 using LanRemote.Shared.Video;
 
 namespace LanRemote.Agent;
@@ -17,13 +21,15 @@ namespace LanRemote.Agent;
 /// 一次远控会话：握手 → 建立捕获/编码管线 → 发送视频 + 接收输入。
 /// 一个会话独占一个线程组（接收、捕获、剪贴板）。
 /// </summary>
-public sealed class AgentSession
+public sealed partial class AgentSession
 {
     private readonly TcpClient _client;
     private readonly AgentOptions _options;
     private readonly string? _ffmpegPath;
     private readonly string _remote;
     private readonly bool _allowStart;
+    /// <summary>被控端能力闸门：能力位上报与各收包分支的放行判定只认这一份。</summary>
+    private readonly CapabilityPolicy _policy;
     private List<MonitorInfo> _monitors = new();
     /// <summary>会话首次在物理屏上取到的原生分辨率快照；null 表示无快照，门控降级 NativeUnknown。</summary>
     private NativeSnapshot? _nativeSnapshot;
@@ -42,6 +48,9 @@ public sealed class AgentSession
 
     private volatile bool _running;
     private int _monitorIndex;
+    // _requestedFps：控制端会话目标帧率（握手/后续 Quality、DisplayMode 显式请求时同步），
+    // 不被物理屏刷新封顶污染；_maxFps：当前屏/通道实际可达帧率，起流封顶与切档跟随。
+    private int _requestedFps;
     private int _maxFps;
     private int _switchRequest = -1;
     private int _qualityFpsRequest = -1;
@@ -71,14 +80,6 @@ public sealed class AgentSession
     private long _lastInputTicks;
     private long _lastPushTicks;
     private long _framesSent;
-    /// <summary>④ 本会话的排障档案（E:\Agent\diag\&lt;yyyymmdd-HHmmss&gt;-session.log）。</summary>
-    private SessionDiag? _diag;
-    private Thread? _diagThread;
-    private volatile bool _diagRunning;
-    /// <summary>每 200ms 采样线程看到的上一次快照（算增量 fps / 字节速率）。</summary>
-    private long _diagLastFrames;
-    private long _diagLastBytes;
-    private long _diagLastPushed;
     private long _diagLastTicks;
     /// <summary>本次管线重建起点已发出的帧数（O2 复用首段出帧判定，避免二次 1.5s 等待）。</summary>
     private long _framesAtRebuild;
@@ -95,8 +96,21 @@ public sealed class AgentSession
     /// <summary>已经上报过多少次"输入被系统拦下"，避免重复刷提示。</summary>
     private long _inputBlockedReported;
     private long _inputBlockedWarnTicks;
-    private bool _clipboardEnabled;
-    private string _lastClipboard = string.Empty;
+
+    // ── 会话生命周期 / 鉴权闸门（先鉴权、后抢占） ──
+    private readonly AuthRateLimiter? _authLimiter;
+    private readonly Action<AgentSession>? _onAuthenticated;
+    private readonly string _remoteKey;
+    private readonly ManualResetEventSlim _exited = new(false);
+    private bool _leaseAcquired;
+    private bool _established;
+    private volatile bool _stopRequested;
+
+    /// <summary>管线是否已由后台初始化线程建完（抓屏/编码/输入/文件服务）。收包线程据此放行或降级回执。</summary>
+    private volatile bool _pipelineReady;
+
+    /// <summary>后台管线初始化线程；收包循环退出后先 Join 它再进 Teardown，避免并发拆正在建的编码器/抓屏。</summary>
+    private Thread? _pipelineInitThread;
 
     /// <summary>真彩 4:4:4：控制端在 SetQuality 的 bit1 里要，改了要重建编码器。</summary>
     private bool _trueColor;
@@ -135,6 +149,8 @@ public sealed class AgentSession
     private readonly Queue<long> _perfS2Start = new();
     private readonly object _perfS2Lock = new();
     private long _perfS2Lost;
+    /// <summary> - 自抓自编路径下出包但 .NET 侧没喂过帧的次数：不是失败，单独计数。</summary>
+    private long _perfS2NoFeed;
 
     /// <summary>看门狗兜底强制出来的编码（H.265 在这台机器上跑不出包时钉成 H.264）。</summary>
     private VideoCodec? _codecOverride;
@@ -145,32 +161,31 @@ public sealed class AgentSession
     /// <summary>控制端是否在 Hello 里带了毫秒时钟（同机时偏移正好为 0）。</summary>
     private bool _clockAligned;
 
-    private readonly object _keyLock = new();
-    // 扫二维码式记"哪些键还按着" + 按下时刻：卡键看门狗据此判断该不该强制抬起
-    private readonly Dictionary<long, long> _pressedKeys = new();
-    private bool _leftDown, _rightDown, _middleDown;
-    // 鼠标键按下时刻：P0-4 起鼠标键也纳入卡键判定（原来只是三个 bool，看不出"按了多久"）
-    private long _leftDownAt, _rightDownAt, _middleDownAt;
 
-    /// <summary>
-    /// 最近一次从控制端收到**任何**报文的时刻。
-    ///
-    /// 这是 P0-4 的关键信号：控制端 1 秒发一次心跳，所以"链路连续几秒一条报文都没有"
-    /// 只可能是对端没了（进程被杀 / 崩溃）或网断了（拔线 / 掉 WiFi）——这正是按键永远等不到 up
-    /// 的那两种情形。用它区分"用户真按着键在操作"（心跳照常）和"对端已经没了"（心跳停了）。
-    /// </summary>
-    private long _lastLinkTicks;
-
-    public AgentSession(TcpClient client, AgentOptions options, string? ffmpegPath, bool allowStart)
+    public AgentSession(TcpClient client, AgentOptions options, string? ffmpegPath, bool allowStart,
+        AuthRateLimiter? authLimiter = null, Action<AgentSession>? onAuthenticated = null)
     {
         _client = client;
         _options = options;
         _ffmpegPath = ffmpegPath;
         _allowStart = allowStart;
+        _policy = options.ToCapabilityPolicy();
+        _authLimiter = authLimiter;
+        _onAuthenticated = onAuthenticated;
+        _remoteKey = (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "unknown";
         _remote = client.Client.RemoteEndPoint?.ToString() ?? "unknown";
     }
 
     public string RemoteEndPoint => _remote;
+
+    /// <summary>等待本会话线程彻底收尾（含 Teardown）；返回是否在超时前退出。</summary>
+    public bool WaitExit(int millisecondsTimeout) => _exited.Wait(millisecondsTimeout);
+
+    /// <summary>幂等标记会话已退出（供宿主线程兜底，防止 Run 未走到 finally 时无人等它）。</summary>
+    internal void MarkExited()
+    {
+        try { _exited.Set(); } catch { /* 忽略 */ }
+    }
 
     /// <summary>
     /// 让这个会话立刻收摊：关连接 → 读循环 break → Teardown 释放编码器与抓屏。
@@ -178,6 +193,7 @@ public sealed class AgentSession
     /// </summary>
     public void RequestStop()
     {
+        _stopRequested = true;
         _running = false;
 
         try { _conn?.Dispose(); } catch { /* 忽略 */ }
@@ -187,10 +203,6 @@ public sealed class AgentSession
     public void Run()
     {
         Log.Info($"连接建立：{_remote}");
-
-        // 控制端租约：先占位再握手/接管。顺序很关键——接管会触发旧会话的 Teardown，
-        // 那时本会话已经占着租约，旧会话就不会把物理屏拉回来（否则每次重连都黑一下）。
-        DisplaySessionState.Acquire();
 
         try
         {
@@ -208,15 +220,25 @@ public sealed class AgentSession
                 return;
             }
 
+            // 先鉴权、后抢占：租约与全局状态一律等鉴权通过才动。
+            // 未通过鉴权的连接在 finally 里只关自己这条 socket，不碰显示/电源/编码管道。
+            DisplaySessionState.Acquire();
+            _leaseAcquired = true;
+            _established = true;
+
             _client.ReceiveTimeout = 15_000;
             _running = true;
+
+            // 鉴权已通过：通知宿主（AgentServer）此刻才收掉其它会话（"先鉴权、再抢占"）。
+            _onAuthenticated?.Invoke(this);
+            if (_stopRequested) return;
 
             // ★ 单会话铁律：握手一过就接管。以前两台控制端（或控制端断链重连没走干净）
             // 会在同一个被控端进程里各起一条 ffmpeg，而"管道体检"用的是共享台账
             // H264Encoder.LivePipes，A 会话的体检会按自己那份 _encoder 认为 B 的管道是
             // "多余的点掉"——两条管道互相点杀，每 2 秒死一条，ddagrab 的 DXGI 输出 #0 被
             // 两个进程抢帧，于是控制端"收包 60/s、解码 0.0fps、画面全黑"（22:24 现场同签名）。
-            // 现在新连接到达即收掉旧会话，任一瞬间只有一条编码管道。
+            // 现在只有鉴权通过的新连接才收掉旧会话，任一瞬间只有一条编码管道。
             TakeoverPreviousSession();
 
             // 退出软件的收尾兜底：进程被强杀 / 服务被 Stop 时不会走 Teardown，
@@ -226,12 +248,72 @@ public sealed class AgentSession
             // ④ 每个会话一份排障档案（用户点名要）：E:\Agent\diag\<yyyyMMdd-HHmmss>-session.log
             OpenSessionDiag();
 
-            // 启动自检第一件事：把上次残留的虚拟屏从桌面摘掉。
-            // 没开会话却多挂一块看不见的屏，用户会以为分辨率/缩放坏了；这一步不看 Active 标志，
-            // 因为强杀之后 Active 已经在内存里丢了，桌面却还留着。
-            //
-            // 租约修正：如果这是"接管前一个会话"（或还有别的控制端连着），虚拟屏必须原位保住——
-            // 用户口径是"不是切回被控端尺寸就保持关闭显示器"，接管时闪一下物理屏就是缺陷。
+            // 虚拟屏兜底到点时要回到本会话，把物理屏点亮并重建管线（轻量事件挂接，留主线程先于收包）。
+            VirtualScreen.SafetyExpired -= OnVirtualSafetyExpired;
+            VirtualScreen.SafetyExpired += OnVirtualSafetyExpired;
+
+            // 有人远控期间不许系统睡眠、不许空闲关屏：显示器一关，DXGI 可能直接停帧。
+            PowerControl.BeginSession();
+
+            // 管线初始化（启动自检 / VDD 接拓扑自愈 / 起抓屏编码输入管线）整段后台化。
+            // 收包线程必须在握手后尽快起来读 socket，不能被 EnsureBootModes 这类十几秒的
+            // 接拓扑重试阻塞——退化场景下早期控制指令与心跳会被卡在 TCP 缓冲里，收包线程
+            // 迟迟不起，控制端 15s 超时断开后报文一起丢弃。
+            _pipelineInitThread = new Thread(InitializePipeline)
+            {
+                IsBackground = true,
+                Name = "pipeline-init"
+            };
+            _pipelineInitThread.Start();
+
+            ReceiveLoop();
+
+            // 等后台管线初始化收尾：避免 Teardown 并发拆一个正在 StartPipeline 里建编码器/抓屏的线程。
+            if (_pipelineInitThread?.IsAlive == true)
+            {
+                _pipelineInitThread.Join(3000);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"会话异常：{ex}");
+        }
+        finally
+        {
+            if (_established)
+            {
+                // ④ 先落"本次会话结论"再拆管道：平均有效 fps 要按会话总时长算，晚了就取不到。
+                CloseSessionDiag(_running ? "控制端断开" : "被新连接接管/主动断开");
+                PowerControl.EndSession();
+                Teardown();
+                ReleaseActiveSlot();
+            }
+            else
+            {
+                // 未通过鉴权（错码 / 超时 / 限流 / 报文错误）：只关掉自己这条连接，
+                // 绝不触碰显示、电源、编码管道等任何全局状态，也不影响在线会话。
+                try { _conn?.Dispose(); } catch { /* 忽略 */ }
+                try { _client.Close(); } catch { /* 忽略 */ }
+            }
+
+            MarkExited();
+            Log.Info($"连接结束：{_remote}");
+        }
+    }
+
+    /// <summary>
+    /// 后台建管线：启动自检 → 原生快照 → VDD 模式表自愈 → 起抓屏/编码/输入/文件服务。
+    /// 从 Run() 拆出是为了让收包线程先于这段同步重活启动；线程内每个长步骤前都检查 _running，
+    /// 会话已退出就提前返回，不继续建管线。
+    /// </summary>
+    private void InitializePipeline()
+    {
+        try
+        {
+            if (!_running) return;
+
+            // 启动自检第一件事：把上次残留的虚拟屏从桌面摘掉。强杀后 Active 已在内存丢失、桌面却还留着，
+            // 所以这一步不看 Active 标志。租约修正：接管/多控制端时虚拟屏原位保住，不摘。
             try
             {
                 if (!DisplaySessionState.IsLastController || VirtualScreen.Active)
@@ -252,7 +334,7 @@ public sealed class AgentSession
                 Log.Warn($"启动自检摘虚拟屏异常：{ex.Message}");
             }
 
-            // 缩放（DPI）只读：本版本不再按历史快照改写被控端缩放，只提示实读值。
+            // 缩放（DPI）只读：只提示实读值，不改写被控端缩放。
             try
             {
                 DpiReading.NotifyResidualSnapshot(out string dpiResidual);
@@ -263,9 +345,7 @@ public sealed class AgentSession
                 Log.Warn($"启动自检读取缩放异常（只读）：{ex.Message}");
             }
 
-            // 启动自检：上一次没正常退出（进程被杀、服务重启）可能把桌面留在超级屏上，
-            // 这时物理屏是"无信号"的。连上第一件事就是把物理屏接回来。
-            // 租约修正：接管/多控制端时不做（虚拟屏要原位保住）；单控制端且不在虚拟屏时才做。
+            // 上一次没正常退出可能把桌面留在超级屏上：单控制端且不在虚拟屏时把物理屏接回来。
             try
             {
                 if (DisplaySessionState.IsLastController && !VirtualScreen.Active
@@ -275,7 +355,8 @@ public sealed class AgentSession
                     _monitors = Monitors.Enumerate();
                     if (_monitors.Count > 0)
                     {
-                        int pi = _monitors.FindIndex(m => m.Primary);
+                        int pi = _monitors.FindIndex(m => !m.Virtual && m.Primary);
+                        if (pi < 0) pi = _monitors.FindIndex(m => !m.Virtual);
                         _monitorIndex = pi >= 0 ? pi : 0;
                     }
 
@@ -287,9 +368,7 @@ public sealed class AgentSession
                 Log.Warn($"启动自检异常：{ex.Message}");
             }
 
-            // 上一次可能是被强杀的：物理屏还停在 SC_MONITORPOWER 的"关着"状态，
-            // 而 _active 已经归零，谁都不会去点亮它 —— 用户回到机器前就是一块黑屏。
-            // 这里无条件点一次，多点亮一次没有任何副作用。
+            // 上一次可能被强杀、物理屏停在关屏状态：无条件点一次，多点亮一次没有副作用。
             try
             {
                 if (!VirtualScreen.Active && PowerControl.MonitorOn(out string onDetail))
@@ -302,8 +381,9 @@ public sealed class AgentSession
                 Log.Warn($"点亮显示器失败：{ex.Message}");
             }
 
-            // 启动自检之后、任何远程改模式之前：物理屏未挂虚拟屏时取一次原生分辨率快照，
-            // 供分辨率门控判定"目标是否严格等于原生像素尺寸"。虚拟屏路径上读到的模式不回写快照。
+            if (!_running) return;
+
+            // 物理屏未挂虚拟屏时取一次原生分辨率快照，供分辨率门控判定；虚拟屏路径不回写快照。
             try
             {
                 if (!VirtualScreen.Active)
@@ -325,26 +405,29 @@ public sealed class AgentSession
             // 帧率基线：物理屏刷新率（进虚拟屏后会被 LastModeHz 覆盖）
             _modeRefreshHz = _nativeSnapshot?.NativeRefreshHz ?? 0;
 
-            // 2026-12-13 用户硬口径：每次连接都不继承上一次的状态。
-            // 以前这里会 RestorePreferredDisplay() 把上次那一档恢复回来，结果是
-            // "上一次测试留下的 8K/120Hz 档"被原样搬到这次连接上，直接把新连接带进死循环。
-            // 现在连上永远从物理屏原生状态起步，要什么档位由控制端本次会话显式下发。
+            if (!_running) return;
+
+            // 自建虚拟屏（MTT VDD）模式表自愈：校验高刷档，缺档补、补完重启 PnP 设备并读回确认。
+            try
+            {
+                VddProvisioner.EnsureBootModes();
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[VDD] 启动模式表校验异常：{ex.Message}");
+            }
+
+            // 每次连接都不继承上一次状态：从物理屏原生起步，档位由控制端本次会话显式下发。
             DisplaySessionState.ClearPreference();
-
-            // 虚拟屏兜底到点时要回到本会话，把物理屏点亮并重建管线
-            VirtualScreen.SafetyExpired -= OnVirtualSafetyExpired;
-            VirtualScreen.SafetyExpired += OnVirtualSafetyExpired;
-
-            // 有人远控期间不许系统睡眠、不许空闲关屏：显示器一关，DXGI 可能直接停帧，
-            // 控制端就是"画面定住、点哪都没反应"，随后连接超时再也连不上。
-            PowerControl.BeginSession();
 
             _fileServe = new FileServe(() => _conn, _options.ResolveReceiveDir());
             StartPipeline(_monitorIndex);
 
+            if (!_running) return;
+
             Interlocked.Exchange(ref _encoderStartedTicks, Environment.TickCount64);
 
-            // 要了真彩但这台机器硬编不出 4:4:4（或吞吐装不下）：立刻收回开关，别让控制端以为开着
+            // 要了真彩但硬编不出 4:4:4（或吞吐装不下）：立刻收回开关，别让控制端以为开着。
             if (_trueColor && _encoder is H264Encoder trueColorEncoder && !trueColorEncoder.EffectiveTrueColor)
             {
                 _trueColor = false;
@@ -354,19 +437,19 @@ public sealed class AgentSession
                 SessionDiag.Current?.Cut($"[色度] 4:4:4 未生效 → 已回 4:2:0：{trueColorEncoder.ChromaNote ?? "硬件不支持"}");
             }
 
-            // 把真正在跑的编码器告诉控制端：状态栏 tooltip 里能看到是硬编还是软编、色度是 4:4:4 还是 4:2:0
+            // 把真正在跑的编码器告诉控制端：状态栏 tooltip 里能看到硬编/软编、色度。
             if (_encoder is H264Encoder runningEncoder)
             {
                 SendControlAck(ControlAction.RestartVideo, true, EncoderSummary(runningEncoder));
             }
 
-            // 编码器与协商结果不一致（例如硬编失败回退到原始差分）时，补发一次握手结果
+            // 编码器与协商结果不一致（硬编失败回退原始差分）时，补发一次握手结果。
             if (_encoder != null && _encoder.Codec != PlanCodec())
             {
                 SendHelloAck(HelloStatus.Ok, string.Empty);
             }
 
-            _captureThread = new Thread(CaptureLoopGuarded) { IsBackground = true, Name = "capture" };
+            _captureThread = new Thread(CaptureLoopGuarded) { IsBackground = true, Name = "capture", Priority = ThreadPriority.AboveNormal };
             _captureThread.Start();
 
             var codecWatch = new Thread(CodecWatchdog) { IsBackground = true, Name = "codec-watch" };
@@ -400,23 +483,17 @@ public sealed class AgentSession
             }
 
             // === AUDIO-HOOK BEGIN ===
-            LanRemote.Agent.Audio.AudioSessionHook.Attach(() => _conn, () => (_clockOffsetMs, _clockAligned));
+            if (_policy.AllowAudio)
+            {
+                LanRemote.Agent.Audio.AudioSessionHook.Attach(() => _conn, () => (_clockOffsetMs, _clockAligned));
+            }
             // === AUDIO-HOOK END ===
 
-            ReceiveLoop();
+            _pipelineReady = true;
         }
         catch (Exception ex)
         {
-            Log.Error($"会话异常：{ex}");
-        }
-        finally
-        {
-            // ④ 先落"本次会话结论"再拆管道：平均有效 fps 要按会话总时长算，晚了就取不到。
-            CloseSessionDiag(_running ? "控制端断开" : "被新连接接管/主动断开");
-            PowerControl.EndSession();
-            Teardown();
-            ReleaseActiveSlot();
-            Log.Info($"连接结束：{_remote}");
+            Log.Warn($"管线初始化异常：{ex.Message}");
         }
     }
 
@@ -485,7 +562,14 @@ public sealed class AgentSession
 
     private bool PerformHandshake()
     {
-        _monitors = Monitors.Enumerate();
+        // 错码限流：同一来源连续失败过多直接拒掉，连 Challenge 都不发（省得被无限猜）。
+        if (_authLimiter != null && !_authLimiter.TryAcquire(_remoteKey, Environment.TickCount64, out int retryAfterMs))
+        {
+            int waitSec = (int)Math.Ceiling(retryAfterMs / 1000.0);
+            Log.Warn($"握手拒绝：{_remote} 连接码失败次数过多，{waitSec} 秒后再试");
+            return false;
+        }
+
         var stream = _client.GetStream();
         byte[] sessionKey;
         var challenge = new ChallengeMessage();
@@ -534,10 +618,18 @@ public sealed class AgentSession
             var expected = Auth.ComputeResponse(sessionKey, challenge.Nonce);
             if (!Auth.FixedEquals(expected, hello.Response))
             {
+                int lockedMs = _authLimiter?.RecordFailure(_remoteKey, Environment.TickCount64) ?? 0;
                 SendRawAck(raw, HelloStatus.BadToken, "连接码错误");
-                Log.Warn($"连接码校验失败：{_remote}");
+                if (lockedMs > 0)
+                    Log.Warn($"连接码校验失败：{_remote}（连续失败已触发限流，锁定 {lockedMs / 1000}s）");
+                else
+                    Log.Warn($"连接码校验失败：{_remote}");
                 return false;
             }
+
+            // 鉴权过了才动本机设备枚举等只读探测：未鉴权连接不做任何多余工作。
+            _authLimiter?.RecordSuccess(_remoteKey);
+            _monitors = Monitors.Enumerate();
 
             // 版本不一致不在这里拦：更新由控制端点一次确认后自己完成，
             // 这里只留一条日志，事后对时间线用。
@@ -552,8 +644,10 @@ public sealed class AgentSession
             // 帧率以控制端的选择为准，--fps 只是没收到请求时的默认值。
             // 以前取 Math.Min(_options.Fps, clientFps)，服务用 --fps 60 一启动，
             // 控制端就算在菜单里点 144 也会被悄悄压回 60，看起来像"帧率调不动"。
-            _maxFps = Math.Clamp(clientFps, 5, 240);
-            _clipboardEnabled = _options.ClipboardSync && (hello.Flags & 1) != 0;
+            // _requestedFps 存会话目标帧率（不被屏刷新封顶污染）；_maxFps 为当前可达帧率。
+            _requestedFps = Math.Clamp(clientFps, 5, 240);
+            _maxFps = _requestedFps;
+            _clipboardEnabled = _policy.AllowClipboard && (hello.Flags & 1) != 0;
 
             // 控制端在 Hello 里带了自己的毫秒时钟，据此换算出两条时钟的偏差，
             // 之后每帧都能打上"按控制端时间轴计的采集时刻"，控制端就能量出真实端到端延迟。
@@ -623,8 +717,8 @@ public sealed class AgentSession
 
     private AgentCapabilities Capabilities()
     {
-        var caps = AgentCapabilities.FileTransfer | AgentCapabilities.Gamepad | AgentCapabilities.OutputScaling
-                   | AgentCapabilities.SelfDrawnCursor | AgentCapabilities.SelfUpdate
+        var caps = AgentCapabilities.Gamepad | AgentCapabilities.OutputScaling
+                   | AgentCapabilities.SelfDrawnCursor
                    | AgentCapabilities.NormalizedMouse;
         if (_ffmpegPath != null && HevcAvailable()) caps |= AgentCapabilities.Hevc;
 
@@ -634,16 +728,26 @@ public sealed class AgentSession
         {
             caps |= AgentCapabilities.TrueColor444;
         }
-        if (_options.AllowMonitorPower) caps |= AgentCapabilities.MonitorPower;
-        if (_options.AllowMute) caps |= AgentCapabilities.AudioMute;
-        if (_options.AllowRemoteQuit) caps |= AgentCapabilities.RemoteQuit;
-        // 音频回传能力：loopback 采集不依赖 ffmpeg，有默认渲染设备即可报。
-        caps |= AgentCapabilities.Audio;
+        // 受 --no-* 管辖的开关型能力位统一由能力闸门决定（默认全开时与历史口径一致）。
+        caps = _policy.Apply(caps);
+        // 音频回传能力：--no-audio 时不报；loopback 采集不依赖 ffmpeg，有默认渲染设备即可报。
+        if (_policy.AllowAudio) caps |= AgentCapabilities.Audio;
         // e2e 帧戳：视频头尾部携带 FrameSeq 序号与采集/出包时刻；控制端按能力位门控读取，未协商不读新字段。
         caps |= AgentCapabilities.E2eFrameSeq | AgentCapabilities.E2eFrameStamp;
         // 手边有控制端包才敢说"我能反向给你升级"，否则控制端会等一个永远不来的包
         if (ClientPackage.Find(_options) != null) caps |= AgentCapabilities.ClientUpdate;
         return caps;
+    }
+
+    /// <summary>
+    /// 当前生效的输入后端字节（写入 HelloAck 尾段）。注入器已创建就读它的实际后端；
+    /// 握手早期注入器还没建，做一次轻量只读探测（打开即关，不保留句柄）。
+    /// </summary>
+    private byte CurrentInputBackend()
+    {
+        var injector = _injector;
+        if (injector != null) return injector.HidActive ? InputBackendKind.Vhid : InputBackendKind.Msg;
+        return VirtualHidDevice.IsDevicePresent() ? InputBackendKind.Vhid : InputBackendKind.Msg;
     }
 
     private void SendRawAck(FramedConnection conn, HelloStatus status, string message, VideoCodec? codec = null)
@@ -669,6 +773,7 @@ public sealed class AgentSession
             ScalePercent = DpiReading.PercentOf(_monitors.Count > 0 ? _monitors[Math.Clamp(_monitorIndex, 0, _monitors.Count - 1)].Name : null),
             ClockAligned = _clockAligned,
             ClockOffsetMs = (int)_clockOffsetMs,
+            InputBackend = CurrentInputBackend(),
         };
 
         conn.TryWrite(MessageType.HelloAck, ack.Serialize());
@@ -700,6 +805,7 @@ public sealed class AgentSession
             ScalePercent = DpiReading.PercentOf(_monitors.Count > 0 ? _monitors[Math.Clamp(_monitorIndex, 0, _monitors.Count - 1)].Name : null),
             ClockAligned = _clockAligned,
             ClockOffsetMs = (int)_clockOffsetMs,
+            InputBackend = CurrentInputBackend(),
         };
 
         conn.TryWrite(MessageType.HelloAck, ack.Serialize());
@@ -708,6 +814,48 @@ public sealed class AgentSession
     // ─────────────────────────────── 管线 ───────────────────────────────
 
 
+    /// <summary>
+    /// 起新管道之前把管道台账清零：同一路输出上"同时只许一个抓屏者"。
+    ///
+    /// 2026-12-18 MENGYAN 现场（T19/T22 确定性失败的根）：每次起管道后紧跟
+    /// `[WRN] DXGI 抓屏 2.5 秒只出 0 帧（输出还没稳定），重试`，2.5 秒后才有
+    /// `[ERR] 双管道（起管道）：ffmpeg 2 条 pids=…，多余的点掉`。两条 ddagrab 抢同一块
+    /// LUID 输出，前一条不死透，新那条一帧都拿不到 —— 于是每档起流白丢 2.5 秒，
+    /// 正好吃掉 T19 的 2 秒测量窗，也把 T22 的 20 秒平均帧率从 57 拖到 52.x。
+    ///
+    /// 光"发强杀信号"不够：Desktop Duplication 的句柄要等进程真死才回到系统手里。
+    /// 所以这里强杀之后必须等台账归零（有上限，绝不无限等），才开始起新管道。
+    /// </summary>
+    private void ReapPipelinesBeforeStart(string reason)
+    {
+        var (count, pids) = H264Encoder.LivePipelines;
+        if (count == 0) return;
+
+        long beforeTicks = Environment.TickCount64;
+        int[] killed = H264Encoder.KillAllExcept(null);
+        Log.Warn($"[抓屏] {reason}：起新管道前先收掉 {killed.Length} 条遗留 ffmpeg"
+                 + $" pids={(killed.Length > 0 ? string.Join(",", killed) : "无")}（台账原有 {count} 条 pids={string.Join(",", pids)}）");
+
+        while (Environment.TickCount64 - beforeTicks < 2000)
+        {
+            var (left, _) = H264Encoder.LivePipelines;
+            if (left == 0) break;
+            Thread.Sleep(50);
+        }
+
+        var (after, afterPids) = H264Encoder.LivePipelines;
+        long waited = Environment.TickCount64 - beforeTicks;
+        if (after == 0)
+        {
+            Log.Info($"[抓屏] {reason}：遗留管道已收干净（用时 {waited}ms），开始起新管道");
+        }
+        else
+        {
+            Log.Error($"[抓屏] {reason}：遗留管道 2 秒内没收干净（剩 {after} 条 pids={string.Join(",", afterPids)}），"
+                      + "仍继续起新管道（运行期体检会继续点，但前几秒可能拿不到帧）");
+        }
+    }
+
     private void StartPipeline(int monitorIndex)
     {
         monitorIndex = Math.Clamp(monitorIndex, 0, _monitors.Count - 1);
@@ -715,6 +863,64 @@ public sealed class AgentSession
         _desktopVersion = Desktop.SecureDesktop.Version;
 
         var monitor = _monitors[monitorIndex];
+
+        // 抓屏目标自报家门：一块屏到底是物理面板还是虚拟屏驱动，必须让人一眼看出来。
+        // 2026-12-16 现场排查时，日志只有"\\.\DISPLAY1 2560×1600@60（来源 registry）"，
+        // 分不清抓的是 MTT1337 虚拟屏还是天马 240Hz 面板，白查了很久。
+        Log.Info($"[抓屏目标] #{monitorIndex} {monitor.Name} 显示器名={(monitor.Adapter.Length > 0 ? monitor.Adapter : "?")} "
+                 + $"类型={(monitor.Virtual ? "虚拟屏" : "物理屏")} {monitor.Width}×{monitor.Height}@{monitor.Hz}Hz"
+                 + $"（可支持最高 {monitor.MaxHz}Hz，共 {_monitors.Count} 块输出）");
+
+        // ③ 自愈/急救动过拓扑 → 采集层必须重建（2026-12-18 采屏垮掉的同根问题）。
+        // 拓扑被 DisplaySwitch/CCD 改过之后，之前那套抓屏后端脚下的"地"已经换了：
+        // DXGI 输出索引可能失效、Desktop Duplication 句柄可能 stale，继续用就是 1800ms 无帧。
+        // 这里消费一次标志：清 DXGI 输出缓存 + 重新枚举显示器 + 允许再一次虚拟屏→物理屏回退。
+        if (DisplaySelfHeal.ConsumeCaptureRebuild(out string rebuildWhy))
+        {
+            DxgiOutputs.Reset();
+            _virtualFallbackTried = false;
+            try
+            {
+                var refreshed = Monitors.Enumerate();
+                if (refreshed.Count > 0)
+                {
+                    _monitors = refreshed;
+                    monitor = _monitors[monitorIndex];
+                    Log.Warn($"[自愈] 拓扑被改动过（{rebuildWhy}）→ 已清 DXGI 输出缓存并重新枚举："
+                             + $"现抓 #{monitorIndex} {monitor.Name} {monitor.Width}×{monitor.Height}@{monitor.Hz}Hz"
+                             + $"（共 {_monitors.Count} 块输出）");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[自愈] 重建抓屏前的显示器重枚举失败（继续按原表抓）：{ex.Message}");
+            }
+        }
+
+        // 恢复拓扑后的几十~几百毫秒里，枚举表可能只剩那块刚被摘出桌面的虚拟屏。
+        // 2026-12-18 现场：04:26:07 恢复物理屏，04:26:08 自愈重建时仍抓到 DISPLAY62（3440×1440），
+        // 四个编码器连续报 "Capture area (0,0),(3440,1440) extends outside window area (0,0),(2560,1600)"，
+        // 而键鼠也按虚拟屏几何换算 → 用户看到"画面不出来 + 键鼠失灵"。
+        // 这里兜一道：不在超级屏模式却选中虚拟屏，就先等物理屏回枚举表（最多 ~1.4s）再抓。
+        if (monitor.Virtual && !VirtualScreen.Active)
+        {
+            for (int i = 0; i < 12; i++)
+            {
+                Thread.Sleep(120);
+                var again = Monitors.Enumerate();
+                int phys = again.FindIndex(m => !m.Virtual && m.Primary);
+                if (phys < 0) phys = again.FindIndex(m => !m.Virtual);
+                if (phys < 0) continue;
+
+                _monitors = again;
+                monitorIndex = phys;
+                _monitorIndex = phys;
+                monitor = _monitors[phys];
+                Log.Warn($"[抓屏目标] 不在超级屏模式却选到虚拟屏 → 已改抓物理屏 #{phys} "
+                         + $"{monitor.Name} {monitor.Width}×{monitor.Height}@{monitor.Hz}Hz（等回物理屏 {i * 120}ms）");
+                break;
+            }
+        }
 
         // ── 编码尺寸的唯一事实源：显示器实际像素 ──────────────────────────────
         // 用户口径（逐字）：编码尺寸必须恒等于虚拟屏的实际像素（3440×1440 就必须 encode 3440×1440），
@@ -738,8 +944,8 @@ public sealed class AgentSession
                      + "（界面按实际值显示，不把目标帧率当已达成）");
             SessionDiag.Current?.Note($"[帧率] 请求 {fps}fps > 屏刷新 {_modeRefreshHz}Hz → 起流 {_modeRefreshHz}fps");
             fps = _modeRefreshHz;
-            // 握手包里的 Fps 用的是 _maxFps：这里必须一起改回真实值，
-            // 否则一连接控制端就看到"120fps"，实际只有 60 —— 就是用户说的"切了没反应"。
+            // 只压可达帧率 _maxFps；会话目标 _requestedFps 不受封顶污染，
+            // 后续建到高刷新虚拟屏时再按 Min(请求, 屏刷新) 把可达帧率抬回。
             _maxFps = fps;
         }
 
@@ -757,6 +963,9 @@ public sealed class AgentSession
         // 输入通道和视频管线是两条独立的路：这里只在"换显示器"时才重建注入器。
         // 之前把它挂在视频管线里，重建视频（看门狗、切桌面、改画质）就顺手拆了键鼠。
         EnsureInput(monitor, monitorIndex, outWidth, outHeight);
+
+        // 起管道前先确认"上一批 ffmpeg 真的死透了"：见 ReapPipelinesBeforeStart 的现场说明。
+        ReapPipelinesBeforeStart("起管道");
 
         // 端侧缩放已经彻底下线（编码尺寸只认屏实际像素），这里只留一句证据：
         // 一旦有人又把"缩小编码"加回来，日志里会立刻出现这行 FAIL。
@@ -781,7 +990,14 @@ public sealed class AgentSession
         // 把整条连接拆了重来，用户看到的就是"一点息屏就掉线"。
         bool forceGdi = Desktop.SecureDesktop.IsSecure;
         bool secure = Desktop.SecureDesktop.IsSecure;
-        if (secure) Log.Info("当前在安全桌面（UAC/登录），改用 ffmpeg 直接在 Winlogon 上抓屏");
+
+        // 桌面判定的依据必须能一眼看到：误判成 Winlogon 就会把整条管线切到 GDI + SYSTEM 注入，
+        // 而用户其实在普通桌面上 —— 键鼠全废、帧率也塌。这里把窗口站/会话号/前台桌面一起打出来。
+        if (secure)
+        {
+            Log.Info($"当前在安全桌面（UAC/登录），改用 ffmpeg 直接在 Winlogon 上抓屏｜{Desktop.SecureDesktop.LastDiagnosis}"
+                     + $"｜已自纠误判 {Desktop.SecureDesktop.SelfCorrectCount} 次");
+        }
 
         // ffmpeg 子进程跟着调用线程的桌面走：安全桌面期间先切到 Winlogon 再启动
         H264Encoder.PrepareDesktop = () =>
@@ -789,110 +1005,176 @@ public sealed class AgentSession
             if (Desktop.SecureDesktop.IsSecure) Desktop.SecureDesktop.Ensure();
         };
 
-        bool targetIsVirtual = !string.IsNullOrEmpty(VirtualScreen.VirtualDeviceName)
-            && string.Equals(monitor.Name, VirtualScreen.VirtualDeviceName, StringComparison.OrdinalIgnoreCase);
-
-        // 抓的是 IddCx 虚拟屏就必须用 gdigrab：ddagrab 在虚拟屏上读出来的是错位帧
-        // （横向斜切条纹 + 扫描线断裂，2026-12-11 用户截图那种"画面坏了"）。
+        // ② 抓屏无帧不许"定格在 GDI 无限重建"。
+        // 2026-12-18 现场：虚拟屏 `DXGI 复制 1800ms 内未收到首帧` → `gdigrab 1050/1800ms 内没有出帧`
+        // → 每个会话都重建一遍、每个会话都失败，客户端收包恒 0。正确做法是先"重挂/重建 DXGI"
+        // （清输出缓存 + 重枚举 + 重取索引），给重试上限，到点就明确放弃并降级，绝不死循环。
+        const int captureRebuildLimit = 3;
+        bool targetIsVirtual = IsVirtualMonitor(monitor);
+        string virtualFail = "未尝试";
         if (targetIsVirtual && PlanCodec() is VideoCodec.H264 or VideoCodec.H265 && _ffmpegPath != null)
         {
-            var vgrab = new H264Encoder(_ffmpegPath)
+            for (int attempt = 1; attempt <= captureRebuildLimit; attempt++)
             {
-                ClockOffsetMs = _clockOffsetMs,
-                ClockAligned = _clockAligned,
-                ClockSource = () => (_clockOffsetMs, _clockAligned),
-                Hevc = PlanCodec() == VideoCodec.H265,
-                TrueColor = _trueColor,
-            };
+                TryStartWgcVirtual(monitor, fps, bitrate);
+                if (_encoder != null) break;
 
-            try
-            {
-                long vBefore = Interlocked.Read(ref _framesSent);
-                long vTicks = Environment.TickCount64;
-                vgrab.StartGdi(monitor.X, monitor.Y, monitor.Width, monitor.Height, fps, bitrate, OnPacket,
-                    _outputWidth, _outputHeight);
+                H264Encoder? vgrab = new H264Encoder(_ffmpegPath)
+                {
+                    ClockOffsetMs = _clockOffsetMs,
+                    ClockAligned = _clockAligned,
+                    ClockSource = () => (_clockOffsetMs, _clockAligned),
+                    Hevc = PlanCodec() == VideoCodec.H265,
+                    TrueColor = _trueColor,
+                };
 
                 bool vFlowing = false;
-                // 判定窗口跟像素量走：4K 以下 800ms 够，8K 的 gdigrab 首帧本来就要 1~2 秒，
-                // 用 800ms 去判会把"慢"误判成"坏"，然后再断一次链。
-                long vPixels = (long)monitor.Width * monitor.Height;
-                int vWaitMs = (int)Math.Clamp(800 + vPixels / 2_000_000 * 250, 800, 3000);
-                while (Environment.TickCount64 - vTicks < vWaitMs)
+                string why;
+                try
                 {
-                    if (Interlocked.Read(ref _framesSent) - vBefore >= 3) { vFlowing = true; break; }
-                    if (!vgrab.IsAlive) break;
-                    Thread.Sleep(40);
+                    long vBefore = Interlocked.Read(ref _framesSent);
+                    long vTicks = Environment.TickCount64;
+                    vgrab.StartGdi(monitor.X, monitor.Y, monitor.Width, monitor.Height, fps, bitrate, OnPacket,
+                        _outputWidth, _outputHeight);
+
+                    // 判定窗口跟像素量走：4K 以下 800ms 够，8K 的 gdigrab 首帧本来就要 1~2 秒，
+                    // 用 800ms 去判会把"慢"误判成"坏"，然后再断一次链。
+                    long vPixels = (long)monitor.Width * monitor.Height;
+                    int vWaitMs = (int)Math.Clamp(800 + vPixels / 2_000_000 * 250, 800, 3000);
+                    while (Environment.TickCount64 - vTicks < vWaitMs)
+                    {
+                        if (Interlocked.Read(ref _framesSent) - vBefore >= 3) { vFlowing = true; break; }
+                        if (!vgrab.IsAlive) break;
+                        Thread.Sleep(40);
+                    }
+
+                    why = vgrab.LastStartError is { Length: > 0 } e2 ? e2 : $"{vWaitMs}ms 内没有出帧";
+                }
+                catch (Exception ex)
+                {
+                    why = ex.Message;
                 }
 
                 if (vFlowing)
                 {
                     _encoder = vgrab;
-                    Log.Info($"抓屏后端：gdigrab 虚拟屏 {monitor.Width}×{monitor.Height} @({monitor.X},{monitor.Y})（避开 ddagrab 行跨距错位）");
+                    Log.Info($"抓屏后端：gdigrab 虚拟屏 {monitor.Width}×{monitor.Height} @({monitor.X},{monitor.Y})"
+                             + $"（避开 ddagrab 行跨距错位；第 {attempt} 次尝试成功）");
+                    break;
                 }
-                else
-                {
-                    try { vgrab.Dispose(); } catch { /* 忽略 */ }
-                    string why = vgrab.LastStartError is { Length: > 0 } e2 ? e2 : $"{vWaitMs}ms 内没有出帧";
-                    Log.Error($"虚拟屏 gdigrab 启动失败：{why}");
-                    SessionDiag.Current?.FailTier($"虚拟屏抓屏失败 {monitor.Width}×{monitor.Height}");
 
-                    // 2026-12-13 硬口径：这里以前是直接抛异常，结果"抓不到 8K 虚拟屏"变成
-                    // "整个会话拆掉"→控制端重连→再抓一次→再拆，无限循环，画面一帧都不出。
-                    // 抓屏失败是可恢复的局部故障：退回物理屏、清掉这条坏档位偏好、重建管线，
-                    // 会话保住，控制端看到的是"按物理屏接着传"，而不是断链。
-                    if (!_virtualFallbackTried)
-                    {
-                        _virtualFallbackTried = true;
-                        DisplaySessionState.ClearPreference();
-                        try
-                        {
-                            if (VirtualScreen.TryExit(out string exitDetail) && _monitors.Count > 0)
-                            {
-                                Log.Warn($"[回退] 已退回物理屏：{exitDetail}");
-                                PowerControl.SetScreenOff(false);
-                                _encodeLocked = false;
-                                _encodeLockW = 0;
-                                _encodeLockH = 0;
-                                _modeRefreshHz = _nativeSnapshot?.NativeRefreshHz ?? 0;
-                                _monitors = Monitors.Enumerate();
-                                if (_monitors.Count > 0)
-                                {
-                                    int physIdx = _monitors.FindIndex(m => m.Primary);
-                                    if (physIdx < 0) physIdx = 0;
-                                    StartPipeline(physIdx);
-                                    return;
-                                }
-                                Log.Error("[回退] 退回物理屏后枚举不到显示器");
-                            }
-                            else
-                            {
-                                Log.Error("[回退] 退回物理屏失败，本次会话改为报错退出");
-                            }
-                        }
-                        catch (Exception ex3)
-                        {
-                            Log.Error($"[回退] 退回物理屏异常：{ex3.Message}");
-                        }
-                    }
-
-                    throw new InvalidOperationException($"虚拟屏 gdigrab 启动失败：{why}");
-                }
-            }
-            catch (InvalidOperationException) when (_encoder == null)
-            {
-                throw;   // 已经包好原因的失败，直接上抛，不许落进下面的 GDI 兜底
-            }
-            catch (Exception ex)
-            {
                 try { vgrab.Dispose(); } catch { /* 忽略 */ }
-                Log.Error($"虚拟屏 gdigrab 启动失败：{ex.Message}");
-                throw new InvalidOperationException($"虚拟屏 gdigrab 启动失败：{ex.Message}");
+                virtualFail = why;
+                Log.Error($"虚拟屏 gdigrab 第 {attempt}/{captureRebuildLimit} 次启动失败：{why}");
+                SessionDiag.Current?.FailTier($"虚拟屏抓屏失败 {monitor.Width}×{monitor.Height} 第{attempt}次");
+
+                if (attempt >= captureRebuildLimit) break;
+
+                // 重挂/重建 DXGI：不是"再起一次同一个 ffmpeg"，而是把可能 stale 的抓屏前提清掉。
+                Log.Warn($"[视频自愈] 虚拟屏连续无帧 → 重挂/重建 DXGI 第 {attempt} 次（清输出缓存 + 重新枚举 + 重取输出索引）");
+                DxgiOutputs.Reset();
+                try
+                {
+                    var again = Monitors.Enumerate();
+                    int vm = again.FindIndex(m => IsVirtualMonitor(m));
+                    if (vm < 0) vm = again.FindIndex(m => m.Name == monitor.Name);
+                    if (vm >= 0)
+                    {
+                        _monitors = again;
+                        _monitorIndex = vm;
+                        monitor = _monitors[vm];
+                        Log.Warn($"[视频自愈] 重枚举后抓 #{vm} {monitor.Name} {monitor.Width}×{monitor.Height}@{monitor.Hz}Hz"
+                                 + $"（共 {again.Count} 块输出）");
+                    }
+                    else
+                    {
+                        Log.Warn($"[视频自愈] 重枚举后找不到原虚拟屏 {monitor.Name}（共 {again.Count} 块输出），按原几何重试");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"[视频自愈] 重枚举失败（按原几何重试）：{ex.Message}");
+                }
+
+                Thread.Sleep(600);
             }
         }
 
+        if (targetIsVirtual && _encoder == null)
+        {
+            // 走到这里 = 有明确的终点，不再无限重建：日志必须写明"重建几次、放弃、开始降级"。
+            Log.Error($"[视频自愈] 重建 {captureRebuildLimit} 次后放弃并降级（虚拟屏 {monitor.Width}×{monitor.Height} 抓不到帧：{virtualFail}）");
+            SessionDiag.Current?.FailTier($"虚拟屏抓屏 {captureRebuildLimit} 次重建后放弃");
+
+            // 2026-12-13 硬口径：这里以前是直接抛异常，结果"抓不到 8K 虚拟屏"变成
+            // "整个会话拆掉"→控制端重连→再抓一次→再拆，无限循环，画面一帧都不出。
+            // 抓屏失败是可恢复的局部故障：退回物理屏、清掉这条坏档位偏好、重建管线，
+            // 会话保住，控制端看到的是"按物理屏接着传"，而不是断链。
+            if (!_virtualFallbackTried)
+            {
+                _virtualFallbackTried = true;
+                DisplaySessionState.ClearPreference();
+                try
+                {
+                    if (VirtualScreen.TryExit(out string exitDetail) && _monitors.Count > 0)
+                    {
+                        Log.Warn($"[回退] 已退回物理屏：{exitDetail}");
+                        PowerControl.SetScreenOff(false);
+                        _encodeLocked = false;
+                        _encodeLockW = 0;
+                        _encodeLockH = 0;
+                        _modeRefreshHz = _nativeSnapshot?.NativeRefreshHz ?? 0;
+                        _monitors = Monitors.Enumerate();
+                        if (_monitors.Count > 0)
+                        {
+                            int physIdx = _monitors.FindIndex(m => m.Primary);
+                            if (physIdx < 0) physIdx = 0;
+                            StartPipeline(physIdx);
+                            return;
+                        }
+                        Log.Error("[回退] 退回物理屏后枚举不到显示器");
+                    }
+                    else
+                    {
+                        Log.Error("[回退] 退回物理屏失败，本次会话改为报错退出");
+                    }
+                }
+                catch (Exception ex3)
+                {
+                    Log.Error($"[回退] 退回物理屏异常：{ex3.Message}");
+                }
+            }
+
+            throw new InvalidOperationException($"虚拟屏抓屏失败（重建 {captureRebuildLimit} 次后放弃）：{virtualFail}");
+        }
+
+        // 抓的是 IddCx 虚拟屏就必须避开 ddagrab（ddagrab 在虚拟屏上读出的是错位帧）——
+        // 这条规则已经并到上面的"虚拟屏抓屏 + 重建上限"循环里，这里不再留第二份实现。
+
         if (_encoder == null && !targetIsVirtual && !forceGdi && PlanCodec() is VideoCodec.H264 or VideoCodec.H265 && _ffmpegPath != null && _options.Capture != "gdi")
         {
-            int dxgiIndex = DxgiOutputs.Resolve(_ffmpegPath, monitor);
+            // ② 同一根问题（2026-12-18 现场）：DXGI 输出探测失败一次就直接掉到 GDI，
+            // 而 GDI 在虚拟屏/合成被拔掉时永远抓不到帧 → 整个会话定格在 GdiGrab 上无限重建。
+            // 探测失败先重探（重置缓存 + 短间隔），给上限，仍失败才降级，并明确写日志。
+            int dxgiIndex = -1;
+            for (int probe = 1; probe <= 3; probe++)
+            {
+                dxgiIndex = DxgiOutputs.Resolve(_ffmpegPath, monitor);
+                if (dxgiIndex >= 0) break;
+                if (probe < 3)
+                {
+                    Log.Warn($"[抓屏] DXGI 输出探测失败（第 {probe}/3 次，{monitor.Name}）→ 重置缓存后重探");
+                    DxgiOutputs.Reset();
+                    Thread.Sleep(500);
+                }
+            }
+
+            if (dxgiIndex < 0)
+            {
+                Log.Error($"[抓屏] DXGI 输出重探 3 次仍不可用（{monitor.Name} {monitor.Width}×{monitor.Height}）"
+                          + "→ 降级 gdigrab（GDI 每帧 BitBlt；虚拟屏/合成被拔掉时通常抓不到帧，见 [视频自愈]）");
+            }
+
             if (dxgiIndex < 0 && secure)
             {
                 // 安全桌面下 Default 上的探测必然失败（缓存里只剩空表），
@@ -923,12 +1205,15 @@ public sealed class AgentSession
                     try
                     {
                         long beforeFrames = Interlocked.Read(ref _framesSent);
+                        long beforePackets = grab.PacketsOut;
                         long beforeTicks = Environment.TickCount64;
                         grab.StartGrab(dxgiIndex, monitor.Width, monitor.Height, fps, bitrate, OnPacket,
                             _outputWidth, _outputHeight,
                             // 物理屏刷新率：ddagrab 的出帧节奏跟着屏刷新走，
                             // 比它更高的档只能是重复帧（现场 120fps 档就是这么把配对/关键帧节奏搅乱的）
                             captureCapHz: _nativeSnapshot?.NativeRefreshHz ?? 0);
+                        Log.Info($"[抓屏] DXGI 第 {i + 1}/{attempts} 次起流：ffmpeg pid={grab.ProcessId} "
+                                 + $"输出#{dxgiIndex} {monitor.Width}×{monitor.Height}@{fps}fps");
 
                         // "起得来但不出帧 / 只出很少帧"是最坑的一种失败：新的 Desktop Duplication
                         // 在屏幕模式刚变过时会反复拿 ACCESS_LOST，ffmpeg 正常启动却只吐零星几帧
@@ -942,11 +1227,12 @@ public sealed class AgentSession
                         bool flowing = false;
                         while (Environment.TickCount64 - beforeTicks < 2500)
                         {
-                            if (Interlocked.Read(ref _framesSent) - beforeFrames >= 3) { flowing = true; break; }
+                            long pkt = grab.PacketsOut - beforePackets;
+                            long onWire = Interlocked.Read(ref _framesSent) - beforeFrames;
+                            if (pkt >= 3 || onWire >= 3) { flowing = true; break; }
                             // P0-A：静止桌面上 DXGI 本来就不爱出帧，等满 2.5 秒纯属浪费切档时间。
                             // 只要已经出过帧、且撑过了 900ms（证明不是"起得来但立刻死"），就按起流处理。
-                            if (Environment.TickCount64 - beforeTicks > 900
-                                && Interlocked.Read(ref _framesSent) - beforeFrames >= 1)
+                            if (Environment.TickCount64 - beforeTicks > 900 && (pkt >= 1 || onWire >= 1))
                             {
                                 flowing = true;
                                 break;
@@ -956,27 +1242,52 @@ public sealed class AgentSession
                         }
                         if (!flowing && grab.IsAlive)
                         {
-                            long idle = Interlocked.Read(ref _framesSent) - beforeFrames;
-                            if (idle > 0)
+                            // 出帧判据用"本管道吐了几个包"（grab.PacketsOut），不是会话层的 _framesSent。
+                            // 2026-12-18 MENGYAN 现场：管道 360ms 就打出首帧 IDR（编码完全正常），
+                            // 而会话层计数是 0（那些帧没被写进连接），旧判据据此判"只出 0 帧"，
+                            // 把一条好管道硬收掉、重试、最后掉到 GDI —— "每次起流白丢 2.5 秒"就是这条。
+                            // 编码出包 ≠ 上网成功：上网通不通由看门狗（_lastPacketTicks）负责。
+                            long pkt = grab.PacketsOut - beforePackets;
+                            long onWire = Interlocked.Read(ref _framesSent) - beforeFrames;
+                            if (pkt > 0 || onWire > 0)
                             {
                                 flowing = true;
-                                Log.Info($"DXGI 抓屏 2.5 秒出 {idle} 帧（静止桌面，按起流处理）");
+                                Log.Info($"DXGI 抓屏 {Environment.TickCount64 - beforeTicks}ms 出 编码包={pkt} 上线={onWire}"
+                                         + $"（静止桌面，按起流处理）");
                             }
                         }
 
                         if (!flowing)
                         {
                             long got = Interlocked.Read(ref _framesSent) - beforeFrames;
-                            grab.Dispose();
+                            long gotPkt = grab.PacketsOut - beforePackets;
+                            long waited = Environment.TickCount64 - beforeTicks;
+                            int deadPid = grab.ProcessId;
+
+                            // 硬收，不走 1.5 秒优雅等待：ddagrab 抓屏时不吃 stdin EOF，
+                            // 优雅等只会让"上一批抓屏者"多占 1.5 秒同一块输出，
+                            // 下一条管道照样拿不到帧（现场就是这条把 2.5 秒拖成 4 秒）。
+                            try { grab.DisposeImmediate(); } catch { /* 忽略 */ }
+
+                            // 只重起抓屏、不整条重建：这类"起得来但 0 帧"绝大多数是上一批
+                            // 抓屏句柄还没放手，等台账归零再试一次比重建整条管线快得多。
+                            var (leftNow, leftPids) = H264Encoder.LivePipelines;
+                            if (leftNow > 0)
+                            {
+                                Log.Warn($"[抓屏] 失败管道 pid={deadPid} 收掉后台账仍有 {leftNow} 条"
+                                         + $" pids={string.Join(",", leftPids)}，先收干净再重试");
+                                ReapPipelinesBeforeStart("DXGI 重试前");
+                            }
+
                             bool lastFail = i == attempts - 1;
                             if (lastFail)
                             {
-                                Log.Error($"DXGI 抓屏 2.5 秒只出 {got} 帧，回退 GDI");
+                                Log.Error($"DXGI 抓屏 {waited}ms 出 编码包={gotPkt} 上线={got}（pid={deadPid} 已收），回退 GDI");
                                 break;
                             }
 
-                            Log.Warn($"DXGI 抓屏 2.5 秒只出 {got} 帧（输出还没稳定），重试");
-                            Thread.Sleep(700);
+                            Log.Warn($"DXGI 抓屏 {waited}ms 出 编码包={gotPkt} 上线={got}（输出还没稳定），重试");
+                            Thread.Sleep(300);
                             continue;
                         }
 
@@ -986,16 +1297,19 @@ public sealed class AgentSession
                     }
                     catch (Exception ex)
                     {
-                        grab.Dispose();
+                        int deadPid = grab.ProcessId;
+                        // 同上：异常路径也不许把"半条 ffmpeg"留在同一块输出上，
+                        // 否则下一次尝试必然又是 0 帧。
+                        try { grab.DisposeImmediate(); } catch { /* 忽略 */ }
                         bool last = i == attempts - 1;
                         if (last)
                         {
-                            Log.Error($"DXGI 抓屏不可用，回退 GDI：{ex.Message}");
+                            Log.Error($"DXGI 抓屏不可用（pid={deadPid} 已收），回退 GDI：{ex.Message}");
                             break;
                         }
 
-                        if (i == 0) Log.Warn($"DXGI 抓屏暂时占用，稍后重试：{ex.Message}");
-                        Thread.Sleep(500);
+                        if (i == 0) Log.Warn($"DXGI 抓屏暂时占用（pid={deadPid} 已收），稍后重试：{ex.Message}");
+                        Thread.Sleep(300);
                     }
                 }
             }
@@ -1136,6 +1450,7 @@ public sealed class AgentSession
         _perfS2.Clear();
         lock (_perfS2Lock) _perfS2Start.Clear();
         Interlocked.Exchange(ref _perfS2Lost, 0);
+        Interlocked.Exchange(ref _perfS2NoFeed, 0);
     }
 
     /// <summary>
@@ -1446,6 +1761,11 @@ public sealed class AgentSession
         ResetStatsCounters();
 
         StartPipeline(monitorIndex);
+        // 重建成功就等于管线可用：_pipelineReady 原来只在初始化那一次置位，一旦初始化异常过
+        // （2026-12-21 现场：息屏卡死恢复后 _pipelineReady 仍是 false，视频明明在出帧），
+        // MonitorOn / DisplayMode 这类依赖管线的动作会被永久挡在"管线初始化中"，
+        // 连点亮屏幕都做不到，只能物理去按键盘。这里补上恢复点。
+        _pipelineReady = true;
         Interlocked.Exchange(ref _encoderStartedTicks, Environment.TickCount64);
         AuditPipelines("重建后起新管道");
         SendHelloAck(HelloStatus.Ok, string.Empty);
@@ -1461,7 +1781,8 @@ public sealed class AgentSession
         }
         else if (_encoder is H264Encoder rebuiltEncoder)
         {
-            SendControlAck(ControlAction.RestartVideo, true, EncoderSummary(rebuiltEncoder));
+            SendControlAck(ControlAction.RestartVideo, true, EncoderSummary(rebuiltEncoder),
+                rebuiltEncoder.EffectiveFps > 0 ? rebuiltEncoder.EffectiveFps : _maxFps);
         }
         Log.Ok($"已切换显示器：{_monitors[_monitorIndex]}");
 
@@ -1536,12 +1857,9 @@ public sealed class AgentSession
         {
             PowerControl.SetScreenOff(false);
             _monitorOff = false;
-            _monitors = Monitors.Enumerate();
-            if (_monitors.Count > 0)
-            {
-                int idx = _monitors.FindIndex(m => m.Primary);
-                _monitorIndex = idx >= 0 ? idx : 0;
-            }
+            VirtualScreen.TryExit(out string safetyExit);
+            ApplyPhysicalDisplayState();
+            if (safetyExit.Length > 0) Log.Info($"虚拟屏兜底退出：{safetyExit}");
 
             DxgiOutputs.Reset();
             _rebuildRequested = true;
@@ -1559,10 +1877,27 @@ public sealed class AgentSession
     {
         if (_options.BitrateKbps > 0) return _options.BitrateKbps;
 
-        double pixelsPerSecond = (double)width * height * fps;
-        int kbps = (int)(pixelsPerSecond * 0.08 / 1000.0);
-        return Math.Clamp(kbps, 6000, 60000);
+        // 码率策略见 BitratePlan（纯函数 + 单测）：60fps 以内按 0.08 bpp 全额，
+        // 超过 60 的帧率按 15%/倍 折算，不再随 fps 线性翻倍（120fps 47.5Mbps → 27.4Mbps）。
+        int clamped = BitratePlan.Compute(width, height, fps);
+
+        // 一行证据：码率怎么算出来的，现场复核不用再猜。
+        if (fps != _lastBitrateLoggedFps || width != _lastBitrateLoggedW || height != _lastBitrateLoggedH)
+        {
+            _lastBitrateLoggedFps = fps;
+            _lastBitrateLoggedW = width;
+            _lastBitrateLoggedH = height;
+            Log.Info($"[码率] {width}×{height}@{fps}fps → 目标 {clamped}kbps，编码器上限 {clamped * 11 / 10}kbps(1.1×)"
+                     + $"（0.080 bpp × 计费等效 {BitratePlan.EffectiveFps(fps):F0}fps；"
+                     + (fps > 60 ? "60fps 以上每倍只加 15%，未按 fps 线性翻倍" : "60fps 以内全额")
+                     + $"，夹取 {BitratePlan.MinKbps}~{BitratePlan.MaxKbps}）");
+        }
+        return clamped;
     }
+
+    private int _lastBitrateLoggedFps = -1;
+    private int _lastBitrateLoggedW = -1;
+    private int _lastBitrateLoggedH = -1;
 
     /// <summary>S2 配对起点：记下这一帧进 stdin 的时刻。环形上限 256 帧，超了丢最旧（不扩队列）。</summary>
     private void PerfMarkEncodeStart()
@@ -1585,7 +1920,14 @@ public sealed class AgentSession
         {
             if (_perfS2Start.Count == 0)
             {
-                Interlocked.Increment(ref _perfS2Lost);
+                // DXGI/ddagrab 是 ffmpeg 自己在显存里抓屏+编码，.NET 侧从来不 PushFrame ⇒ 这条 FIFO 必然空。
+                // 以前这里无条件记"配对失败"，于是 30fps 就稳定 30 次/秒全量失败（2026-12-16 现场），
+                // 既把 e2e 永远钉成 N/A，也让"真的配对丢了"这种故障被淹没在噪声里。
+                // 现在分开记：近 1 秒内确实喂过帧却配不上 = 真失败；没喂过 = 自抓自编，不算失败。
+                if (Environment.TickCount64 - Interlocked.Read(ref _lastPushTicks) < 1000)
+                    Interlocked.Increment(ref _perfS2Lost);
+                else
+                    Interlocked.Increment(ref _perfS2NoFeed);
                 return;
             }
             start = _perfS2Start.Dequeue();
@@ -1608,8 +1950,16 @@ public sealed class AgentSession
         // 不再同步阻塞编码回调，也就不会把编码器子进程的 stdout/stderr 管道顶堵。
         if (conn.TryWriteStream(MessageType.Video, payload, keyframe))
         {
+            // 真的在出帧 == 管线可用。_pipelineReady 只用来给"依赖拓扑/抓屏的控制动作"做降级判定，
+            // 它一旦因为某次初始化异常没置位，就会永久挡住点亮屏幕这类救急动作（2026-12-21 现场）。
+            if (!_pipelineReady) _pipelineReady = true;
             if (PerfTrace.Enabled) PerfMarkPacketOut();
-            Interlocked.Increment(ref _framesSent);
+            long sentNow = Interlocked.Increment(ref _framesSent);
+            if (VirtualScreen.Active && !VirtualScreen.Confirmed && sentNow - _framesAtRebuild >= 3)
+            {
+                VirtualScreen.Confirm();
+                Log.Info($"虚拟屏已由持续出帧确认（重建后 {sentNow - _framesAtRebuild} 帧），撤掉 25 秒兜底");
+            }
             Interlocked.Exchange(ref _lastPacketTicks, Environment.TickCount64);
             if (keyframe) Interlocked.Exchange(ref _lastIdrTicks, Environment.TickCount64);
             WarnIfInputBlocked(conn);
@@ -1961,6 +2311,12 @@ public sealed class AgentSession
             if (qualityFps > 0)
             {
                 int newFps = Math.Clamp(qualityFps, 5, 240);
+                // 控制端 Quality 下发的目标帧率同步到会话请求值；可达值仍由下面通道/屏刷新封顶。
+                _requestedFps = newFps;
+                // 控制端原始请求值：后面会被"屏刷新/抓屏通道上限"压下来，
+                // 日志里必须把"请求多少、实际多少"分开写，别把 90 请求写成 60→60 成功。
+                int reqFps = newFps;
+                string reqCapNote = string.Empty;
                 int requestedBitrate = Interlocked.Exchange(ref _qualityBitrateRequest, 0);
                 var monitorNow = _monitors[_monitorIndex];
                 int newBitrate = requestedBitrate > 0
@@ -1980,14 +2336,19 @@ public sealed class AgentSession
                 // 对 30/50/60/90/120/144/165/240 一视同仁，不写死某一档。
                 bool fpsNeedsRebuild = false;
                 bool wasVirtualActive = VirtualScreen.Active;
-                bool virtualTarget = !string.IsNullOrEmpty(VirtualScreen.VirtualDeviceName)
-                    && string.Equals(monitorNow.Name, VirtualScreen.VirtualDeviceName, StringComparison.OrdinalIgnoreCase);
-                bool gdiPath = virtualTarget || Desktop.SecureDesktop.IsSecure;
+                bool virtualTarget = IsVirtualMonitor(monitorNow);
+                bool gdiPath = !IsWgcActive && (virtualTarget || Desktop.SecureDesktop.IsSecure);
                 int captureCeiling = _modeRefreshHz > 0 ? _modeRefreshHz : 60;
                 if (gdiPath) captureCeiling = Math.Min(captureCeiling, 60);
 
-                // 只有"抬到 60 及以下"这种升级才值得动虚拟屏；再往上抓屏通道本身也吃不下。
-                if (newFps > _modeRefreshHz && _modeRefreshHz > 0 && newFps <= 60)
+                // 2026-12-21 现场（用户原话「虚拟屏无法改变…帧率」，E:\Agent\agent.log 16:33:21 起
+                // 连续四条 `请求 120fps 未达成，实际 60fps（本机抓屏通道上限 60Hz）`）：
+                // 老条件写死了 newFps <= 60，进了虚拟屏就再也抬不动这块屏的刷新率 —— 虚拟屏停在 60Hz，
+                // 抓屏通道只出 60 张，用户点 120 必然被打回 60，看起来就是"帧率改了不生效"。
+                // 虚拟屏是本软件自己造的屏，刷新率由我们说了算（模式表每一档都有 60/90/120/144/165/240），
+                // 所以只要"抓的这块屏已经是/正是虚拟屏"，就按请求帧率把刷新率抬上去，不再卡 60。
+                bool canRaiseHz = wasVirtualActive || virtualTarget;
+                if (newFps > _modeRefreshHz && _modeRefreshHz > 0 && (newFps <= 60 || canRaiseHz))
                 {
                     string hzDetail = string.Empty;
                     bool hzOk = wasVirtualActive
@@ -1998,6 +2359,11 @@ public sealed class AgentSession
                     if (hzOk && VirtualScreen.LastModeHz > 0)
                     {
                         _modeRefreshHz = VirtualScreen.LastModeHz;
+                        // 刷新率抬上去以后能不能真出这么多帧，取决于抓屏通道：
+                        // WGC/DXGI 跟屏刷新走（虚拟屏 120Hz 就能出 120 帧），gdigrab 被 ffmpeg 钉死在 60。
+                        gdiPath = !IsWgcActive && (virtualTarget || Desktop.SecureDesktop.IsSecure);
+                        captureCeiling = _modeRefreshHz > 0 ? _modeRefreshHz : 60;
+                        if (gdiPath) captureCeiling = Math.Min(captureCeiling, 60);
                         Log.Ok($"[帧率] 屏刷新不足 {newFps}fps → 屏已切到 "
                                + $"{VirtualScreen.LastModeWidth}×{VirtualScreen.LastModeHeight}@{VirtualScreen.LastModeHz}Hz"
                                + (VirtualScreen.LastModeDegraded ? $"（{VirtualScreen.LastModeNote}）" : string.Empty)
@@ -2009,8 +2375,7 @@ public sealed class AgentSession
                         {
                             PowerControl.SetScreenOff(true);
                             _monitors = Monitors.Enumerate();
-                            int vi = _monitors.FindIndex(m => VirtualScreen.VirtualDeviceName != null
-                                && string.Equals(m.Name, VirtualScreen.VirtualDeviceName, StringComparison.OrdinalIgnoreCase));
+                            int vi = _monitors.FindIndex(IsVirtualMonitor);
                             if (vi >= 0)
                             {
                                 _monitorIndex = vi;
@@ -2021,6 +2386,16 @@ public sealed class AgentSession
                             _encodeLockH = VirtualScreen.LastModeHeight;
                             fpsNeedsRebuild = true;
                         }
+                        else if (gdiPath)
+                        {
+                            // 已经在虚拟屏里、但抓的是 gdigrab（被 60Hz 卡住）：原地重建管线，
+                            // 让它重新走 WGC/DXGI 抓屏。虚拟屏本身不摘、拓扑不动，只是换抓屏后端。
+                            _encodeLocked = true;
+                            _encodeLockW = VirtualScreen.LastModeWidth;
+                            _encodeLockH = VirtualScreen.LastModeHeight;
+                            fpsNeedsRebuild = true;
+                            Log.Info("[帧率] 当前抓屏是 gdigrab（60Hz 上限），原地重建管线改走 WGC/DXGI，虚拟屏保持不动");
+                        }
                     }
                     else
                     {
@@ -2028,7 +2403,7 @@ public sealed class AgentSession
                                  + " → 按能到的刷新率起流，不虚标");
                     }
                 }
-                else if (newFps > 60)
+                else if (newFps > 60 && (gdiPath || captureCeiling < newFps))
                 {
                     Log.Warn($"[帧率] 请求 {newFps}fps：抓屏真实上限 {(gdiPath ? "60Hz（gdigrab 通道）" : $"{captureCeiling}Hz（屏刷新）")}"
                              + "，超过的部分只能是重复帧 → 不切虚拟屏、不补帧，按真实上限起流");
@@ -2043,6 +2418,7 @@ public sealed class AgentSession
                         ? $"本机抓屏通道上限 60Hz"
                         : $"本机屏刷新 {_modeRefreshHz}Hz";
                     Log.Warn($"[帧率] 请求 {newFps}fps → 本机实际能到 {attainable}fps（{why}）");
+                    reqCapNote = $"请求 {reqFps}fps 未达成，实际 {attainable}fps（{why}）";
                     SendControlAck(ControlAction.RestartVideo, true,
                         $"请求 {newFps}fps，{why} → 已按 {attainable}fps 起流", attainable);
                     newFps = attainable;
@@ -2051,7 +2427,9 @@ public sealed class AgentSession
                 if (newFps != _maxFps)
                 {
                     _maxFps = newFps;
-                    Log.Info($"控制端请求帧率 {newFps}fps");
+                    Log.Info(reqCapNote.Length > 0
+                        ? $"控制端请求帧率 {reqFps}fps → 生效 {newFps}fps（{reqCapNote}）"
+                        : $"控制端请求帧率 {newFps}fps");
                 }
 
                 if (fpsNeedsRebuild)
@@ -2065,23 +2443,29 @@ public sealed class AgentSession
                     // P0-A：预热式切档。新管道先起、拿到 IDR 再停旧的，中间没有"没有帧"的窗口。
                     var swSwitch = Stopwatch.StartNew();
                     bool warm = ApplyQualityWarm(newFps, newBitrate, out string warmDetail);
+                    // 请求被上限压过时，成功行也必须带上"请求 X 未达成，实际 Y"，
+                    // 不能出现"请求 90fps，日志写 帧率 60→60 完成"这种自相矛盾的记录。
+                    string capSuffix = reqCapNote.Length > 0 ? "；" + reqCapNote : string.Empty;
+                    // 请求值被上限压过时，箭头后面直接标出控制端到底要的是多少：
+                    // 只写"帧率 60→60fps 切换完成"会让人以为 90 的请求已经生效。
+                    string reqTag = reqCapNote.Length > 0 ? $"（请求 {reqFps}fps）" : string.Empty;
                     if (warm)
                     {
                         // 旧参数顶住恢复时：管道是旧档、_maxFps 已回滚旧档，日志如实写明"没切成"，
                         // 不冒充预热成功；沿用既有 [切档] 行格式与 Ok 级别，不打乱 run-bench 正则。
                         bool heldOnOldParams = warmDetail.Contains("旧参数");
                         string heldNote = heldOnOldParams ? "；请求未切成，旧档顶住" : string.Empty;
-                        Log.Ok($"[切档] 帧率 {oldFps}→{newFps}fps 预热式切换完成：{warmDetail}{heldNote}"
+                        Log.Ok($"[切档] 帧率 {oldFps}→{newFps}fps{reqTag} 预热式切换完成：{warmDetail}{heldNote}{capSuffix}"
                                + $"（请求到切流 {swSwitch.ElapsedMilliseconds}ms，切换期无黑屏）");
                     }
                     else
                     {
-                        Log.Warn($"[切档] 帧率 {oldFps}→{newFps}fps 预热未成：{warmDetail}，退回顺序切换");
+                        Log.Warn($"[切档] 帧率 {oldFps}→{newFps}fps{reqTag} 预热未成：{warmDetail}{capSuffix}，退回顺序切换");
                         _switchInFlight = true;
                         try { h264.TryUpdateQuality(newFps, newBitrate); }
                         finally { _switchInFlight = false; }
                         Log.Info($"[切档] 帧率 {newFps}fps 顺序切换已提交（生效编码器 {h264.EffectiveFps}fps，"
-                                 + $"请求 {newFps}fps，总耗时 {swSwitch.ElapsedMilliseconds}ms）");
+                                 + $"控制端请求 {reqFps}fps，总耗时 {swSwitch.ElapsedMilliseconds}ms）{capSuffix}");
                     }
                 }
                 else if (_encoder is H264Encoder h264Plain)
@@ -2145,6 +2529,8 @@ public sealed class AgentSession
                 _lastGeometryCheck = nowTicks;
                 try
                 {
+                    if (VirtualScreen.Active && TryRepairVirtualMode(out int vrep))
+                    { _monitorIndex = vrep; _outputWidth = 0; _outputHeight = 0; _rebuildRequested = true; continue; }
                     var latest = Monitors.Enumerate();
                     bool changed = latest.Count != _monitors.Count;
                     if (!changed && _monitorIndex < latest.Count && _monitorIndex < _monitors.Count)
@@ -2207,12 +2593,16 @@ public sealed class AgentSession
                 uint captureMs = _clockAligned ? unchecked((uint)(Environment.TickCount64 + _clockOffsetMs)) : 0u;
                 encoder.CaptureStamp(captureMs, capDoneQpc);
 
-                ulong hash = SampleHash(frame);
-                bool changed = hash != lastHash;
+                bool inProc = IsWgcActive;
+                ulong hash = inProc ? 0 : SampleHash(frame);
+                bool changed = inProc || hash != lastHash;
                 bool active = Environment.TickCount64 - Interlocked.Read(ref _lastInputTicks) < 1500;
 
+                // 进程内抓屏（WGC / DXGI Desktop Duplication）按请求帧率恒定送帧：
+                // 桌面静止或源程序渲染慢时用上一帧补齐节拍，否则 120 档会被"静止降到 4fps"
+                // 与"只在桌面更新时出帧"压到 40–55fps，控制端看到的帧率数字随场景乱跳。
                 bool push;
-                if (changed || active)
+                if (inProc || changed || active)
                 {
                     push = true;
                 }
@@ -2245,12 +2635,7 @@ public sealed class AgentSession
                 lastHash = hash;
 
                 int fps = Math.Max(5, _maxFps);
-                double interval = 1.0 / fps;
-                double elapsed = (Stopwatch.GetTimestamp() - startTicks) / (double)Stopwatch.Frequency;
-                double remain = interval - elapsed;
-
-                if (remain > 0.003) Thread.Sleep((int)(remain * 1000));
-                else if (remain > 0) Thread.SpinWait(300);
+                PaceFrame(startTicks, fps);
             }
 
             long now = Environment.TickCount64;
@@ -2290,7 +2675,8 @@ public sealed class AgentSession
                 {
                     Log.Warn($"[心跳] 视频通道异常 已持续 {brokenSeconds}s（发送侧判死，走既有重建 / 重连路径）");
                 }
-                Log.Info($"[心跳] 抓屏={mode} 3秒出帧={sent - _hbFrames} 采集={capInfo} 编码={encInfo}{encFpsInfo} 在途={_lastQueuedFrames}{dropInfo} 输入桌面={Desktop.SecureDesktop.CurrentName} 线程桌面={Desktop.SecureDesktop.ThreadName()}");
+                string dupInfo = _capture is DxgiDupScreenCapture dupCap ? $" DXGI抓取={dupCap.Frames}" : string.Empty;
+                Log.Info($"[心跳] 抓屏={mode} 3秒出帧={sent - _hbFrames} 采集={capInfo} 编码={encInfo}{encFpsInfo}{dupInfo} 在途={_lastQueuedFrames}{dropInfo} 输入桌面={Desktop.SecureDesktop.CurrentName} 线程桌面={Desktop.SecureDesktop.ThreadName()}");
                 _hbTicks = now;
                 _hbFrames = sent;
             }
@@ -2320,6 +2706,24 @@ public sealed class AgentSession
                         Interlocked.Exchange(ref _switchRequest, _monitorIndex);
                     }
                 }
+
+                // ③ 会话侧消费"需重建抓屏"标志：急救/启动自愈在另一个进程里动过拓扑，
+                // 本会话脚下的抓屏后端已经不可信。这里主动清 DXGI 缓存并请求重建一次
+                // （标志被消费后自动删除，不会反复重建；安全桌面期间不重建，避免和 UAC 抢）。
+                if (canHeal && DisplaySelfHeal.CaptureRebuildPending())
+                {
+                    if (DisplaySelfHeal.ConsumeCaptureRebuild(out string rebuildWhy))
+                    {
+                        DxgiOutputs.Reset();
+                        Log.Warn($"[自愈] 会话内收到「需重建抓屏」标志（{rebuildWhy}）→ 清 DXGI 输出缓存并请求重建抓屏");
+                        Interlocked.Exchange(ref _gdiHealAttempts, 0);
+                        Interlocked.Exchange(ref _switchRequest, _monitorIndex);
+                    }
+                }
+
+                // 活跃会话心跳：急救入口（另一个进程）靠 state\active-sessions.json 的新鲜度判断
+                // "有没有人在用虚拟屏"。这里每秒过一次，节流到 15s 落盘一次。
+                DisplaySessionState.Heartbeat();
 
                 long frames = Interlocked.Read(ref _framesSent);
                 long bytes = _conn?.BytesSent ?? 0;
@@ -2352,10 +2756,11 @@ public sealed class AgentSession
                     var s1 = _perfS1.TakeWindow();
                     var s2 = _perfS2.TakeWindow();
                     int lost = (int)Interlocked.Exchange(ref _perfS2Lost, 0);
+                    int noFeed = (int)Interlocked.Exchange(ref _perfS2NoFeed, 0);
                     string modeText = _capture == null ? "DXGI" : (_capture is GdiCaptureSource ? "GDI" : "其它");
                     Log.Info($"[分段] 端=被控端 窗口={seconds:F1}s 抓屏={modeText} " +
                              $"S1采集={s1.Text}us 样本={s1.Count} S2编码={s2.Text}us 样本={s2.Count} " +
-                             $"配对失败={lost} 在途={queued}");
+                             $"配对失败={lost} 自抓自编={noFeed} 在途={queued}");
                 }
 
                 _conn?.TryWrite(MessageType.Stats, stats.Serialize());
@@ -2380,131 +2785,6 @@ public sealed class AgentSession
         }
     }
 
-    // ─────────────────────── ④ 会话排障日志（diag） ───────────────────────
-
-    /// <summary>
-    /// 每个会话一份可读排障档案。被控端固定 E:\Agent\diag（E: 盘不存在时退回 &lt;exe&gt;\diag，
-    /// 绝不允许因为写不了日志就把远控搞坏）。文件名带时间戳，目录只保留最近 10 份。
-    /// </summary>
-    private void OpenSessionDiag()
-    {
-        try
-        {
-            string? root = null;
-            try { if (Directory.Exists(@"E:\Agent")) root = @"E:\Agent\diag"; } catch { root = null; }
-
-            _diag = SessionDiag.Open("agent", root) ?? SessionDiag.Open("agent", null);
-            SessionDiag.Current = _diag;
-
-            if (_diag?.Path is { } p)
-            {
-                Log.Info($"[诊断] 会话排障日志：{p}");
-                _diag.Note($"[会话] 起始 模式表兜底=fps {_options.Fps} 允许关屏={_options.AllowMonitorPower} "
-                           + $"ffmpeg={_ffmpegPath ?? "未知"} 显示器数={_monitors.Count}");
-            }
-            else
-            {
-                Log.Warn("[诊断] 会话排障日志打不开（E:\\Agent 与 exe 目录都不可写），远控功能不受影响");
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Warn($"[诊断] 打开会话日志失败：{ex.Message}");
-        }
-    }
-
-    /// <summary>
-    /// 每 200ms 一行采样：采集 fps / 编码 fps / 发送字节 / 在途帧。
-    /// 单独一条低优先级线程：不占统计循环的节拍，也不和看门狗抢 _pipelineGate。
-    /// </summary>
-    private void StartDiagSampling()
-    {
-        if (_diag == null || _diagThread != null) return;
-
-        _diagRunning = true;
-        _diagLastTicks = Environment.TickCount64;
-        _diagLastFrames = Interlocked.Read(ref _framesSent);
-        _diagLastPushed = Interlocked.Read(ref _pushFrameCount);
-        _diagLastBytes = _conn?.BytesSent ?? 0;
-
-        _diagThread = new Thread(() =>
-        {
-            while (_diagRunning && _running)
-            {
-                try
-                {
-                    Thread.Sleep(200);
-                    var diag = _diag;
-                    if (!_diagRunning || diag == null) break;
-
-                    long now = Environment.TickCount64;
-                    long frames = Interlocked.Read(ref _framesSent);
-                    long pushed = Interlocked.Read(ref _pushFrameCount);
-                    long bytes = _conn?.BytesSent ?? 0;
-                    double sec = Math.Max(0.001, (now - _diagLastTicks) / 1000.0);
-
-                    int encFps = (int)((frames - _diagLastFrames) / sec);
-                    int capFps = (int)((pushed - _diagLastPushed) / sec);
-                    long bps = (long)((bytes - _diagLastBytes) / sec);
-                    long queued = Math.Max(0, pushed - frames);
-
-                    string path = _capture == null ? "ffmpeg(DXGI/gdigrab 进程内)" 
-                        : _capture is GdiCaptureSource ? "GDI(.NET BitBlt)" : "其它";
-                    string enc = _encoder is H264Encoder e
-                        ? $"{e.Name}/{(e.EffectiveTrueColor ? "4:4:4" : "nv12")}/{e.EffectiveFps}fps"
-                        : "无";
-
-                    diag.Sample($"[采样] 采集≈{capFps}fps 编码={encFps}fps 发送={bps / 1024}KB/s "
-                                + $"在途={queued} 抓屏={path} 编码器={enc} 请求={_maxFps}fps");
-
-                    _diagLastFrames = frames;
-                    _diagLastPushed = pushed;
-                    _diagLastBytes = bytes;
-                    _diagLastTicks = now;
-                }
-                catch
-                {
-                    // 采样线程绝不能把会话拖垮
-                }
-            }
-        })
-        { IsBackground = true, Name = "session-diag" };
-        _diagThread.Start();
-    }
-
-    /// <summary>会话结束：写"本次会话结论"（撕裂重建、失败档位、平均有效 fps），再关文件。</summary>
-    private void CloseSessionDiag(string why)
-    {
-        try
-        {
-            _diagRunning = false;
-
-            var diag = _diag;
-            if (diag == null) return;
-
-            double avgFps = 0.0;
-            try
-            {
-                long started = Interlocked.Read(ref _encoderStartedTicks);
-                if (started > 0)
-                {
-                    double secs = Math.Max(1.0, (Environment.TickCount64 - started) / 1000.0);
-                    avgFps = Interlocked.Read(ref _framesSent) / secs;
-                }
-            }
-            catch { /* 结论里 fps 拿不到就写 0 */ }
-
-            string enc = _encoder is H264Encoder e2 ? $"{e2.Name}/{e2.EffectiveFps}fps" : "无管道";
-            diag.Summarize(avgFps, $"结束原因={why} 编码器={enc} 请求fps={_maxFps} 真彩={_trueColor}");
-            diag.Dispose();
-            _diag = null;
-            if (ReferenceEquals(SessionDiag.Current, diag)) SessionDiag.Current = null;
-        }
-        catch
-        {
-            // 收尾失败不影响会话退出
-        }
-    }
 
     private void CaptureLoopGuarded()
     {
@@ -2530,18 +2810,6 @@ public sealed class AgentSession
         }
     }
 
-    private static ulong SampleHash(ReadOnlySpan<byte> frame)
-    {
-        // 抽样哈希：每 32 字节取一个 32 位字，兼顾速度与灵敏度
-        const int step = 32;
-        ulong hash = 1469598103934665603UL;
-        for (int i = 0; i + 4 <= frame.Length; i += step)
-        {
-            hash ^= BinaryPrimitives.ReadUInt32LittleEndian(frame.Slice(i, 4));
-            hash *= 1099511628211UL;
-        }
-        return hash;
-    }
 
     // ─────────────────────────────── 接收循环 ───────────────────────────────
 
@@ -2579,6 +2847,7 @@ public sealed class AgentSession
             switch (buffer.Type)
             {
                 case MessageType.InputMouse:
+                    if (!_policy.AllowInput) break;
                     Interlocked.Exchange(ref _lastInputTicks, Environment.TickCount64);
                     var mouse = MouseEvent.Parse(buffer.Span);
                     TrackMouse(mouse);
@@ -2590,6 +2859,7 @@ public sealed class AgentSession
                     break;
 
                 case MessageType.InputKey:
+                    if (!_policy.AllowInput) break;
                     Interlocked.Exchange(ref _lastInputTicks, Environment.TickCount64);
                     var key = KeyEvent.Parse(buffer.Span);
                     TrackKey(key);
@@ -2686,6 +2956,19 @@ public sealed class AgentSession
                     break;
 
                 case MessageType.SetDisplayMode:
+                    if (!_policy.AllowDisplayMode)
+                    {
+                        SendControlAck(ControlAction.DisplayMode, false,
+                            _policy.DenialReason(AgentCapability.DisplayMode) ?? "被控端已禁用显示模式切换");
+                        break;
+                    }
+
+                    if (!_pipelineReady)
+                    {
+                        SendControlAck(ControlAction.DisplayMode, false, "管线初始化中，请稍后重试");
+                        break;
+                    }
+
                     // 这条要改系统显示模式，耗时几百毫秒，不能占着收包线程：
                     // 丢到线程池里做完再回执 + 重建管线。
                     var modeReq = DisplayModeMessage.Parse(buffer.Span);
@@ -2693,11 +2976,13 @@ public sealed class AgentSession
                     break;
 
                 case MessageType.Gamepad:
+                    if (!_policy.AllowInput) break;
                     Interlocked.Exchange(ref _lastInputTicks, Environment.TickCount64);
                     _gamepad?.Apply(GamepadState.Parse(buffer.Span));
                     break;
 
                 case MessageType.FileXfer:
+                    if (!_policy.AllowFileTransfer) break;
                     _fileServe?.Handle(buffer.Span);
                     break;
 
@@ -2710,6 +2995,9 @@ public sealed class AgentSession
                     break;
 
                 case MessageType.Clipboard:
+                    // 入站写本机剪贴板也必须受剪贴板开关约束：以前 --no-clipboard 只停了出站线程，
+                    // 对端发来的内容仍会改写本机剪贴板（能力闸门补上这个缺口）。
+                    if (!_clipboardEnabled) break;
                     var text = ClipboardPayload.Parse(buffer.Span);
                     _lastClipboard = text;
                     NativeClipboard.SetText(text);
@@ -2756,7 +3044,23 @@ public sealed class AgentSession
         bool wantVirtual = req.Width > 0 && req.Height > 0;
         int w = req.Width & ~1;
         int h = req.Height & ~1;
-        int fps = Math.Max(30, _options.Fps);
+        int fps = Math.Max(30, _maxFps > 0 ? _maxFps : _options.Fps); // 跟随会话目标帧率，别被默认值覆盖
+
+        // 帧率驱动的虚拟屏（2026-12-18）：控制端选了面板做不到的帧率时，要求"同分辨率 + 所选帧率"建虚拟屏。
+        // 必须在算 toVirtual 之前把帧率并进来：虚拟屏的刷新率就是按这个 fps 建的，建完抓屏才真能出这么多帧。
+        bool forceVirtual = req.ForceVirtual != 0;
+        if (forceVirtual && req.Fps > 0)
+        {
+            int wantFps = Math.Clamp((int)req.Fps, 5, 240);
+            if (wantFps > _maxFps)
+            {
+                Log.Info($"[切档] 控制端要求 {wantFps}fps（高于当前 {_maxFps}fps，面板 {_modeRefreshHz}Hz）"
+                         + " → 按该帧率建虚拟屏，不再压回面板刷新率");
+                _requestedFps = wantFps;
+                _maxFps = wantFps;
+            }
+            fps = Math.Max(fps, wantFps);
+        }
 
         int natW = _nativeSnapshot?.NativeW ?? (0);
         int natH = _nativeSnapshot?.NativeH ?? (0);
@@ -2769,7 +3073,8 @@ public sealed class AgentSession
 
         // 请求严格等于物理原生 = 用户显式切回原生（允许还原物理屏）；其余任何档都走虚拟屏。
         bool nativeTier = wantVirtual && natW > 0 && natH > 0 && w == natW && h == natH;
-        bool toVirtual = wantVirtual && !nativeTier;
+        // forceVirtual：宽高即使等于物理原生也走虚拟屏——面板刷不出来这个帧率，只有虚拟屏能。
+        bool toVirtual = wantVirtual && (!nativeTier || forceVirtual);
 
         var sw = Stopwatch.StartNew();
         SessionDiag.Current?.Cut($"[切档] 请求={req.Width}×{req.Height} 跟随={req.Follow} "
@@ -2778,8 +3083,8 @@ public sealed class AgentSession
 
         // 模式已与请求一致：不拆管、不重建管线（防二次 Ack 重发的 DisplayMode 指令造成管线乒乓），
         // 只刷新编码锁定/偏好并如实回执。仅在虚拟屏在位且读回宽高与请求完全一致时走这条短路。
-        bool alreadyActive = toVirtual && VirtualScreen.Active
-            && VirtualScreen.LastModeWidth == w && VirtualScreen.LastModeHeight == h;
+        // 短路除宽高外比对刷新率：@144 撞上已是同宽高 @120 的屏不能跳过重建；读回 Hz 缺失(<=0)则保持原短路。
+        bool alreadyActive = toVirtual && VirtualScreen.Active && VirtualScreen.LastModeWidth == w && VirtualScreen.LastModeHeight == h && (VirtualScreen.LastModeHz <= 0 || VirtualScreen.LastModeHz == fps);
         bool alreadyPhysical = !toVirtual && !VirtualScreen.Active;
         if (alreadyActive || alreadyPhysical)
         {
@@ -2868,6 +3173,27 @@ public sealed class AgentSession
                                               + $"模式存在={(VirtualScreen.LastModeExisted ? "是" : "否")}");
                 }
 
+                // ③.5 还不是请求尺寸：吸附到支持表里最接近的一档，绝不因为"这一档没有"而整档失败。
+                // 2026-12-21 现场：客户端「其他分辨率」里有按原生等比 0.75 派生的 2576×1080，
+                // 虚拟屏建不出这个精确模式 → 整档判失败 → 客户端看门狗把输出模式打回「跟随被控端」
+                // → 虚拟屏被摘，用户「一改分辨率就退出虚拟屏、没办法继续」。吸附后保持虚拟屏在位。
+                string snapNote = string.Empty;
+                if (ok && !exact && VirtualScreen.Active)
+                {
+                    if (VirtualScreen.TrySnapNearest(w, h, fps, out int snapW, out int snapH, out string snapDetail))
+                    {
+                        aw = VirtualScreen.LastModeWidth > 0 ? VirtualScreen.LastModeWidth : snapW;
+                        ah = VirtualScreen.LastModeHeight > 0 ? VirtualScreen.LastModeHeight : snapH;
+                        exact = true;
+                        snapNote = snapDetail;
+                        SessionDiag.Current?.Note("[切档] 吸附 " + snapDetail);
+                    }
+                    else
+                    {
+                        SessionDiag.Current?.Note("[切档] 吸附失败：" + snapDetail);
+                    }
+                }
+
                 if (ok && aw > 0 && ah > 0)
                 {
                     // ④ 编码尺寸 = 实际虚拟模式：这是"三处尺寸显示同源"的唯一来源
@@ -2877,6 +3203,9 @@ public sealed class AgentSession
                     _outputWidth = 0;
                     _outputHeight = 0;
                     if (VirtualScreen.LastModeHz > 0) _modeRefreshHz = VirtualScreen.LastModeHz;
+                    // 建到高刷新虚拟屏后，可达帧率按 会话请求值 与 屏刷新 取小抬回；
+                    // 物理屏封顶只压了 _maxFps，_requestedFps 未被污染，这里据此还原。
+                    _maxFps = FpsPlan.AttainableAfterScreen(_requestedFps, _modeRefreshHz);
 
                     // ⑤ 不落盘：本次会话切到哪一档就是哪一档，断开由会话收尾还原并清空，
                     // 下次连上绝不带着这次的档位起步（用户口径：连接时被控端一切数据实时对接）。
@@ -2892,7 +3221,8 @@ public sealed class AgentSession
                     }
 
                     detail = exact
-                        ? $"已切到 {aw}×{ah}@{VirtualScreen.LastModeHz}Hz（虚拟屏 {VirtualScreen.VirtualDeviceName}，物理屏已关）"
+                        ? $"已切到 {aw}×{ah}@{VirtualScreen.LastModeHz}Hz（虚拟屏 {VirtualScreen.VirtualDeviceName}，物理屏已关）" + (VirtualScreen.LastModeDegraded && VirtualScreen.LastModeNote.Length > 0 ? $"；{VirtualScreen.LastModeNote}" : string.Empty)
+                          + (snapNote.Length > 0 ? $"；{snapNote}" : string.Empty)
                         : $"请求 {w}×{h} 未落下，实际 {aw}×{ah}（{VirtualScreen.LastModeNote}）；物理屏保持关闭";
                 }
                 else if (ok)
@@ -2939,15 +3269,24 @@ public sealed class AgentSession
             if (ok) WaitForMonitorsReady(toVirtual ? 350 : 700);
             try
             {
-                var latest = Monitors.Enumerate();
-                if (latest.Count > 0)
+                if (toVirtual)
                 {
-                    _monitors = latest;
-                    int idx = toVirtual
-                        ? _monitors.FindIndex(m => VirtualScreen.VirtualDeviceName != null
-                            && string.Equals(m.Name, VirtualScreen.VirtualDeviceName, StringComparison.OrdinalIgnoreCase))
-                        : _monitors.FindIndex(m => m.Primary);
-                    if (idx >= 0) _monitorIndex = idx;
+                    var latest = Monitors.Enumerate();
+                    if (latest.Count > 0)
+                    {
+                        _monitors = latest;
+                        int idx = _monitors.FindIndex(IsVirtualMonitor);
+                        if (idx >= 0) _monitorIndex = idx;
+                    }
+                }
+                else
+                {
+                    // 回物理屏：抓屏目标和注入器必须一起指回**物理**屏。
+                    // 2026-12-18 现场：恢复拓扑后这里按 "m.Primary" 选，结果挑中了刚被摘出桌面的 DISPLAY62
+                    // （它还留着 0,0 的主屏位记），于是编码器拿 3440×1440 去抓 2560×1600 的桌面
+                    // （四个编码器连报 Capture area extends outside window area），键鼠也按虚拟屏几何换算、
+                    // 落点整体偏移 —— 用户看到的就是"画面不出来 + 键鼠失灵"。
+                    ApplyPhysicalDisplayState();
                 }
             }
             catch
@@ -3044,15 +3383,23 @@ public sealed class AgentSession
     {
         bool ok;
         string detail;
+        // 管线未就绪时，依赖当前拓扑/抓屏的动作先降级回执；静态能力动作（静音/锁屏/退出/更新/诊断/重载虚拟屏）不受影响。
+        bool pipelineReady = _pipelineReady;
 
         switch (message.Action)
         {
             case ControlAction.MonitorOff:
-                if (!_options.AllowMonitorPower)
+                if (!_policy.AllowMonitorPower)
                 {
                     ok = false;
-                    detail = "被控端已禁用显示器控制";
+                    detail = _policy.DenialReason(AgentCapability.MonitorPower) ?? "被控端已禁用显示器控制";
                     break;
+                }
+
+                if (!pipelineReady)
+                {
+                    SendControlAck(message.Action, false, "管线初始化中，请稍后重试");
+                    return;
                 }
 
                 // 优先走"虚拟屏增强档"（对标 UU 第三档）：桌面搬到虚拟显示器、物理输出摘出拓扑。
@@ -3082,20 +3429,15 @@ public sealed class AgentSession
                 Log.Info($"[门控] native={offNativeTxt} target={vw}×{vh} virtualActive={VirtualScreen.Active} "
                          + $"gate={offGateTxt} path=TryEnter device={(offSnap?.DeviceName ?? "unknown")} "
                          + $"refresh={(offSnap?.NativeRefreshHz ?? 0)} elapsedMs=0 reason={offReason}(关屏强制虚拟屏)");
-                Log.Info($"关闭屏幕：准备进入超级屏 {vw}×{vh}@{_options.Fps}");
-                if (VirtualScreen.TryEnter(vw, vh, _options.Fps, out string virtualDetail))
+                int fps = Math.Max(30, _maxFps > 0 ? _maxFps : _options.Fps);
+                Log.Info($"关闭屏幕：准备进入超级屏 {vw}×{vh}@{fps}");
+                if (VirtualScreen.TryEnter(vw, vh, fps, out string virtualDetail))
                 {
                     SendControlAck(message.Action, true, "已切到超级屏：" + virtualDetail);
                     Log.Info($"系统控制：{message.Action} → 超级屏：{virtualDetail}");
                     PowerControl.SetScreenOff(true);
                     _monitorOff = false;
-                    _monitors = Monitors.Enumerate();
-                    if (_monitors.Count > 0)
-                    {
-                        int idx = _monitors.FindIndex(m => m.Primary);
-                        _monitorIndex = idx >= 0 ? idx : 0;
-                    }
-
+                    ApplyVirtualDisplayState(fps, VirtualScreen.VirtualDeviceName);
                     DxgiOutputs.Reset();
                     _rebuildRequested = true;
                     StartDisplayOffWatchdog();
@@ -3110,11 +3452,17 @@ public sealed class AgentSession
                 return;
 
             case ControlAction.MonitorOn:
-                if (!_options.AllowMonitorPower)
+                if (!_policy.AllowMonitorPower)
                 {
                     ok = false;
-                    detail = "被控端已禁用显示器控制";
+                    detail = _policy.DenialReason(AgentCapability.MonitorPower) ?? "被控端已禁用显示器控制";
                     break;
+                }
+
+                if (!pipelineReady)
+                {
+                    SendControlAck(message.Action, false, "管线初始化中，请稍后重试");
+                    return;
                 }
 
                 if (VirtualScreen.Active)
@@ -3124,8 +3472,7 @@ public sealed class AgentSession
                     Log.Info($"系统控制：{message.Action} → 退出虚拟屏：{exitDetail}");
                     PowerControl.SetScreenOff(false);
                     _monitorOff = false;
-                    _monitors = Monitors.Enumerate();
-                    if (_monitors.Count > 0 && _monitorIndex >= _monitors.Count) _monitorIndex = 0;
+                    ApplyPhysicalDisplayState();
                     DxgiOutputs.Reset();
                     _rebuildRequested = true;
                     return;
@@ -3146,34 +3493,89 @@ public sealed class AgentSession
                 break;
 
             case ControlAction.DisplayScale:
-                // 硬口径：被控端系统缩放只读，不许由控制端强制改（尤其不许默认拉成 200%）。
-                // 老控制端仍可能发这条指令，这里给一句明确回执，而不是静默忽略或偷偷写注册表。
-                ok = DpiReading.RefuseSet(message.Value, out detail);
-                Log.Warn($"系统控制：{message.Action} {message.Value}% → 拒绝：{detail}");
+                // 口径（用户 2026-12-13）：被控端物理屏的系统缩放只读，不许由控制端强制改。
+                // 口径（用户 2026-12-21）：虚拟屏是「我们自己的屏」，它的参数可以改 ——
+                // 用户在虚拟屏里点缩放必须生效，所以走虚拟屏专用的写入路径（只写虚拟屏那块屏的键）。
+                if (VirtualScreen.Active)
+                {
+                    ok = DisplayScaleApply.TrySetVirtualScale(message.Value, out detail);
+                    // 注册表落地不等于立刻肉眼可见：per-monitor 缩放只在「显示器重接 / 重新登录」时由 Windows 重排。
+                    // 2026-12-21 实测：同一档模式重提（ChangeDisplaySettingsEx）会被短路成「超级屏已是 …，跳过重复换模式」，
+                    // DPI 根本不会重算（日志里写前写后都是 100%）。真正有效的是把这块屏从拓扑里摘下来再挂回去 ——
+                    // 实测 17:58 一次重挂就把 DpiValue=4 变成生效 225%。
+                    // 所以这里做「原地摘挂」：物理屏点亮一下兜底 → 虚拟屏摘下 → 按原档挂回，全程不退出虚拟屏模式。
+                    if (ok && VirtualScreen.LastModeWidth > 0 && VirtualScreen.LastModeHeight > 0)
+                    {
+                        int rw = VirtualScreen.LastModeWidth;
+                        int rh = VirtualScreen.LastModeHeight;
+                        int rhz = VirtualScreen.LastModeHz > 0 ? VirtualScreen.LastModeHz : 60;
+                        bool replugged = false;
+                        string reDetail = "未执行";
+                        try
+                        {
+                            VirtualScreen.TryExit(out string exitTxt);          // 先点亮物理屏、把虚拟屏摘下
+                            replugged = VirtualScreen.TryEnter(rw, rh, rhz, out reDetail);
+                            Log.Info($"[DPI] 原地摘挂虚拟屏（为让 per-monitor 缩放重排）：摘下={exitTxt}；挂回={reDetail}");
+                        }
+                        catch (Exception ex)
+                        {
+                            reDetail = "原地摘挂异常：" + ex.Message;
+                            Log.Warn("[DPI] " + reDetail);
+                        }
+
+                        int effective = 0;
+                        try
+                        {
+                            foreach (var d in Capture.DisplayDevices.Enumerate())
+                            {
+                                if (!d.Virtual) continue;
+                                effective = DpiReading.PercentOf(d.DeviceName);
+                                break;
+                            }
+                        }
+                        catch
+                        {
+                            // 读不到保持 0，如实报
+                        }
+
+                        Log.Info($"[DPI] 原地摘挂重挂 {rw}×{rh}@{rhz}Hz → {(replugged ? "成功" : "失败")}"
+                                 + $"；重挂后该屏生效缩放={effective}%");
+                        detail += replugged
+                            ? $"；已原地摘挂虚拟屏让新缩放生效，当前生效 {effective}%（虚拟屏仍在，物理屏已关）"
+                            : $"；原地摘挂失败（{reDetail}），已点亮物理屏兜底，虚拟屏已退出，请再点一次虚拟屏";
+                        if (replugged)
+                        {
+                            // 重挂后编码锁定尺寸不变（同一档），只把刷新率事实同步过去
+                            if (VirtualScreen.LastModeHz > 0) _modeRefreshHz = VirtualScreen.LastModeHz;
+                            ReplyDisplayInfo();
+                        }
+                    }
+
+                    Log.Warn($"系统控制：{message.Action} {message.Value}% → 虚拟屏 {(ok ? "已设置" : "失败")}：{detail}");
+                }
+                else
+                {
+                    ok = DpiReading.RefuseSet(message.Value, out detail);
+                    Log.Warn($"系统控制：{message.Action} {message.Value}% → 拒绝：{detail}");
+                }
                 break;
 
             case ControlAction.MuteOn:
             case ControlAction.MuteOff:
-                if (!_options.AllowMute)
+                if (!_policy.AllowAudioMute)
                 {
                     ok = false;
-                    detail = "被控端已禁用音频控制";
+                    detail = _policy.DenialReason(AgentCapability.AudioMute) ?? "被控端已禁用音频控制";
                     break;
                 }
-                ok = AudioControl.SetMute(message.Action == ControlAction.MuteOn, out detail);
+                bool muteOn = message.Action == ControlAction.MuteOn;
                 // === AUDIO-HOOK BEGIN ===
-                if (message.Action == ControlAction.MuteOn)
-                {
-                    // 上锁：之后谁再把被控端放开（音量键 / 播放器 / 音量面板），400ms 内自动按回去。
-                    // 只有控制端再发 MuteOff 才会解锁，这样"静音"才是开关说了算。
-                    LanRemote.Agent.Audio.MuteLatch.Arm();
-                }
-                else
-                {
-                    LanRemote.Agent.Audio.MuteLatch.Disarm(restore: false);
-                }
-
-                LanRemote.Agent.Audio.AudioSessionHook.SetMuted(message.Action == ControlAction.MuteOn);
+                // MuteOff 必须先解锁再解除静音（否则静音锁的事件回调会立刻把静音按回去）；
+                // MuteOn 先上锁再置静音，静音与锁之间不留漏音窗口。
+                if (muteOn) LanRemote.Agent.Audio.MuteLatch.Arm();
+                else LanRemote.Agent.Audio.MuteLatch.Disarm(restore: false);
+                ok = AudioControl.SetMute(muteOn, out detail);
+                LanRemote.Agent.Audio.AudioSessionHook.SetMuted(muteOn);
                 // === AUDIO-HOOK END ===
                 break;
 
@@ -3199,10 +3601,10 @@ public sealed class AgentSession
 
 
             case ControlAction.QuitAgent:
-                if (!_options.AllowRemoteQuit)
+                if (!_policy.AllowRemoteQuit)
                 {
                     ok = false;
-                    detail = "被控端已禁用远程退出";
+                    detail = _policy.DenialReason(AgentCapability.RemoteQuit) ?? "被控端已禁用远程退出";
                     break;
                 }
 
@@ -3218,6 +3620,13 @@ public sealed class AgentSession
 
             case ControlAction.InstallUpdate:
                 {
+                    if (!_policy.AllowSelfUpdate)
+                    {
+                        ok = false;
+                        detail = _policy.DenialReason(AgentCapability.SelfUpdate) ?? "被控端已禁用自更新";
+                        break;
+                    }
+
                     // 先把回执发出去：脚本一启动本进程马上就没命了，回执晚一步就发不出去
                     if (!SelfUpdater.TryBegin(_options, out string why))
                     {
@@ -3241,6 +3650,44 @@ public sealed class AgentSession
                     });
                     return;
                 }
+
+            case ControlAction.LaunchDiagnostic:
+            {
+                if (!_policy.AllowLaunchDiagnostic)
+                {
+                    ok = false;
+                    detail = _policy.DenialReason(AgentCapability.LaunchDiagnostic) ?? "被控端已禁用诊断靶子启动";
+                    break;
+                }
+
+                var diag = DiagnosticLauncher.TryStart(_options.ResolveReceiveDir(), message.Value);
+                ok = diag.Ok;
+                detail = diag.Detail;
+                break;
+            }
+
+            case ControlAction.ReloadVirtualDisplay:
+            {
+                if (!_policy.AllowReloadVirtualDisplay)
+                {
+                    ok = false;
+                    detail = _policy.DenialReason(AgentCapability.ReloadVirtualDisplay) ?? "被控端已禁用虚拟屏重载";
+                    break;
+                }
+
+                // 以服务身份（LocalSystem）对自有 VDD 实例完整重插，重建退化/禁用的 IddCx 会话；
+                // 只动自有实例，不碰物理屏与旁支 Idd。重插纳入 VDD 串行锁，与启动自愈不并发重插同一实例。
+                // 重插含两次 pnputil + 等待，丢线程池执行，不占收包线程；完成后回回执。
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    bool replugOk = VddModeSource.ReplugFull(out string replugDetail);
+                    if (replugOk) _rebuildRequested = true;
+                    SendControlAck(ControlAction.ReloadVirtualDisplay, replugOk, replugDetail);
+                    if (!replugOk) Log.Warn($"系统控制失败（{ControlAction.ReloadVirtualDisplay}）：{replugDetail}");
+                    else Log.Info($"系统控制：{ControlAction.ReloadVirtualDisplay} → {replugDetail}");
+                });
+                return;
+            }
 
             default:
                 ok = false;
@@ -3366,7 +3813,7 @@ public sealed class AgentSession
 
                 // P1-5：虚拟屏已 Confirm() 稳定出帧后，不再用 3.5s/<5 帧把链路回拉物理屏二次重建；
                 // 假活场景仍由 VirtualScreen 的 25s 安全定时器兜底接住。
-                if (got < 5 && !VirtualScreen.Confirmed)
+                if (got < 5 && !VirtualScreen.Confirmed && !VirtualScreen.Active)
                 {
                     Log.Warn($"关屏兜底看门狗：关屏后 3.5 秒只出 {got} 帧，这台机器关屏即停帧，自动点亮显示器并重建抓屏");
                     PowerControl.MonitorOn(out _);
@@ -3404,243 +3851,10 @@ public sealed class AgentSession
         PowerControl.MonitorOff(out _);
     }
 
-    private void TrackMouse(MouseEvent mouse)
-    {
-        bool down = mouse.Action == MouseAction.Down;
-        bool up = mouse.Action == MouseAction.Up;
-        if (!down && !up) return;
 
-        long now = Environment.TickCount64;
-        switch (mouse.Button)
-        {
-            case MouseButton.Left: _leftDown = down; if (down) _leftDownAt = now; break;
-            case MouseButton.Right: _rightDown = down; if (down) _rightDownAt = now; break;
-            case MouseButton.Middle: _middleDown = down; if (down) _middleDownAt = now; break;
-        }
-    }
-
-    private void TrackKey(KeyEvent key)
-    {
-        long token = (long)(uint)(key.ScanCode & 0xFFFF) | (key.Extended ? 1L << 32 : 0);
-        lock (_keyLock)
-        {
-            if (key.Down) _pressedKeys[token] = Environment.TickCount64;
-            else _pressedKeys.Remove(token);
-        }
-    }
-
-    /// <summary>
-    /// 卡键看门狗（P0-4 扩容版）。
-    ///
-    /// 原来只管修饰键（Alt/Ctrl/Shift/Win）按着超过 8 秒：修饰键粘住会让整个桌面失灵，
-    /// 症状最显眼。但上一轮事故里一起粘住的还有普通键（W/A/S/D）和鼠标左键——普通键粘住等于
-    /// 目标应用持续输入，鼠标左键粘住等于拖拽残留，一样是"人不在机器前才发现"的灾难。
-    ///
-    /// 现在分三档，判据逐档收紧，宁可少抬也不误抬：
-    ///   1) 断链档（最硬）：控制端心跳停了（≥4 秒一条报文都没有）——对端已死或网已断，
-    ///      这些键永远等不到 up，立刻全抬（含鼠标键），不等任何长计时。
-    ///   2) 修饰键档：按着 ≥8 秒 + 控制端 ≥3 秒没给输入（原判据不变，这条已现场验证）。
-    ///   3) 普通键/鼠标键档：按着 ≥20 秒 + 控制端 ≥10 秒没给输入。正常打字、正常拖拽、
-    ///      按住方向键跑图都远到不了 20 秒；真到这一步基本就是"up 丢了"。
-    /// 释放一律走 ReleaseAllInputs()（同一实现，不另写一套），日志带 [WRN] 便于现场 grep。
-    /// </summary>
-    private void StuckKeyWatch()
-    {
-        while (_running)
-        {
-            Thread.Sleep(1000);
-            if (!_running) break;
-
-            var injector = _injector;
-            if (injector == null) continue;
-
-            long now = Environment.TickCount64;
-
-            // ── 档 1：链路已死 ──
-            long sinceLink = now - Interlocked.Read(ref _lastLinkTicks);
-            if (sinceLink >= 4000)
-            {
-                int held = PressedInputCount();
-                if (held > 0)
-                {
-                    ReleaseAllInputs();
-                    Log.Warn($"[WRN] 断链释放：控制端 {sinceLink}ms 一条报文都没有（心跳已停，判定对端没了或网断了），"
-                             + $"已强制抬起 {held} 个按键/鼠标键，不再等 up");
-                }
-
-                // 已经 10 秒没有任何报文：这个会话八成是"半开连接"（对端被 kill / 拔线，TCP 还没超时）。
-                // 再留着它只会占住唯一的那块屏幕编码（新控制端接不进来），所以主动收摊走 Teardown。
-                // 这一步只清会话，不清机器状态：Teardown 会把虚拟屏/分辨率/缩放一并还原。
-                if (sinceLink >= 10_000)
-                {
-                    Log.Warn($"[WRN] 链路 {sinceLink}ms 无任何报文，判定为半开连接，主动收摊（Teardown 会还原虚拟屏与分辨率）");
-                    RequestStop();
-                }
-
-                continue;
-            }
-
-            // ── 档 2/3：链路还在，只是某些键按得太久 ──
-            long sinceInput = now - Interlocked.Read(ref _lastInputTicks);
-            if (sinceInput < 3000) continue;   // 控制端刚还在动：宁可不处理
-
-            List<long>? modifiers = null;
-            List<long>? others = null;
-            lock (_keyLock)
-            {
-                foreach (var (token, downAt) in _pressedKeys)
-                {
-                    int scan = (int)(token & 0xFFFF);
-                    long heldMs = now - downAt;
-
-                    if (IsModifierScan(scan))
-                    {
-                        if (heldMs >= 8000) (modifiers ??= new List<long>()).Add(token);
-                    }
-                    else if (heldMs >= 20_000 && sinceInput >= 10_000)
-                    {
-                        (others ??= new List<long>()).Add(token);
-                    }
-                }
-            }
-
-            // 鼠标键同理：按着 ≥20 秒且 ≥10 秒没有任何输入，基本就是 up 丢了
-            bool mouseStuck = sinceInput >= 10_000
-                              && ((_leftDown && now - _leftDownAt >= 20_000)
-                                  || (_rightDown && now - _rightDownAt >= 20_000)
-                                  || (_middleDown && now - _middleDownAt >= 20_000));
-
-            if (modifiers == null && others == null && !mouseStuck) continue;
-
-            // 一到三级都走同一个释放实现：先按 token 逐个抬键盘，再由 ReleaseAllInputs 统一收尾
-            foreach (long token in modifiers ?? new List<long>())
-            {
-                injector.InjectKey(new KeyEvent
-                {
-                    Down = false,
-                    ScanCode = (int)(token & 0xFFFF),
-                    Extended = (token & (1L << 32)) != 0,
-                });
-            }
-
-            foreach (long token in others ?? new List<long>())
-            {
-                injector.InjectKey(new KeyEvent
-                {
-                    Down = false,
-                    ScanCode = (int)(token & 0xFFFF),
-                    Extended = (token & (1L << 32)) != 0,
-                });
-            }
-
-            // 统一收尾：把记账清干净、鼠标键一起抬（X/Y=-1 不动光标）。
-            // 上面对 modifiers/others 已经发过 up，这里再发一次是幂等的（系统对重复 up 无副作用），
-            // 换来的是"记账与真实状态一定一致"，不做两套逻辑。
-            ReleaseAllInputs();
-
-            int total = (modifiers?.Count ?? 0) + (others?.Count ?? 0) + (mouseStuck ? 1 : 0);
-            Log.Warn($"[WRN] 卡键释放：{total} 个键/鼠标键按着太久"
-                     + $"（修饰键≥8s·普通键/鼠标键≥20s，控制端已 {sinceInput}ms 无输入），已强制抬起");
-        }
-    }
-
-    /// <summary>当前有多少个"按下未抬起"的输入（键盘 + 鼠标键）。</summary>
-    private int PressedInputCount()
-    {
-        lock (_keyLock)
-        {
-            int n = _pressedKeys.Count;
-            if (_leftDown) n++;
-            if (_rightDown) n++;
-            if (_middleDown) n++;
-            return n;
-        }
-    }
-
-    /// <summary>0x1D=Ctrl 0x2A/0x36=Shift 0x38=Alt 0x5B/0x5C=Win。</summary>
-    private static bool IsModifierScan(int scan)
-    {
-        return scan is 0x1D or 0x2A or 0x36 or 0x38 or 0x5B or 0x5C;
-    }
-
-    // ─────────────────────────────── 剪贴板 ───────────────────────────────
-
-    private void ClipboardLoop()
-    {
-        while (_running)
-        {
-            Thread.Sleep(400);
-            if (!_running) continue;
-
-            try
-            {
-                string? text = NativeClipboard.GetText();
-                if (string.IsNullOrEmpty(text) || text.Length > 200_000) continue;
-                if (text == _lastClipboard) continue;
-
-                _lastClipboard = text;
-                _conn?.TryWrite(MessageType.Clipboard, ClipboardPayload.Serialize(text));
-            }
-            catch
-            {
-                // 剪贴板被其他程序占用，下轮再试
-            }
-        }
-    }
 
     // ─────────────────────────────── 收尾 ───────────────────────────────
 
-    // ─────────────────────────── 退出兜底 ───────────────────────────
-
-    private static bool _exitCleanupHooked;
-    private static bool _exitCleanupDone;
-
-    /// <summary>
-    /// 挂一次进程退出兜底：服务被 Stop、控制台 Ctrl+C、进程被杀以外能走到 ProcessExit 的场景，
-    /// 都要把"虚拟屏 + 关闭屏幕 + 缩放"还原，不能指望 Teardown 一定跑到。
-    /// </summary>
-    private static void HookProcessExitCleanup()
-    {
-        if (_exitCleanupHooked) return;
-        _exitCleanupHooked = true;
-        try
-        {
-            AppDomain.CurrentDomain.ProcessExit += (_, _) => RunExitCleanup("进程退出");
-        }
-        catch (Exception ex)
-        {
-            Log.Warn("挂退出兜底失败：" + ex.Message);
-        }
-    }
-
-    internal static void RunExitCleanup(string reason)
-    {
-        if (_exitCleanupDone) return;
-        _exitCleanupDone = true;
-
-        // 进程快消失了，这里只做"把机器还原成能用的状态"，任何异常都不能往外抛
-        try
-        {
-            if (VirtualScreen.Active)
-            {
-                VirtualScreen.TryExit(out string exitDetail);
-                Log.Info($"{reason}兜底：退出虚拟屏 {exitDetail}");
-            }
-
-            VirtualScreen.DetachVirtualIfAttached(out string dvDetail);
-            if (!string.IsNullOrEmpty(dvDetail)) Log.Info($"{reason}兜底：{dvDetail}");
-
-            if (PowerControl.MonitorOn(out string onDetail)) Log.Info($"{reason}兜底：{onDetail}");
-            PowerControl.SetScreenOff(false);
-
-            // 缩放（DPI）不在收尾动作里：本版本从头到尾不写被控端缩放，退出时自然也无需还原。
-            Log.Info($"{reason}兜底：DPI 只读，不做任何缩放写入");
-        }
-        catch
-        {
-            // 忽略：退出路径上不再抛异常
-        }
-    }
 
     private void Teardown()
     {
@@ -3659,6 +3873,8 @@ public sealed class AgentSession
             }
             // 记账里没有、但系统里可能还被按着的修饰键也一起抬掉
             _injector?.ReleaseSystemModifiers();
+            // 鼠标三键/侧键幂等全抬并复位相对设备状态位，避免会话收尾后远端视角/按键残留
+            _injector?.ReleaseRemoteButtons();
         }
         catch
         {
@@ -3676,8 +3892,12 @@ public sealed class AgentSession
 
         _fileServe?.CloseAll();
 
+        // 会话收尾：强制结束遗留的诊断靶子，避免采样进程残留
+        DiagnosticLauncher.StopIfRunning();
+
         // === AUDIO-HOOK BEGIN ===
-        LanRemote.Agent.Audio.AudioSessionHook.Detach();
+        // --no-audio 时从未 Attach，这里也不 Detach：避免 Detach 里的"恢复系统静音"动到用户的音量状态。
+        if (_policy.AllowAudio) LanRemote.Agent.Audio.AudioSessionHook.Detach();
         // 会话收尾：静音锁必须解开，并把我方造成的静音恢复回"不静音"，
         // 不能因为一次远控把人家机器永久静音。
         LanRemote.Agent.Audio.MuteLatch.Disarm(restore: true);
@@ -3815,32 +4035,13 @@ public sealed class AgentSession
         try { _client.Close(); } catch { /* 忽略 */ }
 
         // 租约释放必须是 Teardown 的最后一步：前面所有"要不要还原显示"的判断都依赖这个计数。
-        DisplaySessionState.Release();
-    }
-
-    private void ReleaseAllInputs()
-    {
-        var injector = _injector;
-        if (injector == null) return;
-
-        lock (_keyLock)
+        // 只有真正拿过租约的会话才释放，绝不误减其它在线会话的计数。
+        if (_leaseAcquired)
         {
-            foreach (long token in _pressedKeys.Keys.ToList())
-            {
-                injector.InjectKey(new KeyEvent
-                {
-                    Down = false,
-                    ScanCode = (int)(token & 0xFFFF),
-                    Extended = (token & (1L << 32)) != 0,
-                });
-            }
-            _pressedKeys.Clear();
+            _leaseAcquired = false;
+            DisplaySessionState.Release();
         }
-
-        // X/Y 传负数 = "只抬按键，不要动光标"：释放时把光标跳到左上角是很讨厌的行为
-        if (_leftDown) injector.InjectMouse(new MouseEvent { Action = MouseAction.Up, Button = MouseButton.Left, X = -1, Y = -1 });
-        if (_rightDown) injector.InjectMouse(new MouseEvent { Action = MouseAction.Up, Button = MouseButton.Right, X = -1, Y = -1 });
-        if (_middleDown) injector.InjectMouse(new MouseEvent { Action = MouseAction.Up, Button = MouseButton.Middle, X = -1, Y = -1 });
-        _leftDown = _rightDown = _middleDown = false;
     }
+
 }
+

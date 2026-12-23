@@ -51,21 +51,18 @@ public static class RemoteInputMath
 
     /// <summary>
     /// 远端原生像素增量 → 被控端屏幕物理位移。
-    /// 先按原生屏与实际屏（超级屏/物理屏）的尺寸比换到屏上像素，再按 DPI 缩放折算：
-    /// 物理位移 = 逻辑位移 ÷（缩放百分比/100）。100% 时 1:1，125% 时逻辑位移 ÷1.25。
+    /// 只按原生屏与实际屏（超级屏/物理屏）的尺寸比折算到屏幕像素；<b>不再除以系统缩放百分比</b>：
+    /// mouse_event(MOUSEEVENTF_MOVE) / 虚拟 HID 的相对位移单位就是物理鼠标计数（Raw Input 也是同一单位），
+    /// Windows 不会因为系统 DPI 125%/150% 去缩放它；之前再除一次会让 3D 游戏视角转速慢 1.25/1.5 倍。
     /// </summary>
-    /// <param name="nativeDx">原生像素增量 X；<paramref name="nativeDy"/> 增量 Y。</param>
-    /// <param name="monitorW">被控端实际屏宽；<paramref name="monitorH"/> 屏高。</param>
-    /// <param name="nativeW">原生屏宽；<paramref name="nativeH"/> 原生屏高。</param>
-    /// <param name="dpiPercent">被控端系统缩放百分比（100/125/150…）。</param>
     public static (int Ax, int Ay) ToScreenPhysical(int nativeDx, int nativeDy,
         int monitorW, int monitorH, int nativeW, int nativeH, int dpiPercent)
     {
         if (monitorW <= 0 || monitorH <= 0 || nativeW <= 0 || nativeH <= 0) return (0, 0);
 
-        double scale = dpiPercent <= 0 ? 1.0 : dpiPercent / 100.0;
-        double ax = nativeDx * (double)monitorW / nativeW / scale;
-        double ay = nativeDy * (double)monitorH / nativeH / scale;
+        _ = dpiPercent; // 保留参数兼容旧调用；相对位移与 DPI 无关
+        double ax = nativeDx * (double)monitorW / nativeW;
+        double ay = nativeDy * (double)monitorH / nativeH;
         return ((int)Math.Round(ax), (int)Math.Round(ay));
     }
 }

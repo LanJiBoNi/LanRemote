@@ -1,14 +1,16 @@
 using System.IO;
 using System.Windows;
+using LanRemote.Agent;
+using LanRemote.Client;
 using LanRemote.Shared;
 using LanRemote.Shared.Roles;
 
-namespace LanRemote.Client;
+namespace LanRemote.Host;
 
 /// <summary>
-/// 唯一入口。LanRemote 是一个软件，主控/被控只是启动时装配的能力不同：
+/// 唯一入口（薄壳）。LanRemote 是一个软件，主控/被控只是启动时装配的能力不同：
 /// <c>--role=controller</c> 起 WPF 界面，<c>--role=controlled</c> 起被控服务（无窗口）。
-/// 两边代码同在这一个 exe 里，不再靠"启动哪个 exe"来暗示身份。
+/// 宿主只做身份解析与装配，控制端/被控端实现分别留在 LanRemote.Client 与 LanRemote.Agent。
 /// </summary>
 internal static class Program
 {
@@ -21,7 +23,7 @@ internal static class Program
         if (profile.Role == PeerRole.Controlled)
         {
             // 被控端：整条链路都不碰 WPF，直接跑 AgentEntry（与老 LanRemote.Agent.exe 同一份实现）。
-            int exit = LanRemote.Agent.AgentEntry.Run(args);
+            int exit = AgentEntry.Run(args);
 
             // --remember-role：把这次的身份写进档案，下次双击就是被控端（给 MENGYAN 那台用）
             if (Array.Exists(args, a => a.Equals("--remember-role", StringComparison.OrdinalIgnoreCase)))
@@ -51,6 +53,9 @@ internal static class Program
 
         try
         {
+            // 上次若是崩溃/被强杀退出，任务栏可能还停在「自动隐藏」，先还原再开界面
+            TaskbarAutohide.RecoverOnStartup();
+
             var app = new Application
             {
                 ShutdownMode = ShutdownMode.OnMainWindowClose,
@@ -107,6 +112,8 @@ internal static class Program
             }
 
             app.Run(window);
+            // 关窗退出兜底：全屏期间被关掉也要把任务栏还原
+            TaskbarAutohide.Exit();
             return 0;
         }
         catch (Exception ex)

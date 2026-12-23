@@ -11,7 +11,11 @@ public sealed class RecentDevice
     public string Name { get; set; } = string.Empty;
     public string Host { get; set; } = string.Empty;
     public int Port { get; set; } = 8765;
+
+    /// <summary>内存中是可用的明文连接码；落盘时由 ProtectedTokenConverter 用 DPAPI 加密。</summary>
+    [JsonConverter(typeof(ProtectedTokenConverter))]
     public string Token { get; set; } = string.Empty;
+
     public DateTime LastUsedUtc { get; set; } = DateTime.UtcNow;
 
     [JsonIgnore]
@@ -62,7 +66,7 @@ public sealed class ClientSettings
 
 /// <summary>
 /// 读写 <c>%LOCALAPPDATA%\LanRemote\client.json</c>。
-/// 只存最近 8 台，连接码明文保存在本机用户目录（和商业远控的"记住这台电脑"一致）。
+/// 只存最近 8 台，连接码用 Windows DPAPI 加密后保存（兼容读取旧版明文，下次保存自动加密）。
 /// </summary>
 public static class DeviceStore
 {

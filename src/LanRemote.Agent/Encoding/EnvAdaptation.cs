@@ -14,7 +14,7 @@ namespace LanRemote.Agent.Encoding;
 /// <item><c>LANREMOTE_ENV_PLAN</c>：决策层。关 = 有环境也不出计划。</item>
 /// <item><c>LANREMOTE_ENV_FALLBACK</c>：兜底层。默认关 = 探测失败的"gdigrab+软编"计划<b>只记录不接管</b>。
 /// 兜底一旦接管就是把在跑的好链路换成软编，那才是真正的静默降级，所以默认不接管，要显式打开。</item>
-/// <item><c>LANREMOTE_ENV_TIMEOUT_MS</c>：探测整体超时（默认 800ms，夹在 50..5000）。</item>
+/// <item><c>LANREMOTE_ENV_TIMEOUT_MS</c>：探测整体超时（默认 2400ms，夹在 50..5000）。</item>
 /// </list>
 /// 非法取值一律记一条告警后回落默认值，不抛异常、不悄悄改成别的语义。
 /// </summary>
@@ -25,7 +25,11 @@ public sealed class EnvSwitches
     public const string FallbackVar = "LANREMOTE_ENV_FALLBACK";
     public const string TimeoutVar = "LANREMOTE_ENV_TIMEOUT_MS";
 
-    public const int DefaultProbeTimeoutMs = 800;
+    // 2026-12-18 现场实测：这台机器一次完整探测要 575–810ms（8 块适配器 + NVML + DXGI），
+    // 旧默认 800ms 正好压在实测耗时上 —— 同一个二进制一半概率判"超时"，
+    // 决策链等于随机作废（22:29:56 / 22:31:02 / 22:31:06 连续三次 800ms 卡死）。
+    // 阈值抬到 2400ms：给最坏情况 3 倍余量，探测慢不再被误判成"探测失败"。
+    public const int DefaultProbeTimeoutMs = 2400;
     public const int MinProbeTimeoutMs = 50;
     public const int MaxProbeTimeoutMs = 5000;
 
@@ -187,6 +191,10 @@ public sealed class EnvAdaptation
     private EnvDecision? _decision;
     private EnvDecision? _notReady;
     private bool _rolledBack;
+
+    /// <summary>最近一次成功算出来的决策摘要（探测超时时日志要写明"沿用的是哪一套"）。</summary>
+    private string LastGoodSummary { get; set; } =
+        "尚无（按原链路：DdaGrabLuidLocked + Nvenc）";
     // 预取状态：_prefetchStarted 防重复起线程，_prefetchCompleted 供诊断/单测确认预取已收尾。
     private bool _prefetchStarted;
     private bool _prefetchCompleted;
@@ -350,8 +358,10 @@ public sealed class EnvAdaptation
                 (env, probeMs, timedOut) = ProbeWithTimeout();
                 if (timedOut)
                 {
-                    chain.Add($"① 探测：整体超时（{Switches.ProbeTimeoutMs}ms 未返回，实测 {probeMs}ms）"
-                              + " → 保守环境（gdigrab+软编），不阻塞起流");
+                    // 文案硬口径（2026-12-18）：这里以前写"→ 保守环境（gdigrab+软编）"，
+                    // 读日志的人会以为"系统已经选了 GDI"，而事实只是探测没跑完、什么都没定。
+                    chain.Add($"① 探测：未完成（阈值 {Switches.ProbeTimeoutMs}ms，实测 {probeMs}ms 未返回）"
+                              + " → 不做任何采集/编码决策，也不阻塞起流（沿用上次成功决策）");
                 }
                 else if (env!.ProbeFailed)
                 {
@@ -359,7 +369,8 @@ public sealed class EnvAdaptation
                 }
                 else
                 {
-                    chain.Add($"① 探测：{DescribeEnv(env)}，用时 {probeMs}ms");
+                    chain.Add($"① 探测：{DescribeEnv(env)}，用时 {probeMs}ms"
+                              + $"（阈值 {Switches.ProbeTimeoutMs}ms，余量 {Switches.ProbeTimeoutMs - probeMs}ms）");
                     // 逐块列出适配器：主屏归属/角色分类一旦判错，这一行就是唯一能复盘的原话，
                     // 不用再回去改代码重探（真机上确实出现过虚拟屏驱动冒充物理卡的形态）。
                     // 上限 12 块：虚拟屏冒充多卡的现场恰好容易超上限，超了就退成"角色计数 + 省略条数"。
@@ -390,7 +401,17 @@ public sealed class EnvAdaptation
 
             // ── ② 决策层 ──
             EncodingPlan? plan = null;
-            if (env == null)
+            if (timedOut)
+            {
+                // 2026-12-18 硬口径：探测超时**绝不允许**产出采集决策。
+                // 超时时 ProbeWithTimeout 会给一份"保守环境"，从它算出来的计划是 gdigrab+软编；
+                // 而现场日志里 `决策=GdiGrab+Software+Realtime` 就是这么来的——看着像"系统建议走 GDI"，
+                // 实际只是探测没跑完。这条一旦真接管，DDA+NVENC 的好链路会被换成每帧 BitBlt，
+                // 虚拟屏上还会 1800ms 不出帧 → 采屏整条垮掉。所以超时只记一行、不出计划。
+                chain.Add($"② 决策：探测未完成 → 沿用上次成功决策 {LastGoodSummary}"
+                          + "（无则走默认 DdaGrabLuidLocked+Nvenc；超时不出采集决策，避免 GdiGrab/Software 字样误导链路判断）");
+            }
+            else if (env == null)
             {
                 chain.Add("② 决策：环境为空 → 不出计划（按原链路跑）");
             }
@@ -426,6 +447,9 @@ public sealed class EnvAdaptation
             };
 
             ApplyThirdLayer(decision, env, plan, timedOut, chain);
+
+            // 记下"最近一次成功决策"，供下一次探测超时时在日志里说清"沿用的是哪一套"。
+            if (plan != null) LastGoodSummary = plan.DecisionSummary;
 
             sw.Stop();
             decision.ChainSummary = BuildSummary(decision, sw.ElapsedMilliseconds);

@@ -1,4 +1,5 @@
 using System.Text;
+using LanRemote.Agent.Diag;
 using LanRemote.Shared;
 
 namespace LanRemote.Agent.Net;
@@ -6,6 +7,11 @@ namespace LanRemote.Agent.Net;
 /// <summary>
 /// 被控端文件服务：目录浏览、接收上传、发送下载。
 /// 传输在独立的 socket 写入路径上跑（FramedConnection 内部有写锁），不会阻塞视频与控制通道。
+///
+/// 分片仍在接收线程上直接落盘。2026-12-21 实测过"有界队列 + 独立写线程"版本并做了 3v3 A/B：
+/// 上传 48 MB 期间输入回执 P95 旧版 31/31/32 ms、新版 63/31/78 ms，吞吐旧版 48.7–50.5 MB/s、新版 34.7–49.7 MB/s，
+/// 视频帧率差异落在噪声内 —— 结论是**同步落盘不是上传期延迟的来源**，异步化没有可复现收益，
+/// 故回退到同步写，不保留多一层队列与一次 256 KB 拷贝。原始数据见 artifacts/ab-old-xfer-*.log 与 opt19-xfer-*.log。
 /// </summary>
 public sealed class FileServe
 {
@@ -127,8 +133,8 @@ public sealed class FileServe
 
         if (offer.Direction == FileDirection.Download)
         {
-            // 控制端要下载一个文件：路径来自 offer.Name（绝对路径）
-            string full = offer.Name;
+            // 控制端要下载一个文件：绝对路径原样使用；相对名落到接收目录（与上传对称）。
+            string full = ResolveDownloadPath(offer.Name, _receiveDir);
             if (!File.Exists(full))
             {
                 conn.TryWrite(MessageType.FileXfer, FileXfer.Reject(offer.Id, $"文件不存在：{full}"));
@@ -151,8 +157,10 @@ public sealed class FileServe
             string name = FileXfer.SafeFileName(offer.Name);
             string target = Path.Combine(_receiveDir, name);
 
-            // 重名时自动加序号，绝不覆盖已有文件
-            if (File.Exists(target))
+            // 诊断靶子固定名允许覆盖：启动器按白名单固定名拉起，更新版本必须能替换旧靶子；
+            // 其余文件维持"重名加序号、绝不覆盖"口径。
+            bool overwrite = IsDiagnosticTarget(name);
+            if (!overwrite && File.Exists(target))
             {
                 string stem = Path.GetFileNameWithoutExtension(name);
                 string ext = Path.GetExtension(name);
@@ -162,7 +170,9 @@ public sealed class FileServe
                 }
             }
 
-            var stream = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 16);
+            var stream = new FileStream(target,
+                overwrite ? FileMode.Create : FileMode.CreateNew,
+                FileAccess.Write, FileShare.Read, 1 << 16);
             lock (_gate)
             {
                 _incoming[offer.Id] = new Incoming
@@ -190,6 +200,8 @@ public sealed class FileServe
         if (incoming == null) return;
 
         var data = FileXfer.ParseChunkData(payload);
+        if (data.Length == 0) return;
+
         incoming.Stream.Write(data);
         incoming.Received += data.Length;
         Interlocked.Add(ref _bytesIn, data.Length);
@@ -290,7 +302,9 @@ public sealed class FileServe
             }
 
             conn.TryWrite(MessageType.FileXfer,
-                FileXfer.Done(id, sent == length, $"{Path.GetFileName(path)} 已发送（{FileXfer.FormatSize(sent)}）"));
+                FileXfer.Done(id, IsDownloadOk(sent, length),
+                    $"{Path.GetFileName(path)} 已发送（{FileXfer.FormatSize(sent)}）" +
+                    (sent == length ? "" : $"，长度差 {length - sent}")));
             Log.Ok($"已发送文件：{Path.GetFileName(path)}（{FileXfer.FormatSize(sent)}）");
         }
         catch (Exception ex)
@@ -318,6 +332,23 @@ public sealed class FileServe
             _sending.Clear();
         }
     }
+
+    /// <summary>下载路径解析：绝对路径原样；相对名剥离目录/穿越分量后落到接收目录（与上传 SafeFileName 对称）。</summary>
+    public static string ResolveDownloadPath(string name, string receiveDir)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return receiveDir;
+        if (Path.IsPathRooted(name)) return name;
+        return Path.Combine(receiveDir, Path.GetFileName(name));
+    }
+
+    /// <summary>下载是否接受：读到数据即接受（活动增长文件读取期间长度漂移，不要求与提交长度严格相等）；
+    /// 空文件按长度一致接受，空读仍判失败。
+    /// </summary>
+    public static bool IsDownloadOk(long sent, long expected) => sent == expected || sent > 0;
+
+    /// <summary>是否诊断靶子固定文件名（允许覆盖上传的唯一白名单名）。</summary>
+    public static bool IsDiagnosticTarget(string name) =>
+        string.Equals(Path.GetFileName(name), DiagnosticLauncher.TargetFileName, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>把 UTF-8 路径转成传输用的字符串（保留原始字符）。</summary>
     public static string ToWirePath(string path) => global::System.Text.Encoding.UTF8.GetString(

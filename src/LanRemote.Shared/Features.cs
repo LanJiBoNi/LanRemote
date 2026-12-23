@@ -123,6 +123,18 @@ public enum ControlAction : byte
     /// 注意这跟"编码缩放"完全是两件事：它真的改被控端桌面的 DPI，界面元素真的变大，分辨率不变。
     /// </summary>
     DisplayScale = 15,
+
+    /// <summary>
+    /// 受控诊断靶子：在被控端接收目录里启动固定名 RawInputTarget.exe（输入判层用）。
+    /// 白名单固定路径与参数，不开放任意程序/命令行；<see cref="ControlMessage.Value"/> 传采样秒数（0=默认 20，钳制 5–60）。
+    /// </summary>
+    LaunchDiagnostic = 16,
+
+    /// <summary>
+    /// 以被控端服务身份对自有虚拟屏实例做完整重插（disable→enable），重建退化/禁用的 IddCx 会话。
+    /// 只动自有 VDD 实例，不碰物理屏与旁支 Idd；需被控端服务具备管理员/ LocalSystem 身份。
+    /// </summary>
+    ReloadVirtualDisplay = 17,
 }
 
 public sealed class ControlMessage
@@ -533,13 +545,26 @@ public sealed class DisplayModeMessage
     /// </summary>
     public byte Follow { get; init; }
 
+    /// <summary>
+    /// 强制走虚拟屏（2026-12-18 帧率口径）：用户选的帧率高于被控端面板刷新率时，
+    /// 控制端要求"同分辨率 + 所选帧率"建虚拟屏，而不是把请求压回面板 Hz。
+    /// 0=沿用原判定（宽高等于物理原生就走物理屏），1=即使等于物理原生也走虚拟屏。
+    /// 旧被控端读不到这两个字节，按 0 处理，行为与升级前一致。
+    /// </summary>
+    public byte ForceVirtual { get; init; }
+
+    /// <summary>随 ForceVirtual 一起下发的目标帧率（0=不指定）：被控端据此定虚拟屏刷新率与起流帧率。</summary>
+    public byte Fps { get; init; }
+
     public byte[] Serialize()
     {
-        // 字段只做尾部追加：老被控端按 4 字节读，多的这个字节它不读也不会崩（SpanReader 只读自己需要的）。
+        // 字段只做尾部追加：老被控端按 4/5 字节读，多的字节它不读也不会崩（SpanReader 只读自己需要的）。
         var w = new SpanWriter(8);
         w.U16((ushort)Math.Clamp(Width, 0, 16384));
         w.U16((ushort)Math.Clamp(Height, 0, 16384));
         w.U8(Follow);
+        w.U8(ForceVirtual);
+        w.U8(Fps);
         return w.ToArray();
     }
 
@@ -549,7 +574,16 @@ public sealed class DisplayModeMessage
         int width = r.U16();
         int height = r.U16();
         byte follow = payload.Length >= 5 ? r.U8() : (byte)0;
-        return new DisplayModeMessage { Width = width, Height = height, Follow = follow };
+        byte forceVirtual = payload.Length >= 6 ? r.U8() : (byte)0;
+        byte fps = payload.Length >= 7 ? r.U8() : (byte)0;
+        return new DisplayModeMessage
+        {
+            Width = width,
+            Height = height,
+            Follow = follow,
+            ForceVirtual = forceVirtual,
+            Fps = fps,
+        };
     }
 }
 

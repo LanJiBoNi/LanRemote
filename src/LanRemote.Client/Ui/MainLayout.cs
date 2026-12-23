@@ -650,11 +650,13 @@ internal static class MainLayout
             BorderBrush="{StaticResource StrokeBrush}" BorderThickness="1" CornerRadius="10"
             ClipToBounds="True">
       <Grid x:Name="Stage" Background="Transparent" Focusable="True">
-        <!-- HighQuality：2560×1600 缩到窗口（约 1448 宽）时 LowQuality 只是双线性采样、
-             不做降采样预滤，细字与描边会被抹成一层灰、看着"发虚发灰"。
-             HighQuality 在 GPU 上走带预滤的缩放，同一帧明显更锐。 -->
-        <Image x:Name="ScreenImage" Stretch="Uniform"
-               RenderOptions.BitmapScalingMode="HighQuality"/>
+        <!-- 1:1 像素对齐（2026-12-18）：解码面尺寸已经等于屏幕上真实占的像素，这里必须
+             Stretch=None + NearestNeighbor 做逐像素贴图。以前用 Stretch=Uniform + HighQuality，
+             每帧都要把整幅画面重采样一次（1447 → 1448.4 这种非整数比例），代价是文字发虚、
+             细线变灰、GPU 白烧一遍滤波。宽高与居中偏移由 MainWindow.ApplyImageGeometry 按
+             RenderSizePolicy.FitDisplay 的整数物理像素结果写入。 -->
+        <Image x:Name="ScreenImage" Stretch="None" HorizontalAlignment="Left" VerticalAlignment="Top"
+               RenderOptions.BitmapScalingMode="NearestNeighbor"/>
         <!-- 自动重连浮层：重连期间保留最后一帧，只在画面中央提示进度，不把画面擦掉 -->
         <Border x:Name="ReconnectOverlay" HorizontalAlignment="Center" VerticalAlignment="Center"
                 Background="#D9000000" BorderBrush="#33FFFFFF" BorderThickness="1" CornerRadius="14"
@@ -807,7 +809,9 @@ internal static class MainLayout
 
           <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,6">
             <Button x:Name="UploadButton" Content="上传文件" Height="30" Style="{StaticResource Ghost}" Margin="0,0,6,0"/>
-            <Button x:Name="DownloadButton" Content="下载所选" Height="30" Style="{StaticResource Ghost}"/>
+            <Button x:Name="DownloadButton" Content="下载所选" Height="30" Style="{StaticResource Ghost}" Margin="0,0,6,0"/>
+            <Button x:Name="DiagTargetButton" Content="启动判层靶子" Height="30" Style="{StaticResource Ghost}"
+                    ToolTip="先把 RawInputTarget.exe 上传到接收目录，再启动它做输入判层；采样日志在接收目录 RawInputTarget-run.log"/>
           </StackPanel>
 
           <Border Grid.Row="2" Background="#0E141C" CornerRadius="10" BorderBrush="{StaticResource StrokeBrush}"
@@ -1053,7 +1057,7 @@ internal static class MainLayout
                   </Grid.ColumnDefinitions>
                   <StackPanel Grid.Column="0" Margin="0,0,12,0">
                     <TextBlock Text="相对鼠标" Foreground="{StaticResource TextBrush}" FontSize="13"/>
-                    <TextBlock Text="锁定光标，适合 3D 游戏视角" Foreground="{StaticResource CaptionBrush}"
+                    <TextBlock x:Name="RelativeHintText" Text="锁定光标，适合 3D 游戏视角" Foreground="{StaticResource CaptionBrush}"
                                FontSize="10.5" TextWrapping="Wrap"/>
                   </StackPanel>
                   <ToggleButton Grid.Column="1" x:Name="RelativeSwitch" Style="{StaticResource Switch}"/>

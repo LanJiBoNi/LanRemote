@@ -86,10 +86,108 @@ public sealed class VideoPipeline : IDisposable
     private readonly RefBurstPolicy _refBurst = new();
 
     /// <summary>
-    /// 解码管道里允许压着的帧数。压着 = 固定延迟，所以这个数要小；
-    /// 太小又会因为正常抖动频繁重同步（每次都要等一帧关键帧），8 帧是实测的平衡点。
+    /// 目标帧率（协商/切档时由 MainWindow 写入）。在途帧上限要按它换算成时间，
+    /// 不能按帧数定死：同一个"9 帧"在 60 档是 150ms 真积压，在 120 档只有 75ms，
+    /// 属于 ffmpeg 按块读 stdin 的正常抖动。
     /// </summary>
-    private const int MaxInFlightFrames = 8;
+    public int TargetFps { get; set; } = 60;
+
+    /// <summary>
+    /// 解码管道里允许压着的帧数（换算成 ~250ms 的窗口，最少 12 帧）。
+    /// 压着 = 固定延迟，所以要小；太小又会把健康管线判成积压、反复重同步。
+    /// 2026-12-16 现场：定死 8 帧（120 档 66ms）导致每 500ms 一次"积压 9 帧→跳关键帧"，
+    /// 而 GOP 是秒级，等关键帧期间全程丢帧，实测解码 55fps / 显示 48fps。
+    /// 2026-12-18 现场（2560×1600@60，GOP=60 即 1 秒）：窗口按 0.12 算成 8 帧 = 133ms，
+    /// 而这条链路本身就会成批到达（实测帧龄峰值 516ms、停顿 453/609ms），每 3~5 秒撞一次上限，
+    /// 每次"跳关键帧"等于最多等 1 秒 IDR —— 用户看到的就是"每几秒卡一次"。
+    /// 真正的延迟闸是下面 MaxFrameAgeMs=300ms 的帧龄闸（drop-to-latest，与帧率无关）；
+    /// 在途帧数只负责兜"解码器整体停摆、帧龄闸都追不上"的极端情况，所以窗口放到 250ms，
+    /// 让正常成批到达不触发重同步，把重同步留给真积压。
+    /// </summary>
+    private int MaxInFlightFrames
+        => Math.Max(12, (int)Math.Ceiling((TargetFps > 0 ? TargetFps : 60) * 0.25));
+
+    /// <summary>两次"跳到关键帧重同步"之间的最小间隔：重同步本身要等一张 IDR（1 秒 GOP 就是最坏 1 秒），
+    /// 3 秒内连跳两次，用户体感就是"画面一直在卡"，所以加了冷却。</summary>
+    private const int ResyncCooldownMs = 1500;
+
+    private long _lastResyncTicks;
+
+    // ── 成批到达诊断（每 5 秒随"画面统计"落盘一次）──
+    // 目的：把"卡"定位到具体一段水位上。收包间隔抖动大 → 网络/被控端发包成批；
+    // 收包密、解码出帧却成批 → 本机喂流/ffmpeg；两者都正常、上屏成批 → UI 线程。
+    private long _lastFeedTicks;
+    private int _maxFeedGapMs;
+    private int _maxDecodeGapMs;
+    private int _maxInFlight;
+    private long _lastDecoderOutTicks;
+
+    /// <summary>
+    /// 取一次"成批到达/成批出帧"诊断并清零。每 5 秒随画面统计落盘：
+    /// 到达间隔大 = 网络/被控端发包成批；到达密但出帧间隔大 = 本机喂流或 ffmpeg 卡；
+    /// 两者都正常而上屏卡 = UI 线程。三项一起看，一次现场就能定位到哪一段。
+    /// </summary>
+    public string TakeBurstDiag()
+    {
+        int feedGap = Volatile.Read(ref _maxFeedGapMs); Volatile.Write(ref _maxFeedGapMs, 0);
+        int decodeGap = Volatile.Read(ref _maxDecodeGapMs); Volatile.Write(ref _maxDecodeGapMs, 0);
+        int peak = Volatile.Read(ref _maxInFlight); Volatile.Write(ref _maxInFlight, 0);
+        return $"到达最大间隔={feedGap}ms 出帧最大间隔={decodeGap}ms 在途峰值={peak}/{MaxInFlightFrames}";
+    }
+
+    /// <summary>上次观察到的解码累计帧数，用于判断解码器是否真的卡住（而不是瞬时读数抖动）。</summary>
+    private long _lastDecodedSeen;
+
+    /// <summary>解码计数最近一次上涨的时刻；配合在途帧数判"真积压"。</summary>
+    private long _lastDecodeProgressTicks;
+
+    /// <summary>
+    /// 帧龄硬闸（drop-to-latest）：出包时刻到现在的间隔超过这个值，就当场丢帧、跳关键帧。
+    /// 2026-12-16 现场教训：任何一段（收包队列 / 解码输入 / 待绘队列）只要允许无界排队，
+    /// 滞后就会一路堆到分钟级，而界面上"画面在动"看起来完全正常——所以滞后必须由帧龄兜住，
+    /// 不能只按帧数兜（按帧数兜在低帧率档位反而更松）。300ms 是验收口径。
+    /// </summary>
+    private const int MaxFrameAgeMs = 300;
+
+    /// <summary>因帧龄超 300ms 被丢的帧数（drop-to-latest 生效证据）。</summary>
+    private long _droppedStale;
+
+    /// <summary>因"不像一个完整访问单元"被丢的包数（12 字节空壳 / 没有 VCL NAL 的碎片）。</summary>
+    private long _droppedShortAu;
+
+    /// <summary>重建解码器的最小间隔：10 秒最多 1 次，避免"客户端重建 ↔ 被控端重建"互相点火。</summary>
+    private const int MinRebuildIntervalMs = 10_000;
+
+    /// <summary>
+    /// 一个包能不能算"完整访问单元"。2026-12-16 现场：ffmpeg 报
+    /// `missing picture in access unit with size 12` —— 说明有 12 字节的空壳被当成一帧喂了进去，
+    /// 后面整条参考链就断了（解码 0 fps、3 秒无帧、触发自愈重建、被控端跟着重建，形成共振）。
+    /// 判据两条：长度够（>=64B）且确实含一个 VCL NAL（H.264 的 1/5，H.265 的 0~9）。
+    /// 不合格就整包丢弃、只记账，**绝不**把半帧送进解码器。
+    /// </summary>
+    private bool IsPlausibleAu(ReadOnlySpan<byte> au, VideoCodec codec)
+    {
+        if (au.Length < 64) return false;
+
+        for (int i = 0; i + 3 < au.Length; i++)
+        {
+            if (au[i] != 0 || au[i + 1] != 0 || au[i + 2] != 1) continue;
+            byte b = au[i + 3];
+            if (codec == VideoCodec.H265)
+            {
+                // HEVC：VCL 是 0~31（含 IRAP 的 16~21：BLA/IDR/CRA），
+                // 之前只认 0~9 会把所有 IDR 当成"碎片"丢掉 —— 现场表现就是一帧都解不出来。
+                int nalType = (b >> 1) & 0x3F;
+                if (nalType <= 31) return true;
+            }
+            else
+            {
+                int nalType = b & 0x1F;
+                if (nalType is >= 1 and <= 5) return true;   // 1=非IDR片, 2~4=分片, 5=IDR片
+            }
+        }
+        return false;
+    }
 
     /// <summary>正在等关键帧重新对齐码流（这期间非关键帧一律不送）。</summary>
     private bool _resync;
@@ -125,6 +223,9 @@ public sealed class VideoPipeline : IDisposable
 
     /// <summary>取出并清零"管线本地积压/等 IDR 丢弃"计数（窗口口径，调用方 Drain 后用于统计行）。</summary>
     public long TakeDroppedLate() => Interlocked.Exchange(ref _droppedLate, 0);
+
+    /// <summary>取出并清零"帧龄超 300ms 被丢"的计数（drop-to-latest 生效证据，与积压丢弃分开记账）。</summary>
+    public long TakeDroppedStale() => Interlocked.Exchange(ref _droppedStale, 0);
 
     /// <summary>取出并清零"重复/回退 pts 被单调保护挡下"的计数（矩阵观测用）。</summary>
     public long TakeDroppedDupPts() => Interlocked.Exchange(ref _droppedDupPts, 0);
@@ -319,6 +420,15 @@ public sealed class VideoPipeline : IDisposable
                 Log.Info($"[解码] 出首帧 {_firstFrameLatencyMs}ms（判据 ≤3000ms）");
             }
             _surface.OnFrame(buffer, length, 0, 0, outWidth, outHeight, pts, seq, captureMs, encodeOutMs, arriveTicks);
+
+            // 出帧间隔抖动：和"到达间隔"对照，能分清是 ffmpeg 慢还是上游成批
+            long nowOut = Environment.TickCount64;
+            long prevOut = Interlocked.Exchange(ref _lastDecoderOutTicks, nowOut);
+            if (prevOut > 0)
+            {
+                int gap = (int)(nowOut - prevOut);
+                if (gap > Volatile.Read(ref _maxDecodeGapMs)) Volatile.Write(ref _maxDecodeGapMs, gap);
+            }
         })
         {
             Hevc = hevc,
@@ -348,6 +458,10 @@ public sealed class VideoPipeline : IDisposable
             // 起算点必须在"真正能喂帧"的那一刻：decoder.Start 里要等进程起得来（实测 0.25~1.7s），
             // 记在 Start 之前会把预热期算成"解码器存活 1672ms 却 0 帧"，误报成积压/僵尸。
             _decoderStartTicks = Environment.TickCount64;
+            // 新解码器的计数从 0 起：把"上次解码数/上次进度时刻"一起归零，
+            // 否则停顿判据会拿着旧解码器的进度算出一个巨大的 stalledMs，一上来就误判积压。
+            _lastDecodedSeen = 0;
+            Interlocked.Exchange(ref _lastDecodeProgressTicks, Environment.TickCount64);
         }
         else
         {
@@ -464,7 +578,15 @@ public sealed class VideoPipeline : IDisposable
                 bool missing = cur == null;
 
                 if (!zombie && !broken && !missing) continue;
-                if (now - Interlocked.Read(ref _lastAutoRebuildTicks) < 500) continue;
+
+                // 重建限频：10 秒内最多 1 次。少了这条，"客户端重建 → 催关键帧 → 被控端编码器重建 →
+                // 客户端还解不出 → 再重建"就会自激，实测一晚上能刷出 9 次解码器启动。
+                long sinceLast = now - Interlocked.Read(ref _lastAutoRebuildTicks);
+                if (sinceLast < MinRebuildIntervalMs)
+                {
+                    Log.Debug($"[解码] 重建被限频（距上次 {sinceLast}ms < {MinRebuildIntervalMs}ms），本拍跳过");
+                    continue;
+                }
                 Interlocked.Exchange(ref _lastAutoRebuildTicks, now);
 
                 if (broken && cur!.ConfigFailed) _chromaIdx = (_chromaIdx + 1) % Chromas444.Length;
@@ -506,9 +628,23 @@ public sealed class VideoPipeline : IDisposable
     /// <summary>处理一条视频消息（在收包线程同步调用）。</summary>
     public void Feed(ReadOnlySpan<byte> payload)
     {
-        lock (_gate)
+        // 视频包是可丢的，收包线程绝不能为了一个锁停住。
+        // 2026-12-16 死锁现场：UI 线程在 `_gate` 里换解码器（Stop→Dispose 卡在 ffmpeg 管道写），
+        // 收包线程死等 `_gate` → TCP 读停 → 编码端被反压顶住 → 收包 0、画面冻住、统计全停。
+        // 这里改成"拿不到就丢这一包 + 催关键帧"：丢一帧只会花一帧的时间，卡住收包会毁掉整条链路。
+        if (!Monitor.TryEnter(_gate, 200))
+        {
+            Interlocked.Increment(ref _droppedLate);
+            RaiseNeedKeyframe();
+            return;
+        }
+        try
         {
             FeedCore(payload);
+        }
+        finally
+        {
+            Monitor.Exit(_gate);
         }
     }
 
@@ -519,6 +655,15 @@ public sealed class VideoPipeline : IDisposable
         var header = VideoPacketHeader.Parse(payload);
 
         long tArrive = Environment.TickCount64;
+        // 到达间隔抖动：这一项能直接分清"卡"是网络/被控端成批发包，还是本机后面某段堵住。
+        {
+            long prev = Interlocked.Exchange(ref _lastFeedTicks, tArrive);
+            if (prev > 0)
+            {
+                int gap = (int)(tArrive - prev);
+                if (gap > _maxFeedGapMs) Volatile.Write(ref _maxFeedGapMs, gap);
+            }
+        }
         // e2e 分段：序号断裂检测 + 采集→出帧 / 出帧→收到两段在收包线程落槽位；
         // 分位排序只在统计线程 TakeWindow 时做。
         E2e.OnArrival(header.FrameSeq, header.CaptureMs, header.EncodeOutMs, tArrive);
@@ -545,6 +690,18 @@ public sealed class VideoPipeline : IDisposable
             // 真实分辨率变了却不重建 = 读指针永久错位 = 持续花屏。这里不依赖 DisplayInfo 是否到达。
             if (header.Keyframe) TryAdoptStreamSize(payload[header.DataOffset..]);
 
+            // 整 AU 原子校验：不合格就整包丢，绝不给解码器喂半帧/空壳。
+            // 包头里的 codec 字段对 H.264/H.265 都是 H264（真正编解码器由会话 ack 的 _codec 决定），
+            // 所以 NAL 类型要按 _codec 判。
+            var au = payload[header.DataOffset..];
+            if (!IsPlausibleAu(au, _codec))
+            {
+                long n = Interlocked.Increment(ref _droppedShortAu);
+                if (n <= 5 || n % 200 == 0)
+                    Log.Warn($"[解码] 丢弃不完整访问单元 {au.Length} 字节（累计 {n}），不送解码器；关键帧={header.Keyframe} seq={header.FrameSeq}");
+                return;
+            }
+
             // 迟到帧**不再**按 pts 年龄丢弃。理由（2026-12-13 现场）：
             // 1) 丢一个 P 帧，后面整段 GOP 的参考链就断了，解出来是成块的坏画面——花屏就是这么来的；
             // 2) pts 是两边时钟对齐后的差，MENGYAN 这条链路一旦对齐基差偏了百来毫秒，
@@ -556,30 +713,75 @@ public sealed class VideoPipeline : IDisposable
                 // ★ 核心：管道里压着几帧，画面就固定慢几帧。
                 // 实测被控端一开机就补发一批、或某一档解码跟不上时，帧会静静堆在
                 // ffmpeg 的输入管道里，延迟读数 800~900ms，而"解码 fps / 显示 fps"看起来完全正常。
-                // 这里直接按"在途帧数"掐：超过 8 帧（120fps 下 66ms）就清掉管道、
-                // 跳到下一个关键帧重新起头，延迟立刻回正。
+                // 这里按"在途帧数 + 解码是否真的停了"双重判据掐：
+                // 单纯一个瞬时帧数不够——ffmpeg 按块读 stdin，健康的 120 档管线读数本来就在
+                // 8~12 之间来回跳，只按帧数掐会把正常抖动判成积压（2026-12-16 的死循环）。
                 long inFlight = _decoder.InFlight;
+                long decodedNow = _decoder.Decoded;
+                if (inFlight > Volatile.Read(ref _maxInFlight)) Volatile.Write(ref _maxInFlight, (int)inFlight);
+                long nowTicks = Environment.TickCount64;
+                if (decodedNow != _lastDecodedSeen)
+                {
+                    _lastDecodedSeen = decodedNow;
+                    _lastDecodeProgressTicks = nowTicks;
+                }
+                long stalledMs = nowTicks - Interlocked.Read(ref _lastDecodeProgressTicks);
                 // 只在"已经出过帧"之后才按在途帧数掐：解码器还没吐出第一帧时堆着的，是被控端
                 // 开场的补发突发 + ffmpeg 初始化（实测一次能到 19 包），那时清管道只会白等一个
                 // 关键帧，还会把预热误报成"积压"。真·僵尸（喂了半天 0 帧）由看门狗负责。
-                if (!_resync && inFlight > MaxInFlightFrames && _decoder.Decoded > 0)
+                if (!_resync && inFlight > MaxInFlightFrames && decodedNow > 0 && stalledMs >= 120)
                 {
-                    _resync = true;
-                    _decoder.FlushInput();
-                    Interlocked.Increment(ref _droppedLate);
-                    // 开场 1.5s 内的第一次丢包是被控端"补发突发"（实测一次能到 19 包），
-                    // 处理方式不变（丢+催关键帧），但别用 WRN 吓现场：那不是故障，是预热。
-                    long age = Environment.TickCount64 - Interlocked.Read(ref _decoderStartTicks);
-                    if (age < 1500 && _decoder.Decoded <= 1)
+                    // 冷却期内不清管道：跳到关键帧要等一张 IDR（GOP=60 时最坏 1 秒），
+                    // 3 秒内连跳两次，用户体感就是"画面一直在卡"（2026-12-18 现场 453/609ms 连续停顿）。
+                    // 这期间交给下面的帧龄闸按 drop-to-latest 平滑丢旧帧 —— 它按时间而不是按帧数，
+                    // 不会因为"一次读进来 4 帧"就误判。
+                    long sinceResync = nowTicks - _lastResyncTicks;
+                    if (sinceResync < ResyncCooldownMs)
                     {
-                        Log.Info($"[解码] 开场补发突发 {inFlight} 帧（解码器起 {age}ms），丢弃并等下一个关键帧（预热，不计积压）");
+                        Interlocked.Increment(ref _droppedLate);
                     }
                     else
                     {
-                        Log.Warn($"解码管道积压 {inFlight} 帧（上限 {MaxInFlightFrames}），跳到下一个关键帧重新同步"
-                                 + $"（已解码 {_decoder.Decoded} 帧、解码器存活 {age}ms）");
+                        _lastResyncTicks = nowTicks;
+                        _resync = true;
+                        _decoder.FlushInput();
+                        Interlocked.Increment(ref _droppedLate);
+                        // 开场 1.5s 内的第一次丢包是被控端"补发突发"（实测一次能到 19 包），
+                        // 处理方式不变（丢+催关键帧），但别用 WRN 吓现场：那不是故障，是预热。
+                        long age = nowTicks - Interlocked.Read(ref _decoderStartTicks);
+                        if (age < 1500 && decodedNow <= 1)
+                        {
+                            Log.Info($"[解码] 开场补发突发 {inFlight} 帧（解码器起 {age}ms），丢弃并等下一个关键帧（预热，不计积压）");
+                        }
+                        else
+                        {
+                            Log.Warn($"解码管道积压 {inFlight} 帧（上限 {MaxInFlightFrames}@{TargetFps}fps），跳到下一个关键帧重新同步"
+                                     + $"（已解码 {decodedNow} 帧、停顿 {stalledMs}ms、解码器存活 {age}ms）");
+                        }
+                        RaiseNeedKeyframe();
                     }
-                    RaiseNeedKeyframe();
+                }
+
+                // 帧龄闸门：排队太久（出包→现在超过 300ms）的帧不进解码器（解出来只会是旧画面），
+                // 并立刻转成"等下一帧关键帧"——这就是 drop-to-latest：宁可丢，也要把滞后拉回来。
+                // ⚠ 时钟口径：这里**必须**用本进程的到达时刻 tArrive，不能用包头里的 EncodeOutMs。
+                // EncodeOutMs 是被控端"开机以来"的 TickCount64（还被截成 uint），跨机器直接相减
+                // 等于拿两台机器的开机基准对比；两边开机时刻差几百毫秒，就会把每一帧都判成超龄。
+                // 2026-12-16 现场就是这个：`帧龄超限丢` 一分钟涨 1000+，显示 fps 从 120 掉到 50。
+                // 本机到达→现在这段才是我们能控的排队时间，口径仍是 300ms。
+                {
+                    long frameAgeMs = Environment.TickCount64 - tArrive;
+                    if (frameAgeMs > MaxFrameAgeMs)
+                    {
+                        Interlocked.Increment(ref _droppedStale);
+                        if (!_resync && !header.Keyframe)
+                        {
+                            _resync = true;
+                            RaiseNeedKeyframe();
+                            Log.Warn($"帧龄超限丢弃：到达→现在 {frameAgeMs}ms > {MaxFrameAgeMs}ms，跳到下一个关键帧（drop-to-latest）");
+                        }
+                        return;
+                    }
                 }
 
                 if (_resync)

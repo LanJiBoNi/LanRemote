@@ -72,6 +72,84 @@ public static class VddConfigXml
     }
 
     /// <summary>
+    /// 确保模式表里有 width×height@hz（<b>刷新率也算判据</b>）。
+    /// 2026-12-16 现场教训：老逻辑只看宽高——只要宽高在，就把"没有 120Hz"判成"已存在"，
+    /// 于是 120 永远补不进去；而配置里每条 &lt;resolution&gt; 又硬写 refresh_rate=60，
+    /// 把 &lt;global&gt; 的六档高刷整个覆盖掉，驱动对外只报 60Hz。
+    /// 现在的口径：目标 (宽,高,刷新率) 三元组不在表里，就再追加一条同宽高的 &lt;resolution&gt;，
+    /// 只改这条的 refresh_rate，不动别的节点、不动 &lt;global&gt;。
+    /// </summary>
+    public static string? EnsureModeHz(string xml, int width, int height, int hz, out bool added, out string detail)
+    {
+        added = false;
+        width &= ~1;
+        height &= ~1;
+        if (width <= 0 || height <= 0 || hz <= 0 || string.IsNullOrWhiteSpace(xml))
+        {
+            detail = "非法尺寸/刷新率或配置为空";
+            return null;
+        }
+
+        XDocument doc;
+        try
+        {
+            doc = XDocument.Parse(xml);
+        }
+        catch (Exception ex)
+        {
+            detail = $"解析失败：{ex.Message}";
+            return null;
+        }
+
+        var modes = Parse(xml, out _);
+        bool exact = modes.Any(m => m.W == width && m.H == height && m.Hz == hz);
+        if (exact)
+        {
+            detail = $"已存在 {width}×{height}@{hz}";
+            return xml;
+        }
+
+        // 克隆优先级：同宽高档（保留其它属性）> 任意一档（改宽高刷新率）
+        XElement? template = null;
+        foreach (var el in doc.Descendants())
+        {
+            if (IntOf(el, "width") == width && IntOf(el, "height") == height) { template = el; break; }
+        }
+
+        if (template == null)
+        {
+            foreach (var el in doc.Descendants())
+            {
+                if (IntOf(el, "width") > 0 && IntOf(el, "height") > 0) { template = el; break; }
+            }
+        }
+
+        if (template == null || template.Parent == null)
+        {
+            detail = $"没有可克隆的 <resolution> 节点，无法自动补 {width}×{height}@{hz}";
+            return null;
+        }
+
+        // 写法必须跟模板一致：MTT VDD 的原生 schema 是元素式
+        //   <resolution><width>2560</width><height>1600</height><refresh_rate>120</refresh_rate></resolution>
+        // 属性式（refresh_rate="120"）驱动不认、还可能整条被跳过，绝不混写。
+        bool elementStyle = template.Elements().Any(e => string.Equals(e.Name.LocalName, "width", StringComparison.OrdinalIgnoreCase));
+
+        var clone = new XElement(template);
+        SetField(clone, "width", width.ToString(), elementStyle);
+        SetField(clone, "height", height.ToString(), elementStyle);
+        string hzField = AttrName(clone, "refresh") != null ? "refresh" : "refresh_rate";
+        SetField(clone, hzField, hz.ToString(), elementStyle);
+
+        template.Parent.Add(clone);
+        added = true;
+        detail = $"已追加 {width}×{height}@{hz}（父节点 <{template.Parent.Name.LocalName}>）";
+        return doc.Declaration == null
+            ? doc.ToString()
+            : doc.Declaration + Environment.NewLine + doc.Root;
+    }
+
+    /// <summary>
     /// 确保模式表里有 width×height：已有 → added=false、xml 原样返回；
     /// 没有 → 克隆一条同结构节点（改宽高/刷新率）追加到同一 <c>&lt;resolutions&gt;</c> 父节点下，
     /// 返回新 xml 文本且 added=true。找不到可克隆节点时返回 null 并给出原因（绝不自作聪明改结构）。
@@ -117,17 +195,11 @@ public static class VddConfigXml
         }
 
         var clone = new XElement(template);
-        SetAttr(clone, "width", width.ToString());
-        SetAttr(clone, "height", height.ToString());
+        bool elementStyle = template.Elements().Any(e => string.Equals(e.Name.LocalName, "width", StringComparison.OrdinalIgnoreCase));
+        SetField(clone, "width", width.ToString(), elementStyle);
+        SetField(clone, "height", height.ToString(), elementStyle);
         int useHz = hz <= 0 ? 60 : hz;
-        if (AttrName(clone, "refresh_rate") != null || AttrName(clone, "refresh") != null)
-        {
-            SetAttr(clone, "refresh_rate", useHz.ToString());
-        }
-        else
-        {
-            clone.SetAttributeValue("refresh_rate", useHz.ToString());
-        }
+        SetField(clone, "refresh_rate", useHz.ToString(), elementStyle);
 
         template.Parent.Add(clone);
         added = true;
@@ -135,6 +207,32 @@ public static class VddConfigXml
         return doc.Declaration == null
             ? doc.ToString()
             : doc.Declaration + Environment.NewLine + doc.Root;
+    }
+
+    /// <summary>按模板写法写一个字段：元素式就改/建同名子元素（并清掉同名属性），属性式就改属性（并清掉同名子元素）。</summary>
+    private static void SetField(XElement el, string name, string value, bool elementStyle)
+    {
+        if (elementStyle)
+        {
+            var attr = AttrName(el, name);
+            if (attr != null) attr.Remove();
+            XElement? child = null;
+            foreach (var c in el.Elements())
+            {
+                if (string.Equals(c.Name.LocalName, name, StringComparison.OrdinalIgnoreCase)) { child = c; break; }
+            }
+
+            if (child != null) child.Value = value;
+            else el.Add(new XElement(name, value));
+            return;
+        }
+
+        foreach (var c in el.Elements().ToList())
+        {
+            if (string.Equals(c.Name.LocalName, name, StringComparison.OrdinalIgnoreCase)) c.Remove();
+        }
+
+        SetAttr(el, name, value);
     }
 
     /// <summary>某档在不在（属性或子元素任一命中）。</summary>

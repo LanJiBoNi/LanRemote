@@ -29,6 +29,7 @@ public sealed class RawClient : IDisposable
     private long _videoCount;
     private long _keyCount;
     private long _bytes;
+    private long _videoBytes;
     private long _audioFrames;
     private long _audioSamples;
     private long _audioSumSqMicro;
@@ -39,6 +40,15 @@ public sealed class RawClient : IDisposable
     public long VideoMessages => Interlocked.Read(ref _videoCount);
     public long KeyFrames => Interlocked.Read(ref _keyCount);
     public long BytesReceived => Interlocked.Read(ref _bytes);
+
+    /// <summary>只算视频消息的字节数（不含音频/控制），用来给"码率"一个干净口径。</summary>
+    public long VideoBytes => Interlocked.Read(ref _videoBytes);
+
+    /// <summary>
+    /// 每个访问单元（关键帧与非关键帧都算）的旁路订阅：解码探针挂在这里，
+    /// 与"帧数/关键帧"统计互不影响。参数是该包去掉 6 字节视频头之后的裸 Annex-B 码流。
+    /// </summary>
+    public Action<byte[]>? AuSink;
 
     /// <summary>收到并解码成功的音频帧数（含被控端本机静音期间）。</summary>
     public long AudioFrames => Interlocked.Read(ref _audioFrames);
@@ -195,7 +205,14 @@ public sealed class RawClient : IDisposable
                     }
 
                 case MessageType.ControlAck:
-                    ControlAck?.Invoke(ControlAckMessage.Parse(_buffer.Span));
+                    try
+                    {
+                        ControlAck?.Invoke(ControlAckMessage.Parse(_buffer.Span));
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[WRN] ControlAck 解析失败（len={_buffer.Length}，已忽略本包）：{ex.Message}");
+                    }
                     break;
 
                 case MessageType.InputEcho:
@@ -246,6 +263,11 @@ public sealed class RawClient : IDisposable
                     break;
 
                 case MessageType.HelloAck:
+                    if (_buffer.Span.Length < 12)
+                    {
+                        Console.WriteLine($"[WARN] 收到异常短 HelloAck：{_buffer.Span.Length} 字节 {Convert.ToHexString(_buffer.Span)}");
+                        break;
+                    }
                     Ack = HelloAckMessage.Parse(_buffer.Span);
                     HelloUpdated?.Invoke();
                     break;
@@ -274,6 +296,10 @@ public sealed class RawClient : IDisposable
         if (payload.Length < 6) return;
 
         Interlocked.Increment(ref _videoCount);
+        Interlocked.Add(ref _videoBytes, payload.Length);
+
+        // 解码探针：每个 AU 都要喂（非关键帧也喂），所以挂在关键帧判断之前
+        if (AuSink is { } sink) sink(payload[6..].ToArray());
 
         // pts(3..6) 是被控端按控制端时间轴打的采集时刻，直接相减就是端到端画面延迟
         uint pts = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(2, 4));
@@ -324,15 +350,25 @@ public sealed class RawClient : IDisposable
     }
 
     /// <summary>真改显示模式（和界面里"其他分辨率…"同一条指令）。0,0 + follow=0 表示回到物理原生。</summary>
-    public void SendDisplayMode(int width, int height, byte follow = 0)
+    public void SendDisplayMode(int width, int height, byte follow = 0, bool forceVirtual = false, int fps = 0)
     {
-        var message = new DisplayModeMessage { Width = width, Height = height, Follow = follow };
+        var message = new DisplayModeMessage
+        {
+            Width = width,
+            Height = height,
+            Follow = follow,
+            // 面板 Hz 做不到的帧率：要求被控端按「同一分辨率 + 所选帧率」开虚拟屏（与控制端同一口径）
+            ForceVirtual = (byte)(forceVirtual ? 1 : 0),
+            Fps = (byte)Math.Clamp(fps, 0, 240),
+        };
         _conn?.TryWrite(MessageType.SetDisplayMode, message.Serialize());
     }
 
-    public void SendControl(ControlAction action)
+    public void SendControl(ControlAction action) => SendControl(action, 0);
+
+    public void SendControl(ControlAction action, int value)
     {
-        _conn?.TryWrite(MessageType.Control, new ControlMessage { Action = action }.Serialize());
+        _conn?.TryWrite(MessageType.Control, new ControlMessage { Action = action, Value = value }.Serialize());
     }
 
     public void SendGamepad(GamepadState state)
@@ -426,6 +462,7 @@ public sealed class RawClient : IDisposable
     {
         Interlocked.Exchange(ref _videoCount, 0);
         Interlocked.Exchange(ref _keyCount, 0);
+        Interlocked.Exchange(ref _videoBytes, 0);
         LastKeyFrame = Array.Empty<byte>();
     }
 

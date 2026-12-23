@@ -22,6 +22,15 @@ public sealed class MonitorInfo
 
     public string Name { get; set; } = string.Empty;
 
+    /// <summary>这块输出是不是虚拟屏驱动（MTT / OrayIdd / GameViewer / MuMu / IddCx …）。不上线路，仅被控端选屏用。</summary>
+    public bool Virtual { get; init; }
+
+    /// <summary>这块输出支持的最高刷新率（扫模式表取最大；0 = 未知）。不上线路，仅被控端选屏/日志用。</summary>
+    public int MaxHz { get; init; }
+
+    /// <summary>适配器描述（如 NVIDIA GeForce RTX 3060 Laptop GPU / MTT Virtual Display Driver）。不上线路。</summary>
+    public string Adapter { get; init; } = string.Empty;
+
     public override string ToString()
     {
         return $"{Name} {Width}x{Height}{(Hz > 0 ? $"@{Hz}" : string.Empty)}"
@@ -253,8 +262,17 @@ public sealed class HelloAckMessage
     /// <summary>本份 ack 是否带回了对齐标记；false = 旧端未回传，控制端按已对齐的旧口径处理。</summary>
     public bool HasClockAlignment { get; set; } = false;
 
+    /// <summary>
+    /// 被控端实际生效的输入后端（<see cref="InputBackendKind"/>）。尾段追加：旧版本没有这个字节，
+    /// 解析时缺省 <see cref="InputBackendKind.Msg"/>，控制端按消息注入口径提示。
+    /// </summary>
+    public byte InputBackend { get; set; } = InputBackendKind.Msg;
+
     public byte[] Serialize()
     {
+        // 切显示器时工作线程会整体替换 _monitors 列表；这里必须只取一次快照，
+        // 否则 count 来自旧表、循环来自新表，线上载荷会错位（控制端报“消息体长度不足”）。
+        var monitors = Monitors;
         var w = new SpanWriter(160);
         w.U8((byte)Status);
         w.U8((byte)(Encrypted ? 1 : 0));
@@ -262,8 +280,8 @@ public sealed class HelloAckMessage
         w.U8((byte)Codec);
         w.U8((byte)ActiveMonitor);
         w.U8((byte)Math.Clamp(Fps, 1, 240));
-        w.U8((byte)Monitors.Count);
-        foreach (var m in Monitors) m.Write(w);
+        w.U8((byte)monitors.Count);
+        foreach (var m in monitors) m.Write(w);
         w.Str(Message);
         w.U16((ushort)Capabilities);
         w.Str(DeviceId ?? string.Empty);
@@ -276,7 +294,9 @@ public sealed class HelloAckMessage
         w.U8((byte)(ClockAligned ? 1 : 0));
         w.I32(ClockOffsetMs);
         // 显示器 Hz/ScalePercent/Dpi 并行尾段：放在消息最末尾，按列表索引对齐；旧载荷没有这段，解析时缺省 0。
-        foreach (var m in Monitors) m.WriteTail(w);
+        foreach (var m in monitors) m.WriteTail(w);
+        // 输入后端尾段字节：再往后追加新字段，旧载荷短 payload 走 Remaining 兜底（见 Parse）。
+        w.U8(InputBackend);
         return w.ToArray();
     }
 
@@ -315,8 +335,20 @@ public sealed class HelloAckMessage
             for (int i = 0; i < ack.Monitors.Count; i++)
                 MonitorInfo.ReadTail(ref r, ack.Monitors[i]);
         }
+        // 输入后端尾段字节：旧载荷没有这段，缺省 Msg，控制端按消息注入口径提示。
+        if (r.Remaining >= 1) ack.InputBackend = r.U8();
         return ack;
     }
+}
+
+/// <summary>被控端输入后端取值（HelloAck 尾段 <see cref="HelloAckMessage.InputBackend"/>）。</summary>
+public static class InputBackendKind
+{
+    /// <summary>消息注入：mouse_event/keybd_event，合成事件在 Raw Input 里 hDevice=0，游戏内可能被过滤。</summary>
+    public const byte Msg = 0;
+
+    /// <summary>内核虚拟 HID（VHID）：设备报文进 Raw Input 队列，游戏（Raw Input/DirectInput）才能收到相对移动。</summary>
+    public const byte Vhid = 1;
 }
 
 /// <summary>视频消息头（payload 之后紧跟压缩或原始数据）。</summary>

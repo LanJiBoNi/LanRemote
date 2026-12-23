@@ -20,6 +20,7 @@ public sealed class VirtualHidDevice : IDisposable
 {
     public const string DevicePath = @"\\.\LanRemoteVhid";
 
+    private const uint GENERIC_READ = 0x80000000;
     private const uint GENERIC_WRITE = 0x40000000;
     private const uint FILE_SHARE_READ = 0x00000001;
     private const uint FILE_SHARE_WRITE = 0x00000002;
@@ -67,6 +68,32 @@ public sealed class VirtualHidDevice : IDisposable
         catch
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// 轻量只读探测设备是否在位：打开后立即关闭，不保留句柄、不与注入器句柄冲突。
+    /// 握手 ack 时注入器尚未创建，用它在握手前判定后端并上报；驱动不在/被占用/环境变量强制时返回 false。
+    /// </summary>
+    public static bool IsDevicePresent()
+    {
+        if (Environment.GetEnvironmentVariable("LANREMOTE_NO_VHID") == "1") return false;
+
+        try
+        {
+            var probe = CreateFileW(DevicePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+            if (probe.IsInvalid)
+            {
+                probe.Dispose();
+                return false;
+            }
+            probe.Dispose();
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 

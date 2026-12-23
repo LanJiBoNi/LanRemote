@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using LanRemote.Agent.Capture;
 using LanRemote.Shared;
 using LanRemote.Shared.Video;
 
@@ -174,6 +175,10 @@ public static class VirtualScreen
                 return true;
             }
             _confirmed = false;
+            // 虚拟屏刷新率至少建 120Hz：控制端握手时按屏刷新率决定 120fps 档是否可用，
+            // 若随建流 60fps 建成 60Hz，控制端会直接置灰 120 档，用户永远切不上去。
+            // WGC 抓屏跟随虚拟屏刷新率，后续请求 120fps 时屏已是 120Hz，可真实出 120 帧。
+            if (fps < 120) fps = 120;
 
             var all = Enumerate();
             var vdd = FindVirtual(all);
@@ -190,6 +195,11 @@ public static class VirtualScreen
 
             // 记下物理屏当前模式，退出时照它恢复
             DisplayTopology.SavePhysical(vdd.DeviceName);
+
+            // 断电兜底：切之前先把"原拓扑 + 进行中"落盘。正常退出会删掉这份标记；
+            // 只要它残留在盘上（断电/强杀/蓝屏/服务被 kill），下次启动就知道"上次没正常收尾"，
+            // 先把物理屏救回来再进业务——这是唯一能兜住"机器重启后物理屏全黑"的手段。
+            DisplaySelfHeal.WriteMarker($"TryEnter 进入虚拟屏 {vdd.DeviceName}", vdd.DeviceName);
 
             if (width <= 0 || height <= 0)
             {
@@ -229,25 +239,41 @@ public static class VirtualScreen
                 // 2026-12-12 真机：SDC_TOPOLOGY_EXTEND 在这台机器上恒被拒（rc=87，带不带 0x8000 都拒），
                 // 但系统自带的 DisplaySwitch /extend 能把摘出桌面的 DISPLAY123 挂回来（实测上桌成功）。
                 // 它和 CCD 走同一条通道，只是由系统自己拼配置，不会被这套 supplied-config 的校验拒掉。
-                // O1：只有真挂上才值得等那 1500ms。
-                bool back = ExtendViaDisplaySwitch() && WaitForOnDesktop(vdd.DeviceName, 1500);
-                if (!back)
+                // 2026-12-18 现场：04:23:10 这一挂回链路一轮全失败（虚拟屏刚退出、驱动实例还在重建），
+                // 6 秒后同样的调用却成功——纯时序。所以这里不再"一轮不成即判死"，按轮重试，
+                // 每轮重新枚举设备（驱动重建后设备名会变），最多三轮、轮间 600ms。
+                bool back = false;
+                string actDetail = string.Empty;
+                for (int round = 1; round <= 3 && !back; round++)
                 {
-                    back = DisplayTopology.ExtendAll() && WaitForOnDesktop(vdd.DeviceName, 1500);
-                }
-                if (!back)
-                {
-                    // 2026-12-12 真机：SDC_TOPOLOGY_EXTEND 在这台机器上被拒（rc=87，带不带 0x8000 都拒），
-                    // 摘出桌面后的虚拟屏只能自己翻 ACTIVE 位挂回来。
-                    Log.Warn("扩展开没能把虚拟屏挂回桌面，改用显式激活");
-                    back = DisplayTopology.ActivateVirtual(vdd.DeviceName, width, height, out string actDetail)
-                           && WaitForOnDesktop(vdd.DeviceName, 1500);
-                    if (!back) Log.Warn($"显式激活也失败：{actDetail}");
+                    if (round > 1)
+                    {
+                        Thread.Sleep(600);
+                        all = Enumerate();
+                        vdd = FindVirtual(all) ?? vdd;
+                        Log.Warn($"虚拟屏挂回桌面：第 {round} 轮重试（{vdd.DeviceName}）");
+                    }
+
+                    // O1：只有真挂上才值得等那 1500ms。
+                    back = ExtendViaDisplaySwitch() && WaitForOnDesktop(vdd.DeviceName, 1500);
+                    if (!back)
+                    {
+                        back = DisplayTopology.ExtendAll() && WaitForOnDesktop(vdd.DeviceName, 1500);
+                    }
+                    if (!back)
+                    {
+                        // 2026-12-12 真机：SDC_TOPOLOGY_EXTEND 在这台机器上被拒（rc=87，带不带 0x8000 都拒），
+                        // 摘出桌面后的虚拟屏只能自己翻 ACTIVE 位挂回来。
+                        Log.Warn($"扩展开没能把虚拟屏挂回桌面（第 {round} 轮），改用显式激活");
+                        back = DisplayTopology.ActivateVirtual(vdd.DeviceName, width, height, out actDetail)
+                               && WaitForOnDesktop(vdd.DeviceName, 1500);
+                        if (!back) Log.Warn($"显式激活也失败（第 {round} 轮）：{actDetail}");
+                    }
                 }
 
                 if (!back)
                 {
-                    detail = "虚拟显示器没有挂到桌面（扩展与显式激活都失败），先手动在显示设置里启用它";
+                    detail = "虚拟显示器没有挂到桌面（扩展与显式激活连试 3 轮都失败），先手动在显示设置里启用它";
                     Log.Warn(detail);
                     return false;
                 }
@@ -319,24 +345,26 @@ public static class VirtualScreen
 
             // 回执带"真实生效的模式 + 降级原因"：用户选的档位与驱动实际落下的不一致时，
             // 界面必须能看到"已降级到 X"，而不是以为自己选的那档生效了。
-            int aw = 0, ah = 0;
-            bool haveActual = TryGetCurrentMode(vddNow.DeviceName, out aw, out ah);
-            string actualTxt = haveActual ? $"{aw}×{ah}" : "尺寸未知";
-            bool degraded = haveActual && width > 0 && (aw != width || ah != height);
+            int aw = 0, ah = 0, ahz = 0;
+            bool haveActual = TryGetCurrentMode(vddNow.DeviceName, out aw, out ah, out ahz);
+            string actualTxt = haveActual ? $"{aw}×{ah}@{ahz}" : "尺寸未知";
+            bool degraded = haveActual && width > 0
+                            && (aw != width || ah != height || (fps > 0 && ahz > 0 && ahz != fps));
             if (haveActual)
             {
-                // 挂回拓扑、提交 CCD 之后系统可能又改过一次模式，所以这里以实测为准重置三项事实：
-                // 编码尺寸锁定、回执、[切档] 日志都只读这三项，绝不再各自算一遍。
+                // 挂回拓扑、提交 CCD 之后系统可能又改过一次模式，所以这里以实测为准重置事实：
+                // 编码尺寸锁定、回执、[切档] 日志都只读这些字段，绝不再各自算一遍。
                 LastModeWidth = aw;
                 LastModeHeight = ah;
+                if (ahz > 0) LastModeHz = ahz;
                 LastModeDegraded = degraded;
                 if (degraded && LastModeNote.Length == 0)
                 {
-                    LastModeNote = $"已降级到 {aw}×{ah}（请求 {width}×{height}@{fps}，驱动模式表没有该档）";
+                    LastModeNote = $"已降级到 {aw}×{ah}@{ahz}Hz（请求 {width}×{height}@{fps}Hz，驱动/拓扑未保持该档）";
                 }
             }
             string degradeTxt = degraded
-                ? $"，{(LastModeNote.Contains($"{aw}×{ah}", StringComparison.Ordinal) ? LastModeNote : $"已降级到 {aw}×{ah}（请求 {width}×{height}@{fps}）")}"
+                ? $"，{(LastModeNote.Contains($"{aw}×{ah}", StringComparison.Ordinal) ? LastModeNote : $"已降级到 {aw}×{ah}@{ahz}Hz（请求 {width}×{height}@{fps}Hz）")}"
                 : string.Empty;
 
             detail = $"桌面已搬到虚拟屏 {vddNow.DeviceName} {actualTxt}，物理屏已断信号（{ccdDetail}）{degradeTxt}";
@@ -360,8 +388,11 @@ public static class VirtualScreen
                 detail = "当前不在超级屏模式";
                 return false;
             }
+            if (fps < 120) fps = 120;
 
-            string? dev = VirtualDeviceName;
+            // 虚拟屏的设备名会在换模式/重建桌面后重新编号（实测 \\.\DISPLAY38 → \\.\DISPLAY39），
+            // 缓存名字不刷新时后续续切会对着已失效的名字调 EnumDisplaySettings，直接判失败。
+            string? dev = RefreshVirtualDeviceName();
             if (string.IsNullOrEmpty(dev))
             {
                 detail = "找不到超级屏设备";
@@ -372,10 +403,14 @@ public static class VirtualScreen
             // 拓扑/重建桌面，减少虚拟屏反复重建带来的链路抖动。
             // 但刷新率必须一起比：2026-12-13 用户从 60 切 120 没反应，就是这里只看宽高、
             // 把"同尺寸不同 Hz"当成"已在目标档"直接返回了。
+            // 同时必须以驱动当前实测模式为准，防止缓存与实际不一致时把"没切"当"已切"跳过。
+            bool actualMatches = TryGetCurrentMode(dev, out int curW, out int curH, out int curHz)
+                && curW == width && curH == height && (fps <= 0 || curHz == 0 || curHz == fps);
             if (LastModeWidth == width && LastModeHeight == height
-                && (fps <= 0 || LastModeHz == fps))
+                && (fps <= 0 || LastModeHz == fps) && actualMatches)
             {
-                detail = $"超级屏已是 {width}×{height}@{fps}，跳过重复换模式";
+                if (curHz > 0) LastModeHz = curHz;
+                detail = $"超级屏已是 {width}×{height}@{LastModeHz}，跳过重复换模式";
                 LastModeDegraded = false;
                 return true;
             }
@@ -384,16 +419,19 @@ public static class VirtualScreen
 
             // 回执必须报"真实生效的模式"，而不是"请求的档位"：把驱动实际落下的尺寸读回来，
             // 与请求不一致就把降级原因一起带出去（界面写"已降级到 X"），绝不允许静默。
-            int aw = 0, ah = 0;
-            bool haveActual = ok && TryGetCurrentMode(dev, out aw, out ah);
+            int aw = 0, ah = 0, ahz = 0;
+            bool haveActual = ok && TryGetCurrentMode(dev, out aw, out ah, out ahz);
             if (!haveActual)
             {
                 aw = width;
                 ah = height;
+                ahz = fps;
             }
+            if (ahz > 0) LastModeHz = ahz;
 
-            string actualTxt = $"{aw}×{ah}@{fps}";
-            bool degraded = aw != width || ah != height;
+            string actualTxt = $"{aw}×{ah}@{LastModeHz}";
+            bool degraded = aw != width || ah != height
+                || (fps > 0 && LastModeHz > 0 && LastModeHz != fps);
             if (haveActual)
             {
                 // 以"实测落下的模式"为唯一事实源：上层（编码尺寸锁定 / 回执 / 日志）全部读这三项，
@@ -405,15 +443,16 @@ public static class VirtualScreen
             detail = ok
                 ? $"超级屏 {dev} 已切到 {actualTxt}"
                   + (degraded && LastModeNote.Length > 0 ? $"，{LastModeNote}" : string.Empty)
-                  + (degraded && LastModeNote.Length == 0 ? $"（已降级到 {aw}×{ah}，驱动没有 {width}×{height} 这一档）" : string.Empty)
+                  + (degraded && LastModeNote.Length == 0
+                      ? $"（已降级到 {aw}×{ah}@{LastModeHz}Hz，请求 {width}×{height}@{fps}Hz）" : string.Empty)
                 : $"超级屏 {dev} 切 {width}×{height}@{fps} 失败";
 
             if (ok)
             {
                 // 换模式会重建桌面，IddCx 设备有时会重新编号，按设备 ID 再认一次
+                // （即便系统重新编号滞后，下一次 ApplyActiveMode 开头还会再按枚举刷新，不依赖缓存名）。
+                RefreshVirtualDeviceName();
                 var all = Enumerate();
-                var vddNow = FindVirtual(all);
-                if (vddNow != null) VirtualDeviceName = vddNow.DeviceName;
 
                 // 换模式时 Windows 有概率把物理屏重新挂回拓扑（尤其 DWM 重建那次），
                 // 这一步把"只留虚拟屏"再提交一次：用户口径是物理屏必须一直保持关闭，不许自己亮回来。
@@ -440,6 +479,90 @@ public static class VirtualScreen
             }
 
             Log.Info(detail);
+            return ok;
+        }
+    }
+
+    /// <summary>
+    /// 虚拟屏内请求的尺寸建不出来时的兜底：吸附到驱动支持表里最接近的一档，<b>保持虚拟屏在位</b>。
+    ///
+    /// 2026-12-21 现场（用户手动点出来的缺陷）：客户端「其他分辨率」里有一档是按原生等比 0.75 派生的
+    /// 2576×1080（非标准档，因为 3440×0.75=2580、/8 取整后是 2576），虚拟屏建不出这个精确模式 →
+    /// 整档判失败 → 客户端看门狗把输出模式打回「跟随被控端」→ 虚拟屏被摘，
+    /// 用户原话就是「切换其他分辨率的时候直接退出了虚拟屏，没办法进行下一步」。
+    /// 这里改成：吸附到最接近的支持模式并如实回报吸附结果，虚拟屏绝不因为"这一档没有"而退出。
+    /// </summary>
+    public static bool TrySnapNearest(int wantW, int wantH, int fps, out int gotW, out int gotH, out string detail)
+    {
+        gotW = 0;
+        gotH = 0;
+        detail = string.Empty;
+        lock (Gate)
+        {
+            if (!_active)
+            {
+                detail = "当前不在超级屏模式";
+                return false;
+            }
+
+            string? dev = RefreshVirtualDeviceName();
+            if (string.IsNullOrEmpty(dev))
+            {
+                detail = "找不到超级屏设备";
+                return false;
+            }
+
+            List<(int W, int H, int Hz)> modes;
+            try
+            {
+                modes = DisplayDevices.Modes(dev);
+            }
+            catch (Exception ex)
+            {
+                detail = "枚举超级屏模式失败：" + ex.Message;
+                return false;
+            }
+
+            if (modes.Count == 0)
+            {
+                detail = "超级屏没有任何可用模式";
+                return false;
+            }
+
+            double wantAspect = wantH > 0 ? (double)wantW / wantH : 0;
+            long wantArea = (long)wantW * wantH;
+
+            // 打分：先比"宽高比差"，再比"面积差"，同等条件下优先带上请求的刷新率。
+            (int W, int H, int Hz) best = modes[0];
+            double bestScore = double.MaxValue;
+            foreach (var m in modes)
+            {
+                if (m.W <= 0 || m.H <= 0) continue;
+                double aspectDiff = Math.Abs((double)m.W / m.H - wantAspect);
+                double areaDiff = wantArea > 0
+                    ? Math.Abs((double)((long)m.W * m.H - wantArea)) / wantArea
+                    : 0;
+                double hzPenalty = (fps > 0 && m.Hz != fps) ? 0.02 : 0;
+                double score = aspectDiff * 4 + areaDiff + hzPenalty;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    best = m;
+                }
+            }
+
+            if (best.W <= 0 || best.H <= 0)
+            {
+                detail = "超级屏没有可用模式";
+                return false;
+            }
+
+            bool ok = ApplyActiveMode(best.W, best.H, fps, out string applyDetail);
+            gotW = LastModeWidth > 0 ? LastModeWidth : best.W;
+            gotH = LastModeHeight > 0 ? LastModeHeight : best.H;
+            detail = $"请求 {wantW}×{wantH} 无精确模式 → 吸附到 {best.W}×{best.H}@{best.Hz}Hz"
+                     + $"（读回 {gotW}×{gotH}@{LastModeHz}）{(ok ? string.Empty : "，设模式失败：" + applyDetail)}";
+            Log.Warn("[切档] " + detail);
             return ok;
         }
     }
@@ -522,81 +645,45 @@ public static class VirtualScreen
     }
 
     /// <summary>
-    /// 启动自愈：上一次被控端进程被强杀 / 服务被重启时，桌面可能还留在虚拟屏上，
-    /// 用户回到机器前面就是一块没信号的屏。只要发现桌面上根本没有物理输出，就把所有输出扩展开，
-    /// 再把物理屏设回 (0,0) 主屏——这也是"退出软件要恢复关屏"的最后一道兜底。
+    /// 启动自愈：上一次被控端进程被强杀 / 服务被重启 / 机器被强制关机时，桌面可能还留在虚拟屏上，
+    /// 用户回到机器前面就是一块没信号的屏。
+    ///
+    /// 2026-12-18 现场修正：这段逻辑以前在这里判"有没有物理屏"，判到了却仍然走
+    /// <see cref="DetachVirtualIfAttached(bool, out string)"/> 的**非** force 分支，
+    /// 于是被白名单挡死（日志：「启动自检：拒绝摘虚拟屏 \\.\DISPLAY36：它是本软件的抓屏目标（白名单保护）」），
+    /// 物理屏永远回不来。现在整段交给 <see cref="DisplaySelfHeal.ForceRestorePhysical"/>：
+    /// 判据是"物理屏在不在活动拓扑"，一块都没有时白名单失效（那是异常退出后的残留，不是正在跑的抓屏目标）。
     /// 返回 true 表示这次真的做了修复。
     /// </summary>
     public static bool RestoreIfStuck(out string detail)
     {
-        lock (Gate)
+        // 物理屏在活动拓扑里：不是"被困在黑屏"的那种残留，保持原有语义不动它。
+        var all = Enumerate();
+        var vdd = FindVirtual(all);
+        foreach (var d in all)
         {
+            if (!d.Attached) continue;
+            if (vdd != null && string.Equals(d.DeviceName, vdd.DeviceName, StringComparison.OrdinalIgnoreCase)) continue;
             detail = string.Empty;
-            List<Display> all;
-            try { all = Enumerate(); } catch { return false; }
-
-            var vdd = FindVirtual(all);
-            Display? physical = null;
-            foreach (var d in all)
-            {
-                if (!d.Attached) continue;
-                if (vdd != null && string.Equals(d.DeviceName, vdd.DeviceName, StringComparison.OrdinalIgnoreCase)) continue;
-                physical = d;
-                break;
-            }
-
-            if (physical != null) return false;
-
-            Log.Warn("启动自检：桌面上没有任何物理输出（上次退出没还原），先把输出全部扩展开");
-            DisplayTopology.ExtendAll();
-            Thread.Sleep(2000);
-            all = Enumerate();
-            vdd = FindVirtual(all);
-            foreach (var d in all)
-            {
-                if (!d.Attached) continue;
-                if (vdd != null && string.Equals(d.DeviceName, vdd.DeviceName, StringComparison.OrdinalIgnoreCase)) continue;
-                physical = d;
-                break;
-            }
-
-            if (physical == null)
-            {
-                detail = "扩展后仍然找不到物理输出，需要手动在显示设置里启用显示器";
-                Log.Warn(detail);
-                return false;
-            }
-
-            var dm = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
-            bool got = EnumDisplaySettings(physical.DeviceName, ENUM_REGISTRY_SETTINGS, ref dm)
-                       || EnumDisplaySettings(physical.DeviceName, ENUM_CURRENT_SETTINGS, ref dm);
-            if (!got)
-            {
-                detail = $"拿不到 {physical.DeviceName} 的显示模式";
-                return false;
-            }
-
-            dm.dmPositionX = 0;
-            dm.dmPositionY = 0;
-            dm.dmFields |= DM_POSITION;
-            int rc = ChangeDisplaySettingsEx(physical.DeviceName, ref dm, IntPtr.Zero,
-                CDS_UPDATEREGISTRY | CDS_SET_PRIMARY, IntPtr.Zero);
-            detail = $"已把物理屏 {physical.DeviceName} 接回桌面并把主屏还给它 rc={rc}";
-            Log.Ok(detail);
-
-            // ExtendAll 会把**所有**输出一起挂到桌面，超级屏也跟着上来了。
-            // 物理屏接回来之后立刻把虚拟屏摘掉，否则用户会看到"没开会话却多出一块看不见的屏"。
-            if (DetachVirtualIfAttached(out string dv)) detail += "，" + dv;
-
-            return rc == 0;
+            return false;
         }
+
+        return DisplaySelfHeal.ForceRestorePhysical(out detail);
     }
 
     /// <summary>
     /// 把虚拟屏（超级屏）从桌面上摘掉，不管当前是不是虚拟屏模式。
     /// 退出软件、服务重启、强杀后自检都要调它：虚拟屏不该在没有会话时留在桌面上。
     /// </summary>
-    public static bool DetachVirtualIfAttached(out string detail)
+    public static bool DetachVirtualIfAttached(out string detail) => DetachVirtualIfAttached(false, out detail);
+
+    /// <summary>
+    /// <paramref name="force"/>=false 时受白名单保护：自建虚拟屏（MTT VDD）就是本软件的抓屏目标，
+    /// 一旦被从拓扑里摘掉，MTT 驱动不会主动重报 monitor arrival，targetAvailable 会永久为 0——
+    /// 这块屏就废到下次设备重启（2026-12-16 现场踩过：摘一次 120 就再也起不来）。
+    /// 只有明确 force（例如卸载/彻底还原）才允许真正摘掉。
+    /// </summary>
+    public static bool DetachVirtualIfAttached(bool force, out string detail)
     {
         lock (Gate)
         {
@@ -622,6 +709,14 @@ public static class VirtualScreen
                     return false;
                 }
 
+                // 白名单保护：自建虚拟屏是抓屏目标，任何代码路径都不许把它摘掉
+                if (!force && VddProvisioner.IsProtectedVdd(vdd.DeviceName))
+                {
+                    detail = $"拒绝摘虚拟屏 {vdd.DeviceName}：它是本软件的抓屏目标（白名单保护）";
+                    Log.Info("[虚拟屏] " + detail);
+                    return false;
+                }
+
                 // 第一选择：走 CCD 整表提交（真正让桌面变回去）。
                 if (DisplayTopology.DetachVirtual(vdd.DeviceName, out string topoDetail))
                 {
@@ -630,6 +725,22 @@ public static class VirtualScreen
                 }
 
                 Log.Warn($"CCD 摘虚拟屏没成功，退回注册表方式：{topoDetail}");
+
+                // 2026-12-21 现场定案：【自建虚拟屏绝不再走注册表兜底】。
+                // ChangeDisplaySettingsEx(dev, NULL, CDS_UPDATEREGISTRY) 会把这块屏的显示配置
+                // 从注册表里抹掉；MTT VDD（IddCx）不会主动重报 monitor arrival/mode，
+                // 抹掉之后 CCD 里只剩一条"TgtAvail=1、SrcModeIdx/TgtModeIdx=-1"的死 path，
+                // 之后任何 SetDisplayConfig（连空路径的 SDC_TOPOLOGY_EXTEND）都返回 87，
+                // 直到设备重装或整机重启。12-16 踩过一次，12-20 23:55 又踩一次，
+                // 两次都发生在"退出/自愈时还原物理屏"这条路上。
+                // 所以只用 CCD（把 ACTIVE 位翻掉，path 与模式条目都保留），失败就如实报失败。
+                if (VddProvisioner.IsProtectedVdd(vdd.DeviceName))
+                {
+                    detail = $"CCD 没能把 {vdd.DeviceName} 摘出桌面（{topoDetail}）；"
+                             + "自建虚拟屏不再退回注册表抹除（会毁掉它的 CCD 模式注册），本次按未摘除上报";
+                    Log.Warn("[虚拟屏] " + detail);
+                    return false;
+                }
 
                 int rc = ChangeDisplaySettingsEx(vdd.DeviceName, IntPtr.Zero, IntPtr.Zero,
                     CDS_UPDATEREGISTRY, IntPtr.Zero);
@@ -739,10 +850,23 @@ public static class VirtualScreen
                     var vddExit = FindVirtual(all);
                     if (vddExit != null && vddExit.Attached)
                     {
-                        int rc = ChangeDisplaySettingsEx(vddExit.DeviceName, IntPtr.Zero, IntPtr.Zero,
-                            CDS_UPDATEREGISTRY, IntPtr.Zero);
-                        Log.Info($"已把超级屏摘出桌面（{vddExit.DeviceName} rc={rc}），桌面只剩物理屏");
-                        detail += $"，超级屏已摘出桌面 rc={rc}";
+                        // 2026-12-21 现场定案：这里原来是
+                        //   ChangeDisplaySettingsEx(dev, NULL, CDS_UPDATEREGISTRY)
+                        // 它会把这块屏的显示配置从注册表里抹掉 —— 对 MTT VDD（IddCx）来说，
+                        // 抹掉之后 CCD 里只剩一条 TgtAvail=1、模式索引全 -1 的死 path，
+                        // 从此所有 SetDisplayConfig 都 87（12-16、12-20 23:55 两次现场）。
+                        // 退出时桌面已经在物理屏上，虚拟屏只需要"变非活动"，不需要从显示数据库消失。
+                        // 所以只走 CCD（翻 ACTIVE 位，path 与模式条目都保留）。
+                        if (DisplayTopology.DetachVirtual(vddExit.DeviceName, out string ccdDetach))
+                        {
+                            Log.Info($"已把超级屏摘出桌面（{vddExit.DeviceName}，CCD：{ccdDetach}），桌面只剩物理屏");
+                            detail += "，超级屏已摘出桌面（CCD）";
+                        }
+                        else
+                        {
+                            Log.Warn($"超级屏没摘出桌面（保留注册，不再抹注册表）：{ccdDetach}");
+                            detail += "，超级屏保留注册未摘除";
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -750,6 +874,8 @@ public static class VirtualScreen
                     Log.Warn($"摘出超级屏失败：{ex.Message}");
                 }
 
+                WakePhysicalDisplay();
+                DisplaySelfHeal.ClearMarker("TryExit（CCD 整份恢复）正常退出虚拟屏");
                 return true;
             }
 
@@ -785,6 +911,8 @@ public static class VirtualScreen
                 }
 
                 detail = "已退回物理屏";
+                WakePhysicalDisplay();
+                DisplaySelfHeal.ClearMarker("TryExit（只还主屏）正常退出虚拟屏");
                 return true;
             }
 
@@ -817,7 +945,32 @@ public static class VirtualScreen
 
             Detached.Clear();
             detail = "物理显示器已恢复";
+
+            // 到这里物理屏已经回来了：正常收尾完成，删掉"进行中"标记，
+            // 否则下次启动会把它当成"上次没正常退出"，白跑一遍自愈（还可能把屏闪一下）。
+            DisplaySelfHeal.ClearMarker("TryExit 正常退出虚拟屏");
+
+            WakePhysicalDisplay();
             return true;
+        }
+    }
+
+    /// <summary>
+    /// 恢复物理输出拓扑只代表"显示器回到桌面"，不代表背光被点亮：
+    /// 虚拟屏期间物理屏无信号，部分显示器/显卡会停在黑屏状态，
+    /// 必须像显式点亮一样广播 MONITOR_ON 唤醒（此前只在控制端发 MonitorOn 且非虚拟屏分支才调用，退出常漏）。
+    /// </summary>
+    private static void WakePhysicalDisplay()
+    {
+        try
+        {
+            PowerControl.SetScreenOff(false);
+            bool ok = PowerControl.MonitorOn(out string onDetail);
+            Log.Info($"[虚拟屏] 已请求点亮物理屏：{(ok ? onDetail : "失败 " + onDetail)}");
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[虚拟屏] 点亮物理屏失败：{ex.Message}");
         }
     }
 
@@ -827,11 +980,24 @@ public static class VirtualScreen
     /// 而 DisplaySwitch 由系统自己拼配置，实测能把 \\.\DISPLAY123 挂回桌面。
     /// 只负责"触发 + 等它退出"，成不成由调用方的 WaitForOnDesktop 判定。
     /// </summary>
-    private static bool ExtendViaDisplaySwitch()
+    private static bool ExtendViaDisplaySwitch() => RunDisplaySwitch("/extend");
+
+    /// <summary>
+    /// 执行系统自带的显示切换命令（/internal 仅内置输出、/extend 扩展、/clone 复制、/external 仅外接）。
+    ///
+    /// 为什么必须有这一层：本机 CCD 的"只留一块屏"提交在异常退出后的残留状态下会被连拒
+    /// （rc=87，四种 flag 组合全拒），而 DisplaySwitch 由系统自己拼配置，走的是同一条通道但不做
+    /// supplied-config 校验，实测能改变拓扑。2026-12-18 现场（MENGYAN 断电重启后物理屏全黑），
+    /// 用户在机器前唯一有效的手段就是 DisplaySwitch /internal —— 自愈路径必须也有这条等价兜底。
+    /// </summary>
+    public static bool RunDisplaySwitch(string mode)
     {
         try
         {
-            var psi = new System.Diagnostics.ProcessStartInfo("C:\\Windows\\System32\\DisplaySwitch.exe", "/extend")
+            if (string.IsNullOrWhiteSpace(mode)) return false;
+            if (!mode.StartsWith("/", StringComparison.Ordinal)) mode = "/" + mode;
+
+            var psi = new System.Diagnostics.ProcessStartInfo("C:\\Windows\\System32\\DisplaySwitch.exe", mode)
             {
                 UseShellExecute = true,
                 CreateNoWindow = true,
@@ -839,14 +1005,90 @@ public static class VirtualScreen
             var p = System.Diagnostics.Process.Start(psi);
             if (p is null) return false;
             p.WaitForExit(3000);
-            Log.Info("已执行 DisplaySwitch /extend（系统扩展命令）");
+            Log.Info($"已执行 DisplaySwitch {mode}（系统级显示切换）");
             return true;
         }
         catch (Exception ex)
         {
-            Log.Warn($"DisplaySwitch /extend 执行失败：{ex.Message}");
+            Log.Warn($"DisplaySwitch {mode} 执行失败：{ex.Message}");
             return false;
         }
+    }
+
+    /// <summary>
+    /// 把桌面上第一块物理屏设成 (0,0) 主屏（不动尺寸，只搬位置 + 抢主屏标志）。
+    /// 异常退出后主屏经常还留在虚拟屏上：只把物理屏挂回来而不还主屏，
+    /// 用户看到的是"任务栏/桌面图标全跑到看不见的那块屏去了"。
+    /// </summary>
+    public static bool SetPhysicalPrimary(out string detail)
+    {
+        lock (Gate)
+        {
+            detail = string.Empty;
+            var all = Enumerate();
+            var vdd = FindVirtual(all);
+            Display? phys = null;
+            foreach (var d in all)
+            {
+                if (!d.Attached) continue;
+                if (vdd != null && string.Equals(d.DeviceName, vdd.DeviceName, StringComparison.OrdinalIgnoreCase)) continue;
+                phys = d;
+                break;
+            }
+
+            if (phys is null)
+            {
+                detail = "桌面上没有物理屏，无法设主屏";
+                return false;
+            }
+
+            var dm = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
+            if (!EnumDisplaySettings(phys.DeviceName, ENUM_CURRENT_SETTINGS, ref dm)
+                && !EnumDisplaySettings(phys.DeviceName, ENUM_REGISTRY_SETTINGS, ref dm))
+            {
+                detail = $"读不到物理屏 {phys.DeviceName} 的显示模式";
+                return false;
+            }
+
+            dm.dmPositionX = 0;
+            dm.dmPositionY = 0;
+            dm.dmFields |= DM_POSITION;
+            int rc = ChangeDisplaySettingsEx(phys.DeviceName, ref dm, IntPtr.Zero,
+                CDS_UPDATEREGISTRY | CDS_SET_PRIMARY, IntPtr.Zero);
+            if (rc != 0)
+            {
+                // 少数驱动不接受单独 SET_PRIMARY，退回只写位置
+                rc = ChangeDisplaySettingsEx(phys.DeviceName, ref dm, IntPtr.Zero, CDS_UPDATEREGISTRY, IntPtr.Zero);
+            }
+
+            detail = rc == 0
+                ? $"物理屏 {phys.DeviceName} 已设回 (0,0) 主屏"
+                : $"物理屏 {phys.DeviceName} 设主屏 rc={rc}";
+            return rc == 0;
+        }
+    }
+
+    /// <summary>按当前枚举结果刷新虚拟屏设备名（防换模式后 \\.\DISPLAYxx 重新编号导致名字失效）。</summary>
+    private static string? RefreshVirtualDeviceName()
+    {
+        try
+        {
+            var vdd = FindVirtual(Enumerate());
+            if (vdd != null && !string.IsNullOrEmpty(vdd.DeviceName))
+            {
+                if (!string.Equals(VirtualDeviceName, vdd.DeviceName, StringComparison.OrdinalIgnoreCase))
+                {
+                    Log.Info($"[虚拟屏] 设备名刷新：{VirtualDeviceName ?? "(空)"} → {vdd.DeviceName}");
+                }
+                VirtualDeviceName = vdd.DeviceName;
+                return vdd.DeviceName;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[虚拟屏] 刷新设备名失败：{ex.Message}");
+        }
+        return VirtualDeviceName;
     }
 
     private static bool ApplyMode(string deviceName, int width, int height, int fps)
@@ -856,7 +1098,18 @@ public static class VirtualScreen
         {
             // 被摘出桌面的虚拟屏常常拿不到 ENUM_CURRENT_SETTINGS（已连接=False），
             // 拿不到就只能退回注册表里那份，否则连"当前多大"都不知道、直接放弃套模式。
-            if (!EnumDisplaySettings(deviceName, ENUM_REGISTRY_SETTINGS, ref current)) return false;
+            if (!EnumDisplaySettings(deviceName, ENUM_REGISTRY_SETTINGS, ref current))
+            {
+                // 名字可能在换模式后被系统重新编号：按设备 ID 重新认一次再试。
+                string? fresh = RefreshVirtualDeviceName();
+                if (string.IsNullOrEmpty(fresh)
+                    || (!EnumDisplaySettings(fresh, ENUM_CURRENT_SETTINGS, ref current)
+                        && !EnumDisplaySettings(fresh, ENUM_REGISTRY_SETTINGS, ref current)))
+                {
+                    return false;
+                }
+                deviceName = fresh;
+            }
         }
 
         uint wantW = (uint)(width > 0 ? width : (int)current.dmPelsWidth);
@@ -929,6 +1182,24 @@ public static class VirtualScreen
                 Log.Error($"[补档] FAIL：{ensureDetail}");
             }
         }
+        else if (wantFps > 0 && !entries.Any(e => e.Width == (int)wantW && e.Height == (int)wantH && e.Hz == (int)wantFps))
+        {
+            // 尺寸在、刷新率不在：典型是 vdd_settings.xml 每个 resolution 写死 60Hz。
+            // 先走 VddProvisioner 补三元组并重启驱动，再以读回模式表为准选档；拿不到才降级并如实上报。
+            LastModeEnsureNote = $"补刷新率 {wantW}×{wantH}@{wantFps}Hz：模式表缺少该刷新率";
+            Log.Info($"[补档] {LastModeEnsureNote}");
+            bool ensuredHz = VddProvisioner.EnsureMode((int)wantW, (int)wantH, (int)wantFps, out string ensureDetail);
+            Log.Info($"[补档] {LastModeEnsureNote} → 读回结果={(ensuredHz ? "可用" : "不可用")}｜{ensureDetail}");
+            if (ensuredHz)
+            {
+                var vddAfter = FindVirtual(Enumerate());
+                if (vddAfter != null && !string.IsNullOrEmpty(vddAfter.DeviceName)) deviceName = vddAfter.DeviceName;
+                entries.Clear();
+                devModes.Clear();
+                modeTable = ReadModeTable(deviceName, entries, devModes);
+                if (ModeTableHas(entries, (int)wantW, (int)wantH)) hasTarget = true;
+            }
+        }
 
         // 选档：有目标档就精确套；没有就只允许同宽高比的可用档（面积不大于请求），
         // 绝不再出现"请求 3440×1440、实际 2560×1600 这种比例也变了"的静默拉扁。
@@ -969,22 +1240,24 @@ public static class VirtualScreen
         target.dmPelsHeight = (uint)pick.Height;
         if (pick.Hz > 0) target.dmDisplayFrequency = (uint)pick.Hz;
 
-        // 一次提交 + 读回校验；读回不对就重试一次（有些驱动第一次提交只落"待生效"）
-        int rc = SubmitAndVerify(deviceName, ref target, out int rbW, out int rbH, out _);
-        if (rc != 0 || rbW != pick.Width || rbH != pick.Height)
+        // 一次提交 + 读回校验（宽高与刷新率都比）；读回不对就重试一次（有些驱动第一次提交只落"待生效"）
+        int rc = SubmitAndVerify(deviceName, ref target, out int rbW, out int rbH, out int rbHz);
+        if (rc != 0 || rbW != pick.Width || rbH != pick.Height
+            || (pick.Hz > 0 && rbHz > 0 && rbHz != pick.Hz))
         {
-            Log.Warn($"[切档] 首次提交未落下：rc={rc} 读回={rbW}×{rbH}（目标 {pick.Width}×{pick.Height}），重试一次");
-            rc = SubmitAndVerify(deviceName, ref target, out rbW, out rbH, out _);
+            Log.Warn($"[切档] 首次提交未落下：rc={rc} 读回={rbW}×{rbH}@{rbHz}（目标 {pick.Width}×{pick.Height}@{pick.Hz}），重试一次");
+            rc = SubmitAndVerify(deviceName, ref target, out rbW, out rbH, out rbHz);
         }
 
         LastSubmitRc = rc;
-        LastModeReadback = rbW > 0 ? $"{rbW}×{rbH}" : "读回失败";
+        LastModeReadback = rbW > 0 ? $"{rbW}×{rbH}@{rbHz}" : "读回失败";
         LastModeWidth = rbW > 0 ? rbW : (int)target.dmPelsWidth;
         LastModeHeight = rbH > 0 ? rbH : (int)target.dmPelsHeight;
-        LastModeHz = (int)target.dmDisplayFrequency;
+        LastModeHz = rbHz > 0 ? rbHz : (int)target.dmDisplayFrequency;
 
         bool exactNow = rc == 0 && LastModeWidth == (int)wantW && LastModeHeight == (int)wantH;
-        LastModeDegraded = rc == 0 && (!exactNow || pick.Degraded);
+        bool hzDowngraded = wantFps > 0 && LastModeHz > 0 && LastModeHz != (int)wantFps;
+        LastModeDegraded = rc == 0 && (!exactNow || pick.Degraded || hzDowngraded);
 
         if (!exactNow)
         {
@@ -992,13 +1265,18 @@ public static class VirtualScreen
                 ? $"请求 {wantW}×{wantH} 未落下，退到同比例最近档 {LastModeWidth}×{LastModeHeight}（{pick.Reason}）"
                 : $"提交 rc={rc}，读回 {LastModeReadback}，与请求 {wantW}×{wantH} 不符";
         }
+        else if (LastModeDegraded)
+        {
+            string why = pick.Reason.Length > 0 ? pick.Reason : "驱动未提供请求的刷新率";
+            LastModeNote = $"已降级到 {LastModeWidth}×{LastModeHeight}@{LastModeHz}Hz（请求 {wantW}×{wantH}@{wantFps}Hz：{why}）";
+        }
         else
         {
             LastModeNote = string.Empty;
         }
 
         Log.Info($"[切档] 请求 {wantW}×{wantH}@{wantFps} → 模式存在={(LastModeExisted ? "是" : "否")} → "
-                 + $"设模式 rc={rc} → 读回 {LastModeReadback} → 结果={(exactNow ? "成功" : "FAIL：" + LastModeNote)}");
+                 + $"设模式 rc={rc} → 读回 {LastModeReadback} → 结果={(exactNow ? (LastModeDegraded ? "成功（刷新率降级）" : "成功") : "FAIL：" + LastModeNote)}");
         return rc == 0;
     }
 
@@ -1038,13 +1316,12 @@ public static class VirtualScreen
             rc = ChangeDisplaySettingsEx(deviceName, ref target, IntPtr.Zero, CDS_UPDATEREGISTRY, IntPtr.Zero);
         }
 
-        bool got = TryGetCurrentMode(deviceName, out aw, out ah);
-        var cur = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
-        hz = EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, ref cur) ? (int)cur.dmDisplayFrequency : 0;
+        bool got = TryGetCurrentMode(deviceName, out aw, out ah, out hz);
         if (!got)
         {
             aw = 0;
             ah = 0;
+            hz = 0;
         }
 
         return rc;
@@ -1083,13 +1360,19 @@ public static class VirtualScreen
 
     /// <summary>读当前模式宽高（只比宽高：频率由 ApplyMode 的阶梯自己兜底）。</summary>
     private static bool TryGetCurrentMode(string deviceName, out int width, out int height)
+        => TryGetCurrentMode(deviceName, out width, out height, out _);
+
+    /// <summary>读当前模式宽高与刷新率；读不到返回 false。</summary>
+    private static bool TryGetCurrentMode(string deviceName, out int width, out int height, out int hz)
     {
         width = 0;
         height = 0;
+        hz = 0;
         var cur = new DEVMODE { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
         if (!EnumDisplaySettings(deviceName, ENUM_CURRENT_SETTINGS, ref cur)) return false;
         width = (int)cur.dmPelsWidth;
         height = (int)cur.dmPelsHeight;
+        hz = (int)cur.dmDisplayFrequency;
         return true;
     }
 
@@ -1127,17 +1410,36 @@ public static class VirtualScreen
         // 非原生分辨率的虚拟屏分支整条失效（MENGYAN 实测：关闭屏幕 3 连击全失败、
         // [门控] path=TryEnter elapsedMs=4 秒退直采）。
         // 改为"优先已挂桌面的，摘出桌面的作为候选"，交给后续 ExtendAll 把它挂回来。
-        Display? detached = null;
+        Display? bestAttached = null;
+        Display? bestDetached = null;
+        int bestAttachedNo = -1;
+        int bestDetachedNo = -1;
         foreach (var d in all)
         {
-            if (VirtualScreenMatcher.IsVirtual(d.DeviceId, d.DeviceString))
+            if (!VirtualScreenMatcher.IsVirtual(d.DeviceId, d.DeviceString)) continue;
+            int no = DisplayNumber(d.DeviceName);
+            if (d.Attached)
             {
-                if (d.Attached) return d;
-                detached ??= d;
+                if (no >= bestAttachedNo) { bestAttached = d; bestAttachedNo = no; }
+            }
+            else if (no >= bestDetachedNo)
+            {
+                bestDetached = d;
+                bestDetachedNo = no;
             }
         }
 
-        return detached;
+        // 换模式后旧节点可能还会残留一小段时间（同为 ATTACHED），系统新分到的 \\.\DISPLAYxx
+        // 编号更大；优先取编号最大的，避免拿到已失效旧名后 EnumDisplaySettings 卡 7 秒才失败。
+        return bestAttached ?? bestDetached;
+    }
+
+    private static int DisplayNumber(string? deviceName)
+    {
+        if (string.IsNullOrEmpty(deviceName)) return 0;
+        int i = deviceName!.Length;
+        while (i > 0 && char.IsDigit(deviceName[i - 1])) i--;
+        return int.TryParse(deviceName.AsSpan(i), out int n) ? n : 0;
     }
 
     private static List<Display> Enumerate()

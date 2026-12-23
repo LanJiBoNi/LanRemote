@@ -151,7 +151,15 @@ public sealed class H264Decoder : IDisposable
             default: sb.Append("-threads 4 -thread_type slice "); break;
         }
         sb.Append($"-f {(Hevc ? "hevc" : "h264")} -i pipe:0 ");
-        if (useGpuScale) sb.Append($"-vf scale_cuda={_outWidth}:{_outHeight}:interp_algo=lanczos,hwdownload,format={hwChroma} ");
+        if (useGpuScale)
+        {
+            // 缩放插值算法可调，默认 bilinear。
+            // 2026-12-16 现场：lanczos 在 2560×1600→1446×904、120fps 下把 GPU 缩放管线打满，
+            // 解码器积压冲到 124 帧（上限 15）→ 每 3 秒跳一次关键帧 → 显示掉到 47fps。
+            // 换 bilinear 后同样的负载下不再积压；要画质再用 LR_GPU_INTERP=lanczos 做 A/B。
+            string interp = Environment.GetEnvironmentVariable("LR_GPU_INTERP") is { Length: > 0 } ip ? ip : "bilinear";
+            sb.Append($"-vf scale_cuda={_outWidth}:{_outHeight}:interp_algo={interp},hwdownload,format={hwChroma} ");
+        }
         else if (needScale) sb.Append($"-vf scale={_outWidth}:{_outHeight}:flags={cpuFlags} ");
         // 裸 H.264 管道没有时间戳，ffmpeg 会按 25fps 猜并丢帧（高刷下丢 90%），必须原样输出
         sb.Append("-fps_mode passthrough -f rawvideo -pix_fmt bgra pipe:1");
@@ -173,6 +181,11 @@ public sealed class H264Decoder : IDisposable
             _proc = Process.Start(psi);
             if (_proc == null) return false;
             _pid = _proc.Id;
+
+            // 与被控端编码 ffmpeg 同口径：高压争抢时压最坏情况调度延迟，不改吞吐。
+            // 个别受限环境不允许改子进程优先级，失败只记降级日志，不阻断出帧。
+            try { _proc.PriorityClass = ProcessPriorityClass.High; }
+            catch (Exception ex) { Log.Warn($"设置解码 ffmpeg 进程优先级失败（不影响解码）：{ex.Message}"); }
 
             _stdin = _proc.StandardInput.BaseStream;
             _proc.StandardInput.AutoFlush = true;
@@ -238,6 +251,7 @@ public sealed class H264Decoder : IDisposable
             {
                 IsBackground = true,
                 Name = "h264-decode",
+                Priority = ThreadPriority.AboveNormal,
             };
             _thread.Start();
 
@@ -245,6 +259,7 @@ public sealed class H264Decoder : IDisposable
             {
                 IsBackground = true,
                 Name = "h264-feed",
+                Priority = ThreadPriority.AboveNormal,
             };
             _writeThread.Start();
 
@@ -255,6 +270,7 @@ public sealed class H264Decoder : IDisposable
             {
                 IsBackground = true,
                 Name = "h264-monitor",
+                Priority = ThreadPriority.AboveNormal,
             };
             _monitorThread.Start();
 
@@ -507,8 +523,14 @@ public sealed class H264Decoder : IDisposable
             Monitor.PulseAll(_sendLock);
         }
 
-        try { _stdin?.Close(); } catch { /* 忽略 */ }
-
+        // ⚠ 顺序不能反：**先杀进程，再关 stdin**。
+        // 2026-12-16 死锁现场（dotnet-stack 实测栈）：
+        //   UI 线程 ApplyVideoSize → Start → Stop → Dispose → Stream.Close → WriteFile 永久阻塞
+        // 原因：ffmpeg 自己卡住不读 stdin 时，Close 里的 Flush 会往满管道里写，同步管道写没有超时，
+        // 于是 Dispose 永不返回；而 Dispose 是在 `_gate` 里调的 → 收包线程卡在 Feed、整个画面归零。
+        // 先 Kill 会把管道另一端砸掉，后续 Flush/Close 立刻拿到 broken pipe 并抛异常（下面已吞掉）。
+        var stdin = _stdin;
+        _stdin = null;              // 先摘掉引用：WriteLoop 拿到 null 就直接退出，不会再去写这条死管道
         try
         {
             if (_proc is { HasExited: false }) _proc.Kill(true);
@@ -517,6 +539,23 @@ public sealed class H264Decoder : IDisposable
         {
             // 忽略
         }
+
+        try { stdin?.Dispose(); } catch { /* broken pipe，正常 */ }
+
+        // 必须等旧进程真的退出、管道真正关闭，才允许上层开新 pipe。
+        // 2026-12-16 现场：旧 ffmpeg 没退干净就开了新 pipe，直接报
+        // `Output file does not contain any stream` / `Error opening output file pipe:1` / `Invalid argument`，
+        // 新解码器一帧不出，看门狗再重建，和被控端重建互相点火。
+        try
+        {
+            if (_proc != null && !_proc.WaitForExit(2000))
+            {
+                LanRemote.Shared.Log.Warn("[解码] 旧 ffmpeg 2 秒内未退出，强制等待后再放行新 pipe");
+                try { _proc.Kill(true); } catch { /* 忽略 */ }
+                _proc.WaitForExit(1000);
+            }
+        }
+        catch { /* 已退出 */ }
 
         try { _proc?.Dispose(); } catch { /* 忽略 */ }
         _proc = null;

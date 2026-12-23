@@ -211,13 +211,11 @@ public sealed class BeaconService : IDisposable
 
     private AgentCapabilities Capabilities()
     {
-        var caps = AgentCapabilities.FileTransfer | AgentCapabilities.Gamepad | AgentCapabilities.OutputScaling
-                   | AgentCapabilities.SelfDrawnCursor | AgentCapabilities.SelfUpdate
+        var caps = AgentCapabilities.Gamepad | AgentCapabilities.OutputScaling
+                   | AgentCapabilities.SelfDrawnCursor
                    | AgentCapabilities.NormalizedMouse;
-        if (_options.AllowMonitorPower) caps |= AgentCapabilities.MonitorPower;
-        if (_options.AllowMute) caps |= AgentCapabilities.AudioMute;
-        if (_options.AllowRemoteQuit) caps |= AgentCapabilities.RemoteQuit;
-        return caps;
+        // 能力位与握手共用同一份能力闸门，避免"发现广播说支持、连上握手又不支持"。
+        return _options.ToCapabilityPolicy().Apply(caps);
     }
 
     public string ScreenLabel => _screenLabel;

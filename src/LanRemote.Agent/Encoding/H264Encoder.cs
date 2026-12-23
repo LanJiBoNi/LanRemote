@@ -44,6 +44,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     private int _gdiY;
     private int _outWidth;
     private int _outHeight;
+    private bool _nv12Input;
     private long _lastStartTicks;
     private readonly StringBuilder _stderrTail = new();
 
@@ -325,7 +326,17 @@ public sealed unsafe class H264Encoder : IVideoEncoder
     /// </summary>
     public static Action? PrepareDesktop;
 
+    /// <summary>rawvideo 管道输入格式是否为 NV12（WGC GPU 转色后只回读 1.5B/像素，替代 BGRA 4B/像素）。</summary>
+    public bool InputNv12 { get; set; }
+
     public void Start(int width, int height, int fps, int bitrateKbps, Action<EncodedPacket> onPacket)
+    {
+        InputNv12 = false;
+        StartWithOutput(width, height, fps, bitrateKbps, onPacket, 0, 0);
+    }
+
+    public void StartWithOutput(int width, int height, int fps, int bitrateKbps, Action<EncodedPacket> onPacket,
+        int outWidth, int outHeight)
     {
         lock (_gate)
         {
@@ -336,6 +347,9 @@ public sealed unsafe class H264Encoder : IVideoEncoder
             _fps = Math.Clamp(fps, 5, 240);
             _bitrateKbps = Math.Clamp(bitrateKbps, 500, 200_000);
             _onPacket = onPacket;
+            _outWidth = outWidth > 0 && outWidth != width ? outWidth & ~1 : 0;
+            _outHeight = _outWidth > 0 && outHeight > 0 ? outHeight & ~1 : 0;
+            _nv12Input = InputNv12;
             StartProcessLocked();
         }
     }
@@ -824,6 +838,25 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
         // ── ③ 兜底：4:2:0（GUI/CPU 都可能顶不住真彩时的唯一诚实选择） ──
         _effFps = CapFps(_fps, ddagrab ? BudgetCpuNv12 : BudgetGdiNv12);
+
+        // 进程内抓屏（WGC 不可用时的 DXGI 复制 + GPU 转 NV12）走裸流管道时，帧率上限必须按
+        // "每帧字节数"算，而不是按像素/秒：这条路的成本是显存→内存复制 + 写 stdin，与字节数成正比。
+        // 旧口径用 600MP/s 的 GdiNv12 预算，4K 算出 72fps，但实测只能产 38~50fps，
+        // 结果就是被控端 S2 编码延迟从 100ms 线性涨到 700ms（积压），客户端看到"每几秒卡一次"。
+        if (!ddagrab && !_gdi)
+        {
+            int byBytes = PixelBudget.SustainableByBytes(_width, _height, _effFps, PixelBudget.PipeNv12MBps);
+            if (byBytes < _effFps)
+            {
+                long perFrame = (long)_width * _height * 3 / 2;
+                string line = $"[帧率] {_width}×{_height} 走裸流管道（每帧 {perFrame / 1024 / 1024.0:F1}MB，"
+                              + $"目标 {_effFps}fps = {perFrame * (long)_effFps / 1024.0 / 1024.0:F0}MB/s 超出管道实测上限 "
+                              + $"{PixelBudget.PipeNv12MBps:F0}MB/s）→ 按 {byBytes}fps 起流";
+                Log.Warn(line);
+                SessionDiag.Current?.Cut(line);
+                _effFps = byBytes;
+            }
+        }
         if (TryStartCandidates(trueColor: false, gpuScale: false))
         {
             _effectiveTrueColor = false;
@@ -947,7 +980,10 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 }
                 else
                 {
-                    Log.Ok($"{family}{color} 编码器已启动：{encoder} @ {_width}x{_height} {_effFps}fps {_bitrateKbps}kbps pid={ProcessId}");
+                    Log.Ok($"{family}{color} 编码器已启动：{encoder} @ {_width}x{_height} {_effFps}fps {_bitrateKbps}kbps pid={ProcessId}"
+                           + (encoder.Equals("h264_nvenc", StringComparison.OrdinalIgnoreCase)
+                               ? $" · preset={H264PresetFor(_width, _height)}（4K 及以上 h264 用 p5，实测比 p1 快 2~2.5 倍）"
+                               : string.Empty));
                 }
                 return true;
             }
@@ -969,11 +1005,18 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         encoder.Equals("h264_nvenc", StringComparison.OrdinalIgnoreCase)
         || encoder.Equals("hevc_nvenc", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// 这个尺寸下 h264_nvenc 会用的 preset（写进日志，便于"4K 是不是被推到慢档"一眼自证）。
+    /// 4K 及以上 h264 用 p5（实测比 p1 快 2~2.5 倍），其它尺寸仍用 p1（低时延）。
+    /// </summary>
+    public static string H264PresetFor(int width, int height) =>
+        (long)width * height >= 7_000_000 ? "p5" : "p1";
+
     private bool TryStartProcess(string encoder, bool trueColor, bool gpuScale, out string error)
     {
         error = string.Empty;
         var args = BuildArguments(encoder, Hevc, trueColor, _width, _height, _effFps, _bitrateKbps, _grabOutputIndex, _outWidth, _outHeight,
-            _gdi, _gdiX, _gdiY, FastGopActive, gpuScale);
+            _gdi, _gdiX, _gdiY, FastGopActive, gpuScale, _nv12Input);
 
         var psi = new ProcessStartInfo(_ffmpegPath, args)
         {
@@ -1202,7 +1245,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
 
     private static string BuildArguments(string encoder, bool hevc, bool trueColor, int width, int height, int fps, int kbps,
         int grabIndex = -1, int outWidth = 0, int outHeight = 0, bool gdi = false, int gdiX = 0, int gdiY = 0,
-        bool fastGop = false, bool gpuScale = false)
+        bool fastGop = false, bool gpuScale = false, bool nv12Input = false)
     {
         // 常规 GOP：auto（默认）= 不超过 1 秒、不超过 60 帧（60fps→60、50→50、30→30、
         // 90 夹到 60）；legacy = 改动前的 fps 帧（1 秒一个 IDR），一条 LANREMOTE_GOP_MODE
@@ -1227,10 +1270,16 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         // P 帧压糊。放宽到 1/3 秒（kbps/3）：仍是亚秒级短缓冲，配合 -delay 0 / -rc-lookahead 0 /
         // -zerolatency 1，编码器不攒帧，端到端延迟增量在 10ms 量级以内；代价是码控平滑空间略大。
         int bufsize = Math.Max(96, kbps / 3);
-        // maxrate 原来与 -b:v 持平，等于禁止任何瞬时超发，IDR 帧与快速运动段只能压量化。
-        // 提到 1.5× 目标码率：峰值允许短时冲到 1.5 倍；平均码率仍由 VBR+CQ 决定，静态桌面不会
-        // 显著涨带宽。代价是窄带/WiFi 下瞬峰更大（与 IDR 簇发叠加时更挤），1.5× 是保守倍数。
-        int maxrate = kbps * 3 / 2;
+        // maxrate：**它就是这条路真正的码率天花板**，不是"允许偶尔超一点"的软限制。
+        // 2026-12-18 实测（2560×1600@60 满屏噪声，hevc_nvenc -rc vbr -cq 24）：
+        //   maxrate 1.5×(29490k) → 实测 30895 kbps（还能顶过 maxrate）
+        //   maxrate 1.1×(21626k) → 实测 23062 kbps；再改 bufsize、再把 cq 提到 28 都是同一个数
+        // 也就是说 vbr+cq 下码率完全由 maxrate 定，cq/bufsize 只在 cap 以下起作用。
+        // 原来给 1.5× 的后果：60fps 档（目标 19660）实测冲到 28298 kbps，
+        // 反而比 120fps 档（目标 22609）还高——"帧率越低码率越高"的倒挂就是这么来的，
+        // 顺带把客户端解码管道顶到积压。改成 1.1×：60 档上限 21.6M、120 档上限 24.9M，
+        // 单调关系恢复，额定画质由 cq 兜住（静止画面照样只花几百 kbps）。
+        int maxrate = kbps * 11 / 10;
         bool scaled = outWidth > 0 && outHeight > 0;
         // 4:4:4 时色度全采样；硬件编码器的 GPU 直通路径只吃 4:2:0，所以真彩一律走下载+滤镜
         string pixFmt = trueColor ? (hevc ? "yuv444p" : "yuv444p") : "nv12";
@@ -1265,7 +1314,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         }
         else
         {
-            sb.Append($"-f rawvideo -pix_fmt bgra -s {width}x{height} -r {fps} -i pipe:0 ");
+            sb.Append($"-f rawvideo -pix_fmt {(nv12Input ? "nv12" : "bgra")} -s {width}x{height} -r {fps} -i pipe:0 ");
         }
 
         sb.Append("-an ");
@@ -1301,9 +1350,18 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         else
         {
             string pace = paceToFps ? $"fps={fps}," : string.Empty;
-            sb.Append(scaled
-                ? $"-vf {pace}scale={outWidth}:{outHeight}:flags=bicubic,format={swPixFmt} "
-                : $"-vf {pace}format={swPixFmt} ");
+            if (nv12Input && !scaled && string.IsNullOrEmpty(pace))
+            {
+                // NV12 rawvideo 直送 NVENC（已由 WGC 计算着色器在 GPU 转色），不挂任何滤镜。
+            }
+            else if (scaled)
+            {
+                sb.Append($"-vf {pace}scale={outWidth}:{outHeight}:flags=bicubic,format={(nv12Input ? "nv12" : swPixFmt)} ");
+            }
+            else
+            {
+                sb.Append($"-vf {pace}format={(nv12Input ? "nv12" : swPixFmt)} ");
+            }
         }
 
         switch (encoder)
@@ -1314,7 +1372,16 @@ public sealed unsafe class H264Encoder : IVideoEncoder
                 // p1 保时延（p4 同类画面会多 10+ ms）；清晰度靠 cq 与空间自适应量化顶住细笔画
                 // cq 19 与 hevc 的 cq 20 同源问题：cq 模式下 -b:v/-maxrate 不生效，码率只认 cq。
                 // 提到 23 与 hevc 的 24 对齐（H.264 同码率画质低于 HEVC，故档位差 1），aq 同样降到 4。
-                sb.Append($"-c:v h264_nvenc -preset p1 -tune ll -rc vbr -multipass {multipass} -cq 23 -spatial_aq {aqSpatial} -aq-strength {aqStrength} ");
+                //
+                // 按分辨率换 preset（2026-12-18 实测，RTX 5070，3840×2160，同一时段 GPU 被占 99%）：
+                //   4K h264_nvenc p1 = 39/41/85 fps（25.6/24.4/11.8ms 单帧）
+                //   4K h264_nvenc p5 = 105 fps（9.5ms）
+                //   4K hevc_nvenc p1 = 48~164 fps（受 GPU 占用影响大）
+                // 也就是 4K 下 h264 的 p1 是"慢档"、p5 反而快 2~2.5 倍；1440p 两档都很快（226fps），
+                // 低延迟的 p1 继续用。这条只按像素数切换，不改变其它尺寸的行为。
+                bool bigFrame = (long)width * height >= 7_000_000;   // ≈4K 及以上
+                string h264Preset = H264PresetFor(width, height);
+                sb.Append($"-c:v h264_nvenc -preset {h264Preset} -tune ll -rc vbr -multipass {multipass} -cq 23 -spatial_aq {aqSpatial} -aq-strength {aqStrength} ");
                 sb.Append($"-b:v {kbps}k -maxrate {maxrate}k -bufsize {bufsize}k ");
                 sb.Append($"-g {gop} -bf 0 -delay 0 -forced-idr 1 -profile:v {(trueColor ? "high444p" : "high")} ");
                 // rc-lookahead=0：NVENC 默认会往前看几帧再决定码率，等于先把画面扣在显存里
@@ -1533,7 +1600,7 @@ public sealed unsafe class H264Encoder : IVideoEncoder
         var stdin = _stdin;
         if (stdin == null || !_running) return;
 
-        int length = stride * height;
+        int length = _nv12Input ? width * height * 3 / 2 : stride * height;
         var span = new ReadOnlySpan<byte>((void*)bits, length);
 
         try

@@ -91,7 +91,10 @@ public sealed class FileHelper
                     string reason = FileXfer.ParseRejectReason(payload);
                     lock (_lock)
                     {
+                        if (_accept.TryGetValue(id, out var acc)) acc.TrySetResult(false);
                         if (_done.TryGetValue(id, out var tcs)) tcs.TrySetResult((false, reason));
+                        // 下载拒绝也要唤醒 offerTcs：否则等待方会一直挂到超时，而不是立即拿到拒绝原因。
+                        if (_offer.TryGetValue(id, out var offer)) offer.TrySetException(new InvalidOperationException(reason));
                     }
                     break;
                 }
@@ -142,10 +145,20 @@ public sealed class FileHelper
 
         _client.SendFile(FileXfer.Offer(id, FileDirection.Upload, name, bytes.Length));
 
-        if (!acceptTcs.Task.Wait(5000))
+        // 被控端接入后要先做自检（点亮物理屏 + 虚拟屏接拓扑 + 起流），这段在主循环里跑，
+        // 期间处理不到文件 Offer。2026-12-18 真机：虚拟屏接拓扑四种提交形态全被 rc=87 拒绝、
+        // 每轮 ~3 秒还会重试第二轮，冷启动能占到 30 秒以上，25 秒窗口会把"慢但正常"判成未接受。
+        if (!acceptTcs.Task.Wait(120000))
         {
             Cleanup(id);
             return (false, "被控端未接受上传");
+        }
+        if (!acceptTcs.Task.Result)
+        {
+            doneTcs.Task.Wait(500);
+            string why = doneTcs.Task.IsCompleted ? doneTcs.Task.Result.Item2 : "被控端拒绝";
+            Cleanup(id);
+            return (false, $"被控端拒绝上传：{why}");
         }
 
         for (int offset = 0; offset < bytes.Length; offset += FileXfer.ChunkSize)
@@ -182,7 +195,26 @@ public sealed class FileHelper
 
         _client.SendFile(FileXfer.Offer(id, FileDirection.Download, remotePath, 0));
 
-        if (!offerTcs.Task.Wait(6000))
+        // 被控端握手后主循环要先跑去自检/起流（真机 30 秒以上），这段里它读不到文件 Offer；
+        // 原来写死 6 秒，会把"慢启动"直接判成"没有回应文件信息"。
+        bool offerReady;
+        try
+        {
+            offerReady = offerTcs.Task.Wait(Math.Max(6000, timeoutMs));
+        }
+        catch (AggregateException)
+        {
+            // Reject 走异常通道唤醒：Wait 会抛聚合异常，落到 IsFaulted 分支取拒绝原因。
+            offerReady = false;
+        }
+
+        if (offerTcs.Task.IsFaulted)
+        {
+            Cleanup(id);
+            return (false, offerTcs.Task.Exception?.InnerException?.Message ?? "被控端拒绝", Array.Empty<byte>(), string.Empty);
+        }
+
+        if (!offerReady)
         {
             Cleanup(id);
             return (false, "被控端没有回应文件信息", Array.Empty<byte>(), string.Empty);

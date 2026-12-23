@@ -63,7 +63,7 @@ Write-Step "编译解决方案（$Configuration）"
 if ($LASTEXITCODE -ne 0) { throw "编译失败" }
 
 $agentExe = Join-Path $root "src\LanRemote.Agent\bin\$Configuration\net8.0-windows\LanRemote.Agent.exe"
-$clientExe = Join-Path $root "src\LanRemote.Client\bin\$Configuration\net8.0-windows\LanRemote.exe"
+$clientExe = Join-Path $root "src\LanRemote.Host\bin\$Configuration\net8.0-windows\LanRemote.exe"
 
 Write-Host ""
 Write-Host "被控端：$agentExe" -ForegroundColor Green
@@ -86,7 +86,7 @@ if ($Publish) {
 
     $targets = @(
         @{ Name = 'Agent';  Project = 'src\LanRemote.Agent\LanRemote.Agent.csproj' },
-        @{ Name = 'Client'; Project = 'src\LanRemote.Client\LanRemote.Client.csproj' }
+        @{ Name = 'Client'; Project = 'src\LanRemote.Host\LanRemote.Host.csproj' }
     )
 
     foreach ($target in $targets) {

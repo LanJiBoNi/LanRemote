@@ -161,7 +161,7 @@ public static class SpsSize
             r.ReadBit();                // tier_flag
             r.ReadBits(5);              // profile_idc
             r.ReadBits(32);             // profile_compatibility_flags
-            r.ReadBits(44);             // constraint flags + reserved
+            r.ReadBits(48);             // constraint flags（48 位，旧实现少读 4 位会整体错位）
             r.ReadBits(8);              // level_idc
 
             // 多子层码流结构复杂，不在这里硬解析：交给 DisplayInfo 尺寸兜底
@@ -171,9 +171,27 @@ public static class SpsSize
             uint chromaFormat = r.ReadUe();
             if (chromaFormat == 3) r.ReadBit();
 
-            uint width = r.ReadUe();
-            uint height = r.ReadUe();
-            return width > 0 && height > 0 ? ((int)width, (int)height) : null;
+            uint codedWidth = r.ReadUe();
+            uint codedHeight = r.ReadUe();
+            int width = (int)codedWidth;
+            int height = (int)codedHeight;
+
+            // HEVC 允许按编码对齐把宽高向上补齐（如 1360×768 编成 1376×768），
+            // 真实显示尺寸必须再减去 conformance window 的裁剪偏移。
+            // 旧实现漏读这一段，把 1360 误判成 1376，解码按 1376 行宽读 1360 的裸帧直接斜纹。
+            if (r.ReadBit() == 1)
+            {
+                uint left = r.ReadUe();
+                uint right = r.ReadUe();
+                uint top = r.ReadUe();
+                uint bottom = r.ReadUe();
+                uint subWidth = chromaFormat is 1 or 2 ? 2u : 1u;
+                uint subHeight = chromaFormat == 1 ? 2u : 1u;
+                width -= (int)((left + right) * subWidth);
+                height -= (int)((top + bottom) * subHeight);
+            }
+
+            return width > 0 && height > 0 ? (width, height) : null;
         }
         catch
         {

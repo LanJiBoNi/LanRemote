@@ -90,6 +90,8 @@ internal static class Program
 
     private static int Main(string[] args)
     {
+        // 输出统一 UTF8：启动器按 UTF8 重定向读日志，避免中文 Windows 代码页导致判定文案乱码。
+        Console.OutputEncoding = Encoding.UTF8;
         try
         {
             return Run(args);

@@ -281,12 +281,13 @@ public sealed class ClientSession : IDisposable
             HandshakeCompleted?.Invoke(ack);
             HandshakeCompletedOnce = true;
 
-            _recvThread = new Thread(ReceiveLoop) { IsBackground = true, Name = "recv" };
+            _recvThread = new Thread(ReceiveLoop) { IsBackground = true, Name = "recv", Priority = ThreadPriority.AboveNormal };
             _recvThread.Start();
 
-            _videoThread = new Thread(VideoPump) { IsBackground = true, Name = "video-pump" };
+            _videoThread = new Thread(VideoPump) { IsBackground = true, Name = "video-pump", Priority = ThreadPriority.AboveNormal };
             _videoThread.Start();
 
+            // 心跳低负载，保持 Normal，不与收包/解码热路径争调度。
             _pingThread = new Thread(PingLoop) { IsBackground = true, Name = "ping" };
             _pingThread.Start();
 
@@ -835,9 +836,17 @@ public sealed class ClientSession : IDisposable
     /// follow 只表示"控制端选的是哪一档"（0 跟随被控端 / 1 跟随当前显示屏 / 2 其他分辨率），
     /// 供被控端把两条跟随路径的判定分开记日志。
     /// </summary>
-    public void SendDisplayMode(int width, int height, byte follow = 0)
+    public void SendDisplayMode(int width, int height, byte follow = 0, bool forceVirtual = false, int fps = 0)
     {
-        var message = new DisplayModeMessage { Width = width, Height = height, Follow = follow };
+        var message = new DisplayModeMessage
+        {
+            Width = width,
+            Height = height,
+            Follow = follow,
+            // 面板 Hz 做不到的帧率：要求被控端按同一分辨率 + 所选帧率建虚拟屏，而不是压回面板 Hz
+            ForceVirtual = (byte)(forceVirtual ? 1 : 0),
+            Fps = (byte)Math.Clamp(fps, 0, 240),
+        };
         _conn?.TryWrite(MessageType.SetDisplayMode, message.Serialize());
     }
 

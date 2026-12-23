@@ -40,6 +40,74 @@ public static class AudioControl
     {
         int Activate(ref Guid iid, uint clsCtx, IntPtr activationParams,
             [MarshalAs(UnmanagedType.IUnknown)] out object instance);
+        int OpenPropertyStore(uint stgmAccess, out IntPtr properties);
+        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    }
+
+    /// <summary>IAudioEndpointVolume 的默认端点唯一标识，用来发现"默认播放设备被切换"。</summary>
+    public static bool TryGetDefaultEndpointId(out string endpointId)
+    {
+        endpointId = string.Empty;
+        object? enumeratorObject = null;
+        IMMDevice? device = null;
+        try
+        {
+            var type = Type.GetTypeFromCLSID(CLSID_MMDeviceEnumerator);
+            if (type == null) return false;
+            enumeratorObject = Activator.CreateInstance(type);
+            var enumerator = (IMMDeviceEnumerator)enumeratorObject!;
+            if (enumerator.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eMultimedia, out device) != 0 || device == null)
+                return false;
+            if (device.GetId(out string? id) != 0 || string.IsNullOrEmpty(id)) return false;
+            endpointId = id;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (device != null && Marshal.IsComObject(device)) Marshal.ReleaseComObject(device);
+            if (enumeratorObject != null && Marshal.IsComObject(enumeratorObject)) Marshal.ReleaseComObject(enumeratorObject);
+        }
+    }
+
+    [ComImport]
+    [Guid("657804FA-D6AD-4496-8A60-352752AF4F89")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IAudioEndpointVolumeCallback
+    {
+        void OnNotify(IntPtr notifyData);
+    }
+
+    /// <summary>传给 COM 的回调对象：CoreAudio 在端点静音/音量/设备变化时立即回调 OnNotify。</summary>
+    [ComVisible(true)]
+    [ClassInterface(ClassInterfaceType.None)]
+    public sealed class EndpointVolumeCallback : IAudioEndpointVolumeCallback
+    {
+        private readonly Action<bool, float> _handler;
+
+        public EndpointVolumeCallback(Action<bool, float> handler)
+        {
+            _handler = handler;
+        }
+
+        public void OnNotify(IntPtr notifyData)
+        {
+            if (notifyData == IntPtr.Zero) return;
+            try
+            {
+                // AUDIO_VOLUME_NOTIFICATION_DATA：GUID(16) 后是 BOOL bMuted（4 字节）、float fMasterVolume（4 字节）
+                bool muted = Marshal.ReadInt32(notifyData, 16) != 0;
+                float volume = BitConverter.Int32BitsToSingle(Marshal.ReadInt32(notifyData, 20));
+                _handler(muted, volume);
+            }
+            catch
+            {
+                // 回调异常绝不能传回音频引擎
+            }
+        }
     }
 
     [ComImport]
@@ -47,8 +115,10 @@ public static class AudioControl
     [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IAudioEndpointVolume
     {
-        int RegisterControlChangeNotify(IntPtr notify);
-        int UnregisterControlChangeNotify(IntPtr notify);
+        int RegisterControlChangeNotify(
+            [MarshalAs(UnmanagedType.Interface)] IAudioEndpointVolumeCallback notify);
+        int UnregisterControlChangeNotify(
+            [MarshalAs(UnmanagedType.Interface)] IAudioEndpointVolumeCallback notify);
         int GetChannelCount(out uint count);
         int SetMasterVolumeLevel(float level, ref Guid context);
         int SetMasterVolumeLevelScalar(float level, ref Guid context);
@@ -62,9 +132,130 @@ public static class AudioControl
         int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
     }
 
+    /// <summary>
+    /// 绑住一次默认播放端点的音量会话：RegisterControlChangeNotify 事件回调 + 直接读写静音/主音量。
+    /// 静音锁靠它在"音量键取消静音"的同一瞬间把静音和主音量压回 0，不再等 25ms 轮询，
+    /// 避免音量开到很大时漏出一小段声音。
+    /// </summary>
+    public sealed class EndpointVolumeSession : IDisposable
+    {
+        private IAudioEndpointVolume? _volume;
+        private EndpointVolumeCallback? _callback;
+        private bool _registered;
+
+        public string EndpointId { get; private set; } = string.Empty;
+        public bool IsOpen => _volume != null;
+
+        public bool Open(Action<bool, float>? onChanged, out string error)
+        {
+            error = string.Empty;
+            try
+            {
+                var volume = OpenEndpoint(out error, out string endpointId);
+                if (volume == null) return false;
+                EndpointId = endpointId;
+
+                if (onChanged != null)
+                {
+                    var callback = new EndpointVolumeCallback(onChanged);
+                    int hr = volume.RegisterControlChangeNotify(callback);
+                    if (hr == 0)
+                    {
+                        _callback = callback;
+                        _registered = true;
+                    }
+                    else
+                    {
+                        error = $"RegisterControlChangeNotify 返回 0x{hr:X8}";
+                        // 事件回调注册失败不致命：调用方仍可用短间隔轮询兜底
+                    }
+                }
+
+                _volume = volume;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                Dispose();
+                return false;
+            }
+        }
+
+        public bool GetState(out bool muted, out float volumeScalar)
+        {
+            muted = false;
+            volumeScalar = 1f;
+            var volume = _volume;
+            if (volume == null) return false;
+            try
+            {
+                if (volume.GetMute(out muted) != 0) return false;
+                if (volume.GetMasterVolumeLevelScalar(out volumeScalar) != 0) return false;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public bool SetMute(bool mute)
+        {
+            var volume = _volume;
+            if (volume == null) return false;
+            try
+            {
+                var ctx = Guid.Empty;
+                return volume.SetMute(mute, ref ctx) == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public bool SetVolumeScalar(float scalar)
+        {
+            var volume = _volume;
+            if (volume == null) return false;
+            try
+            {
+                var ctx = Guid.Empty;
+                return volume.SetMasterVolumeLevelScalar(Math.Clamp(scalar, 0f, 1f), ref ctx) == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public void Dispose()
+        {
+            var volume = _volume;
+            _volume = null;
+            if (volume != null)
+            {
+                if (_registered && _callback != null)
+                {
+                    try { volume.UnregisterControlChangeNotify(_callback); } catch { }
+                }
+
+                try { Marshal.ReleaseComObject(volume); } catch { }
+            }
+
+            _registered = false;
+            _callback = null;
+        }
+    }
+
     private static IAudioEndpointVolume? OpenEndpoint(out string error)
+        => OpenEndpoint(out error, out _);
+
+    private static IAudioEndpointVolume? OpenEndpoint(out string error, out string endpointId)
     {
         error = string.Empty;
+        endpointId = string.Empty;
         object? enumeratorObject = null;
         IMMDevice? device = null;
 
@@ -95,6 +286,7 @@ public static class AudioControl
                 return null;
             }
 
+            if (device.GetId(out string? id) == 0 && !string.IsNullOrEmpty(id)) endpointId = id;
             return volume;
         }
         catch (Exception ex)

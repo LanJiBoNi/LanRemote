@@ -201,6 +201,10 @@ public sealed class FramedConnection : IDisposable
     private readonly AesCtr? _dec;
     private readonly bool _leaveOpen;
     private readonly object _writeLock = new();
+
+    // 正在排队/正在进行的可靠写条数（文件分片、控制回执、输入）。
+    // 排空线程据此给可靠通道让路：lock 不保证公平，视频帧空转重取锁会把文件通道压到几百 KB/s。
+    private int _reliablePending;
     private long _sendSeq;
     private long _recvSeq;
     private long _bytesSent;
@@ -346,28 +350,40 @@ public sealed class FramedConnection : IDisposable
     {
         if (_disposed) return false;
 
-        // 视频帧、心跳、统计来自不同线程，必须串行化，否则会出现交错的半包；
-        // AesCtr 内部复用计数 / 密钥流缓冲，加密也必须在这把锁内完成。
-        lock (_writeLock)
+        // 可靠通道排队标记：排空线程据此给可靠写让路（见 StreamDrainLoop 里的让路循环）。
+        // 现场依据（2026-12-18 MENGYAN）：推 92MB 单文件包时，文件分片每片都要抢 _writeLock，
+        // 而排空线程是"写一帧→立刻重取锁"的空转，lock 不保证公平，文件通道被压到 ~200KB/s，
+        // 300 秒都传不完（表现为"上传超时"）。先计数、进锁、出锁清零。
+        Interlocked.Increment(ref _reliablePending);
+        try
         {
-            if (_disposed) return false;
-            byte[]? buf = null;
-            try
+            // 视频帧、心跳、统计来自不同线程，必须串行化，否则会出现交错的半包；
+            // AesCtr 内部复用计数 / 密钥流缓冲，加密也必须在这把锁内完成。
+            lock (_writeLock)
             {
-                buf = BuildEncryptedFrameLocked(type, payload, out int total);
-                WriteToStream(buf, total);
-                Interlocked.Add(ref _bytesSent, total);
-                return true;
+                if (_disposed) return false;
+                byte[]? buf = null;
+                try
+                {
+                    buf = BuildEncryptedFrameLocked(type, payload, out int total);
+                    WriteToStream(buf, total);
+                    Interlocked.Add(ref _bytesSent, total);
+                    return true;
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException or System.Net.Sockets.SocketException)
+                {
+                    return false;
+                }
+                finally
+                {
+                    // BuildEncryptedFrameLocked 在加密抛异常时已自行归还池缓冲，这里只在成功借到时还。
+                    if (buf != null) ArrayPool<byte>.Shared.Return(buf);
+                }
             }
-            catch (Exception ex) when (ex is IOException or ObjectDisposedException or System.Net.Sockets.SocketException)
-            {
-                return false;
-            }
-            finally
-            {
-                // BuildEncryptedFrameLocked 在加密抛异常时已自行归还池缓冲，这里只在成功借到时还。
-                if (buf != null) ArrayPool<byte>.Shared.Return(buf);
-            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _reliablePending);
         }
     }
 
@@ -388,26 +404,13 @@ public sealed class FramedConnection : IDisposable
             return false;
         }
 
-        byte[]? buf = null;
-        int total;
-        lock (_writeLock)   // 串行化加密（_enc 内部缓冲非线程安全），但不在此等 socket
-        {
-            if (_disposed || _streamBroken)
-            {
-                Interlocked.Increment(ref _droppedRejected);
-                return false;
-            }
-            try
-            {
-                buf = BuildEncryptedFrameLocked(type, payload, out total);
-            }
-            catch
-            {
-                // 加密异常：缓冲已在 Build 内归还，本条计入拒绝，不外抛顶住调用方。
-                Interlocked.Increment(ref _droppedRejected);
-                return false;
-            }
-        }
+        // 流队列只存明文载荷；分帧与加密必须推迟到排空线程真正写出时、
+        // 在 _writeLock 内完成。否则会出现：视频线程先拿到序号 N 但因排队未写出，
+        // 可靠通道的控制回执拿到 N+1 立刻写出 → 对端按接收顺序用 N 解密回执，
+        // 控制回执/输入回执随机变成乱码（表现为 ControlAck 消息体长度不足、
+        // 关键帧请求丢失），并让后续所有帧的序号整体错位。
+        byte[] buf = ArrayPool<byte>.Shared.Rent(Math.Max(1, payload.Length));
+        payload.CopyTo(buf);
 
         lock (_streamLock)
         {
@@ -436,11 +439,11 @@ public sealed class FramedConnection : IDisposable
 
                 var old = _streamQueue[victim];
                 _streamQueue.RemoveAt(victim);
-                ArrayPool<byte>.Shared.Return(old.Buffer);
+                ArrayPool<byte>.Shared.Return(old.Payload);
                 Interlocked.Increment(ref _droppedQueueFull);
             }
 
-            _streamQueue.Add(new StreamItem { Buffer = buf, Length = total, Keyframe = keyframe });
+            _streamQueue.Add(new StreamItem { Type = type, Payload = buf, Length = payload.Length, Keyframe = keyframe });
             Monitor.Pulse(_streamLock);
             return true;
         }
@@ -473,6 +476,21 @@ public sealed class FramedConnection : IDisposable
 
             if (item == null) continue;
 
+            // 可靠通道优先：文件上传/下载的每个分片都要抢同一把 _writeLock，而排空线程是
+            // "写一帧 → 立刻重取锁" 的空转，C# 的 lock 不保证公平，实测（2026-12-18 MENGYAN
+            // 推 92MB 包）文件通道被压到 ~200KB/s，300 秒传不完，还连带把发送通道判死触发自愈重建。
+            // 这里在写帧之前给可靠写让路：有可靠写在排队就睡 1ms，单帧最多让 200ms。
+            // 关键帧（IDR）不让路：画面可以从缺 P 帧恢复，但不能长时间没有 IDR。
+            if (!item.Keyframe && Volatile.Read(ref _reliablePending) > 0)
+            {
+                long yieldStart = Environment.TickCount64;
+                while (Volatile.Read(ref _reliablePending) > 0
+                       && Environment.TickCount64 - yieldStart < 200)
+                {
+                    Thread.Sleep(1);
+                }
+            }
+
             // 诊断钩子放在写锁之外：只节流排空线程，不连带顶住可靠通道。
             // 注意：限速期间共享 TCP 发送缓冲仍可能反压到可靠通道，这是验收钩子的固有副作用，仅供压测。
             TestDrainGate?.Invoke();
@@ -499,7 +517,7 @@ public sealed class FramedConnection : IDisposable
                     }
                 }
 
-                ArrayPool<byte>.Shared.Return(item.Buffer);
+                ArrayPool<byte>.Shared.Return(item.Payload);
                 returned = true;
 
                 if (ok)
@@ -523,7 +541,7 @@ public sealed class FramedConnection : IDisposable
                 Log.Error($"[通道] 排空线程异常（判死通道交给会话重建）：{ex.GetType().Name} {ex.Message}");
                 if (!returned)
                 {
-                    try { ArrayPool<byte>.Shared.Return(item.Buffer); } catch { /* 归还未必成功，不影响判死 */ }
+                    try { ArrayPool<byte>.Shared.Return(item.Payload); } catch { /* 归还未必成功，不影响判死 */ }
                 }
                 EnterBroken();
                 AbandonQueue();
@@ -535,22 +553,31 @@ public sealed class FramedConnection : IDisposable
     private (bool ok, FailureKind kind) WriteItem(StreamItem item)
     {
         int timeoutMs = FrameTimeoutMs(item);
+        byte[]? frame = null;
+        int total = 0;
         try
         {
             if (_stream is System.Net.Sockets.NetworkStream ns)
             {
                 ns.WriteTimeout = timeoutMs;
             }
-            WriteToStream(item.Buffer, item.Length);
-            Interlocked.Add(ref _bytesSent, item.Length);
+            // 序号分配、加密、写出必须在同一把 _writeLock 内连续完成，保证线上顺序==序号顺序。
+            frame = BuildEncryptedFrameLocked(item.Type, item.Payload.AsSpan(0, item.Length), out total);
+            WriteToStream(frame, total);
+            Interlocked.Add(ref _bytesSent, total);
             return (true, FailureKind.None);
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or System.Net.Sockets.SocketException)
         {
             return (false, IsTimeout(ex) ? FailureKind.Timeout : FailureKind.Hard);
         }
+        catch
+        {
+            return (false, FailureKind.Hard);
+        }
         finally
         {
+            if (frame != null) ArrayPool<byte>.Shared.Return(frame);
             if (_stream is System.Net.Sockets.NetworkStream ns2)
             {
                 // NetworkStream.WriteTimeout 只接受 Timeout.Infinite(-1) 或 >0：赋 0 抛
@@ -569,7 +596,7 @@ public sealed class FramedConnection : IDisposable
     private int FrameTimeoutMs(StreamItem item)
     {
         long bps = Math.Max(100_000, Interlocked.Read(ref _estBps));
-        long bySize = (long)Math.Ceiling(item.Length * 1000.0 / bps * 1.5);
+        long bySize = (long)Math.Ceiling((item.Length + ProtocolInfo.HeaderSize) * 1000.0 / bps * 1.5);
         return (int)Math.Clamp(Math.Max(_streamWriteTimeoutMs, bySize), 10, 5000);
     }
 
@@ -642,7 +669,7 @@ public sealed class FramedConnection : IDisposable
         {
             foreach (var q in _streamQueue)
             {
-                ArrayPool<byte>.Shared.Return(q.Buffer);
+                ArrayPool<byte>.Shared.Return(q.Payload);
                 Interlocked.Increment(ref _droppedRejected);
             }
             _streamQueue.Clear();
@@ -725,7 +752,8 @@ public sealed class FramedConnection : IDisposable
 
     private sealed class StreamItem
     {
-        public byte[] Buffer = null!;
+        public MessageType Type;
+        public byte[] Payload = null!;
         public int Length;
         public bool Keyframe;
     }
@@ -793,7 +821,7 @@ public sealed class FramedConnection : IDisposable
 
         lock (_streamLock)
         {
-            foreach (var q in _streamQueue) ArrayPool<byte>.Shared.Return(q.Buffer);
+            foreach (var q in _streamQueue) ArrayPool<byte>.Shared.Return(q.Payload);
             _streamQueue.Clear();
         }
 

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using LanRemote.Agent.Service;
 
 namespace LanRemote.Agent;
 
@@ -122,6 +123,16 @@ public static class SelfUpdater
         if (!options.AllowMonitorPower) args.Add("--no-monitor-power");
         if (!options.AllowMute) args.Add("--no-mute");
         if (!options.AllowRemoteQuit) args.Add("--no-remote-quit");
+        if (!options.AllowInput) args.Add("--no-input");
+        if (!options.AllowFileTransfer) args.Add("--no-file-transfer");
+        if (!options.AllowDisplayMode) args.Add("--no-display-mode");
+        if (!options.AllowSelfUpdate) args.Add("--no-self-update");
+        if (!options.AllowAudio) args.Add("--no-audio");
+        // 2026-12-21 现场：以 --no-elevate 起的实例自更新后按原参数重启，参数表里没有 --no-elevate，
+        // 新实例一启动就去要 UAC —— 没人点就永远不监听端口，脚本的 10 秒看门狗随即"回滚"，
+        // 于是"更新成功"变成"更新又自己退回去了"。当前什么权限就按什么权限重启。
+        if (options.NoElevate || !ServiceInstaller.IsElevated) args.Add("--no-elevate");
+        if (options.AllowPublicSource) args.Add("--allow-public-source");
         if (!options.ClipboardSync) args.Add("--no-clipboard");
         if (!options.Discovery) args.Add("--no-discovery");
 

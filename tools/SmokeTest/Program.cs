@@ -11,6 +11,16 @@ string token = args.Length > 2 ? args[2] : "TEST2345";
 int seconds = args.Length > 3 ? int.Parse(args[3]) : 6;
 int requestFps = args.Length > 4 ? int.Parse(args[4]) : 60;
 
+// 硬规则：LAN 是主控机，严禁把本机当被控端/回环自测。指向本机默认拒绝，确需回环须显式 --allow-local。
+if ((host is "127.0.0.1" or "localhost" or "::1")
+    && Environment.MachineName.Equals("LAN", StringComparison.OrdinalIgnoreCase)
+    && !args.Contains("--allow-local"))
+{
+    Console.WriteLine("[拒绝] 当前主机是 LAN（主控机）：硬规则禁止把本机当被控端/回环自测。");
+    Console.WriteLine("       请把目标指向 MENGYAN；确需本机回环请显式加 --allow-local。");
+    return 2;
+}
+
 var ffmpegPath = FfmpegLocator.Locate(null);
 Console.WriteLine($"ffmpeg: {ffmpegPath ?? "(未找到)"}");
 

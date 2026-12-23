@@ -51,6 +51,46 @@ public sealed class AgentOptions
     /// <summary>是否允许控制端结束被控端进程（远程退出 / 紧急刹车）。</summary>
     public bool AllowRemoteQuit { get; set; } = true;
 
+    /// <summary>是否允许控制端注入鼠标 / 键盘 / 手柄输入（只看远控画面时关掉）。</summary>
+    public bool AllowInput { get; set; } = true;
+
+    /// <summary>是否允许控制端收发文件。</summary>
+    public bool AllowFileTransfer { get; set; } = true;
+
+    /// <summary>是否允许控制端切换被控端显示模式（虚拟屏 / 改分辨率）。</summary>
+    public bool AllowDisplayMode { get; set; } = true;
+
+    /// <summary>是否允许控制端触发被控端自更新。</summary>
+    public bool AllowSelfUpdate { get; set; } = true;
+
+    /// <summary>是否允许回传被控端系统声音（AudioSessionHook / Audio 能力位）。</summary>
+    public bool AllowAudio { get; set; } = true;
+
+    /// <summary>是否允许控制端触发接收目录里的诊断靶子（固定白名单程序，输入判层用）。</summary>
+    public bool AllowLaunchDiagnostic { get; set; } = true;
+
+    /// <summary>是否允许控制端触发自有虚拟屏实例的服务身份完整重插。</summary>
+    public bool AllowReloadVirtualDisplay { get; set; } = true;
+
+    /// <summary>允许公网来源连接（默认拒绝；仅端口映射/特殊网络排障时打开）。</summary>
+    public bool AllowPublicSource { get; set; }
+
+    /// <summary>把启动参数汇总成被控端能力闸门；能力位上报与收包判定都只认这一份。</summary>
+    public CapabilityPolicy ToCapabilityPolicy() => new()
+    {
+        AllowClipboard = ClipboardSync,
+        AllowInput = AllowInput,
+        AllowFileTransfer = AllowFileTransfer,
+        AllowDisplayMode = AllowDisplayMode,
+        AllowMonitorPower = AllowMonitorPower,
+        AllowAudioMute = AllowMute,
+        AllowRemoteQuit = AllowRemoteQuit,
+        AllowSelfUpdate = AllowSelfUpdate,
+        AllowAudio = AllowAudio,
+        AllowLaunchDiagnostic = AllowLaunchDiagnostic,
+        AllowReloadVirtualDisplay = AllowReloadVirtualDisplay,
+    };
+
     /// <summary>接收文件的目录；为空时用"下载\LanRemote"。</summary>
     public string? ReceiveDir { get; set; }
 
@@ -185,6 +225,44 @@ public sealed class AgentOptions
                     options.AllowRemoteQuit = false;
                     break;
 
+                case "--no-input":
+                    options.AllowInput = false;
+                    break;
+
+                case "--view-only":
+                    // 只读观看：对标向日葵 desktop_view / RockDesk --view-only / WatchItAI --permission view。
+                    // 只关输入注入，画面与控制端交互不受影响。
+                    options.AllowInput = false;
+                    break;
+
+                case "--no-file-transfer":
+                    options.AllowFileTransfer = false;
+                    break;
+
+                case "--no-display-mode":
+                    options.AllowDisplayMode = false;
+                    break;
+
+                case "--no-self-update":
+                    options.AllowSelfUpdate = false;
+                    break;
+
+                case "--no-audio":
+                    options.AllowAudio = false;
+                    break;
+
+                case "--no-launch-diagnostic":
+                    options.AllowLaunchDiagnostic = false;
+                    break;
+
+                case "--no-reload-virtual-display":
+                    options.AllowReloadVirtualDisplay = false;
+                    break;
+
+                case "--allow-public-source":
+                    options.AllowPublicSource = true;
+                    break;
+
                 case "--verbose":
                 case "-v":
                     options.Verbose = true;
@@ -262,6 +340,14 @@ public sealed class AgentOptions
                   --no-monitor-power 禁止控制端息屏（关闭显示器）
                   --no-mute          禁止控制端静音
                   --no-remote-quit   禁止控制端结束本进程（防止误操作）
+                  --no-input         禁止控制端注入鼠标/键盘/手柄（只看画面）
+                  --view-only        同 --no-input：仅观看，不可操作
+                  --no-file-transfer 禁止控制端收发文件
+                  --no-display-mode  禁止控制端切换显示模式（虚拟屏/改分辨率）
+                  --no-self-update   禁止控制端触发被控端自更新
+                  --no-audio         禁止回传被控端系统声音
+                  --no-launch-diagnostic 禁止控制端启动诊断靶子（输入判层用）
+                  --allow-public-source 允许公网来源连接（默认仅接受局域网/本机/组网来源，排障时再用）
                   --name <名字>      局域网发现里显示的电脑名（默认用机器名）
                   --no-discovery     不广播"我在线"（控制端就搜不到这台）
 

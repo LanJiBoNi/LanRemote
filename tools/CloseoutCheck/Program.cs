@@ -993,11 +993,61 @@ if (mode == "ready")
 {
     Thread.Sleep(3000);
     var native = ack?.Monitors.Count > 0 ? $"{ack.Monitors[ack.ActiveMonitor].Width}x{ack.Monitors[ack.ActiveMonitor].Height}" : "unknown";
+    // 每块输出的真读数（Hz 上限就靠它，别再靠 registry 快照猜）
+    if (ack is not null)
+    {
+        for (int i = 0; i < ack.Monitors.Count; i++)
+        {
+            var m = ack.Monitors[i];
+            lines.Add($"输出[{i}] {(m.Primary ? "主屏" : "扩展")} {m.Width}x{m.Height} {m.Hz}Hz {m.Name}");
+            Say($"  输出[{i}] {(m.Primary ? "主屏" : "扩展")} {m.Width}x{m.Height} {m.Hz}Hz {m.Name}");
+        }
+    }
+
     lines.Add($"app={ack?.AppVersion} codec={ack?.Codec} fps={ack?.Fps} native={native} 屏数={ack?.Monitors.Count} 断链={disconnectCount}");
     Flush();
     Say($"就绪：app={ack?.AppVersion} 原生={native}");
     session.Dispose();
     return 0;
+}
+
+if (mode == "pull")
+{
+    // 用法：CloseoutCheck pull <host> <port> <token> <远端路径> <本地路径>
+    // 走产品自己的文件通道把被控端日志拉回本地（诊断被控端侧行为用，不改被控端任何东西）。
+    string remotePath = args.Length > 4 ? args[4] : @"E:\Agent\agent.log";
+    string localPath = args.Length > 5 ? args[5] : Path.Combine("artifacts", "pulled-agent.log");
+    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(localPath))!);
+    var fc = new LanRemote.Client.FileClient(p => { session.SendFilePayload(p); return true; },
+        Path.GetDirectoryName(Path.GetFullPath(localPath))!);
+    session.FileXferReceived += fc.Handle;
+    bool done = false;
+    string? err = null;
+    fc.Progress += p =>
+    {
+        if (p.Finished)
+        {
+            done = true;
+            if (p.Failed) err = p.Message;
+        }
+    };
+    Say($"拉取 {remotePath} → {localPath}");
+    fc.Download(remotePath);
+    long deadline = Ms() + 180_000;
+    while (Ms() < deadline && !done)
+    {
+        Thread.Sleep(500);
+        if (Ms() % 5000 < 500) { }
+    }
+
+    if (err is not null) { Say($"拉取失败：{err}"); session.Dispose(); return 1; }
+    if (!done) { Say("拉取超时"); session.Dispose(); return 1; }
+    var dir = Path.GetDirectoryName(Path.GetFullPath(localPath))!;
+    var got = Directory.GetFiles(dir, Path.GetFileName(remotePath), SearchOption.TopDirectoryOnly)
+        .OrderByDescending(f => new FileInfo(f).LastWriteTimeUtc).FirstOrDefault();
+    Say(got is null ? "没找到落地的文件" : $"已落地 {got}（{new FileInfo(got).Length} 字节）");
+    session.Dispose();
+    return got is null ? 1 : 0;
 }
 
 if (mode == "update")
@@ -1111,7 +1161,8 @@ sealed class CellSurface : IVideoSurface
     public long CmdTick;
     public long FirstNewTicks;
     public void OnVideoSize(int streamW, int streamH, int renderW, int renderH) { SizeW = renderW; SizeH = renderH; }
-    public void OnFrame(byte[] bgra, int length, int x, int y, int width, int height, uint ptsMs)
+    public void OnFrame(byte[] bgra, int length, int x, int y, int width, int height, uint ptsMs,
+        uint frameSeq = 0, uint captureMs = 0, uint encodeOutMs = 0, long arriveTicks = 0)
     {
         Interlocked.Increment(ref Frames);
         if (CmdTick > 0 && Interlocked.Read(ref FirstNewTicks) == 0 && ptsMs != 0
