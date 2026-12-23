@@ -1,8 +1,0 @@
-[    64ms] HelloAck: status=Ok app=1.1.1 codec=H265 fps=60 加密=True 缩放=200%
-[    67ms]   显示器[0]* 2560x1600 @(0,0) primary=True \\.\DISPLAY1
-[   524ms] ControlAck: action=RestartVideo ok=True hevc_nvenc（硬件编码） · 4:2:0 · DXGI 抓屏（GPU 内）
-[  2589ms] stats fps= 64 kbps= 13615 queue=0 cap=0us enc=0us
-[  3090ms] 已按下 Ctrl(0x1D)+Shift(0x2A)，未释放；3000ms 后硬退出（不发 key-up、不发 Bye）
-[  3599ms] stats fps= 60 kbps=  9763 queue=0 cap=0us enc=0us
-[  4612ms] stats fps= 60 kbps=  9753 queue=0 cap=0us enc=0us
-[  5622ms] stats fps= 55 kbps=  9107 queue=0 cap=0us enc=0us
