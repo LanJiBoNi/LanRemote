@@ -7,16 +7,17 @@
 | 项目 | 类型 | 代码量 | 职责 |
 | --- | --- | --- | --- |
 | `LanRemote.Shared` | 类库 | ≈ 60 KB | 协议、消息、发现、日志、纯策略 |
+| `LanRemote.Host` | WPF 薄壳 exe（产物名 `LanRemote.exe`） | 很小 | 唯一入口：解析 `--role` 后装配 `Client` 或 `Agent`；两个能力层互不引用 |
+| `LanRemote.Client` | WPF 类库 | ≈ 330 KB | 控制端界面与协议客户端；Token 落盘走 DPAPI |
 | `LanRemote.Agent` | 类库 + 兼容 exe（Shim） | ≈ 330 KB | 被控端全能力：抓屏/编码/输入注入/文件/电源/自更新。入口 `AgentEntry.Run(args)`，被单 exe 与被控 exe 共用 |
-| `LanRemote.Client` | WPF 应用（产物名 `LanRemote.exe`） | ≈ 330 KB | **唯一产品入口**：`--role=controller` 起主控台，`--role=controlled` 转调 `AgentEntry` |
-| `LanRemote.Tests` | 控制台 | 新增 | 纯策略单测（无 NuGet 依赖） |
+| `LanRemote.Tests` | 控制台 | 新增 | 纯策略单测（`tools/UnitTests`）+ 架构护栏（`tools/ArchTests`，无 NuGet 依赖） |
 
 ## 2. 现状依赖图
 
 ```
 LanRemote.Shared ──┬── Protocol.cs / Messages.cs / Features.cs / Discovery.cs / Log.cs
                    └── Video/QualityLadder.cs      （本轮新增）
-                   └── Roles/PeerRole.cs, RoleProfile.cs （本轮新增）
+                   └── Roles/PeerRole.cs, RoleProfile.cs, CapabilityPolicy.cs（能力闸门）, AuthRateLimiter.cs（错码限流）
 
 LanRemote.Agent  ──► Shared
   Program.cs ──► AgentOptions ──► AgentServer ──► AgentSession ★（71KB，中枢）
@@ -29,15 +30,17 @@ LanRemote.Agent  ──► Shared
                                    ├─► Discovery/BeaconService
                                    └─► Service/{AgentService, ServiceInstaller}
 
-LanRemote.Client(=LanRemote.exe) ──► Shared
-                              └──► Agent（仅在 --role=controlled 时转调入口）
-  Program.cs ──► MainWindow ★（175KB / ≈4400 行，上帝对象）
+LanRemote.Client（WPF 类库）──► Shared
+  MainWindow.cs ★（连接/渲染/文件/画质 + 8 个 partial 模块）
                    ├─► Ui/MainLayout（界面构建）
                    ├─► ClientSession（协议客户端）
                    ├─► VideoPipeline ──► Decoding/H264Decoder（ffmpeg 子进程）
-                   ├─► Net/{FileClient, DiscoveryListener, DeviceStore}
+                   ├─► Net/{FileClient, DiscoveryListener, DeviceStore, ProtectedToken(DPAPI)}
                    ├─► Input/GamepadPoller
                    └─► ControlCenter
+
+LanRemote.Host（薄壳 exe，产物 LanRemote.exe）──► Client + Agent + Shared
+  Program.cs ──► 按 --role 调 MainWindow 或 AgentEntry.Run(args)
 ```
 
 ★ = 中枢文件，改动风险最高。
@@ -46,8 +49,8 @@ LanRemote.Client(=LanRemote.exe) ──► Shared
 
 | # | 热点 | 现状 | 为什么危险 | 处置 |
 | --- | --- | --- | --- | --- |
-| H1 | `MainWindow.cs` 4400 行 | 连接、解码、呈现、输入、文件、画质自适应、剪贴板、UI 全在一个类 | 任何一处改动都要重新理解全文；改视频容易碰坏输入 | 按"纯策略 → 服务 → UI"三段往外搬，**一次只搬一块并跑 3 轮基准** |
-| H2 | `AgentSession.cs` 71KB | 采样、编码、发送、输入、心跳、自愈全在一个类 | 同 H1 的被控端版本 | P2 阶段按能力拆接口后再拆类 |
+| H1 | `MainWindow.cs` 3409 行（已拆 8 个 partial） | 连接、渲染、文件、画质自适应等仍在主文件 | 拆分前 6071 行；机械拆出后行数棘轮 ≤3409，但跨模块字段仍集中在主文件 | 继续按"服务/渲染"往外搬，每步构建 + 单测 + 界面巡检 |
+| H2 | `AgentSession.cs` 3549 行（已拆 4 个 partial） | 主流程、管线、接收、控制消息仍在一个类 | 拆分前 3969 行；诊断/输入看门狗/剪贴板/退出兜底已独立 | 继续按握手/管线/输入收包分模块，每搬一块单独回归 |
 | H3 | Client ↔ Agent 能力不共享 | 解码只在 Client，编码只在 Agent | 无法角色互调（同一台机器不能既被控又主控） | 见 SPEC §5 迁移路线 |
 | H4 | 解码器参数强耦合 | `hwaccel / hwdownload 格式 / 滤波 / pix_fmt` 必须成套 | 错一个就黑屏且进程不退，日志还只是 warning | 参数集中在 `H264Decoder.StartCore` 一处生成 + 启动期校验 |
 | H5 | 渲染通道与缓冲所有权 | 帧缓冲由解码线程生产、UI 线程消费、`ArrayPool` 归还 | 漏归还即 11MB/帧泄漏（本轮已修） | 契约写死：**谁 Rent 谁 Return，消费方负责归还** |

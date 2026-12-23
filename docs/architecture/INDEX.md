@@ -27,7 +27,7 @@
 | 改渲染尺寸策略 | `SPEC.md §4 §7 D4/D5` | `MainWindow.ResolveVideoSize` | 2560 与 1280 各一轮 |
 | 改被控端采集/编码 | `MODULE-MAP.md §3 H2/H4` | `Capture/*`、`Encoding/H264Encoder` | 被控端心跳出帧数 ≥180/3s |
 | 改协议/消息 | `SPEC.md §2.1 §6.3`（**不可改**） | `Shared/Protocol.cs`、`Messages.cs` | 两端握手成功 + 真彩开关 |
-| 改角色装配（哪边起 UI、哪边起服务） | `SPEC.md §5`、`DECISIONS.md ADR-005` | `src\LanRemote.Client\Program.cs`、`Agent\AgentEntry.cs` | 同一 exe 两种角色各连一次 + 界面巡检 |
+| 改角色装配（哪边起 UI、哪边起服务） | `SPEC.md §5`、`DECISIONS.md ADR-005` | `src\LanRemote.Host\Program.cs`、`Agent\AgentEntry.cs` | 同一 exe 两种角色各连一次 + 界面巡检 |
 | 查历史性能数据 | `docs/perf/2026-12-11-video-optimization.md` | — | 对照 `docs/perf/result-*.txt` |
 | 查"为什么不用某个方案" | `DECISIONS.md` | — | 别重开已否决的路线 |
 
@@ -41,21 +41,31 @@ src\LanRemote.Shared          契约层，谁都不能反向依赖它
   Video\QualityLadder.cs      ★ 帧率档位纯策略（本轮新增）
   Roles\PeerRole.cs           ★ 角色解析（本轮新增）
   Roles\RoleProfile.cs        ★ 身份档案持久化（本轮新增）
+  Roles\CapabilityPolicy.cs   ★ 被控端能力闸门（默认全开；--no-*/--view-only 收窄，能力位与收包判定同源）
+  Roles\AuthRateLimiter.cs    ★ 连接码失败限流（同来源连续失败 5 次后指数退避，成功清零）
+  Roles\SourceAddressPolicy.cs ★ 来源地址策略（默认仅私网/本机/组网来源可连）
 
 src\LanRemote.Agent           被控端（控制台 + Windows 服务）
   AgentEntry.cs               ★ 被控能力入口（可被单 exe 直接调用，不再靠独立进程）
   Shim.cs                     ★ 兼容外壳：Main 一行转调 AgentEntry
-  AgentOptions.cs             ★ 启动参数（含 --role）
-  AgentSession.cs             ⚠ 71KB 中枢：采样/编码/发送/输入/心跳
+  AgentOptions.cs             ★ 启动参数（含 --role / --no-* / --view-only / --allow-public-source）
+  AgentSession.cs             ⚠ 中枢（3549 行）：主流程/管线/接收；已拆出 Diagnostics / Input / Clipboard / Cleanup partial
+  AgentSession.*.cs           ★ P1 拆分：诊断采样、输入记账与卡键看门狗、剪贴板、退出兜底
   Capture\  Encoding\  Input\  Desktop\  Net\  SystemTools\  Service\
 
-src\LanRemote.Client          主控端（WPF）
-  Program.cs                  ★ 唯一入口：按 --role 装配 WPF 主控台 或 被控服务
-  MainWindow.cs               ⚠ 4400 行上帝对象：连接/解码/呈现/输入/UI
+src\LanRemote.Client          主控端（WPF 类库）
+  MainWindow.cs               ⚠ 主窗口（3409 行）：构造/渲染/文件/画质；已拆出 8 个 partial
+  MainWindow.*.cs             ★ P2 拆分：Hotkeys / Appearance / Devices / Diagnostics / Input / KeyboardHook / DisplayOutput / SystemControl
+  Net\DeviceStore.cs          控制端配置；Token 经 ProtectedToken 用 DPAPI 加密落盘（兼容旧明文）
+  Net\ProtectedToken.cs       ★ 连接码 DPAPI 保护与 JSON 转换器
   ClientSession.cs  VideoPipeline.cs  Decoding\H264Decoder.cs
   Ui\MainLayout.cs  Net\  Input\
 
+src\LanRemote.Host             ★ 唯一入口薄壳（产物名 LanRemote.exe）：只做角色解析与装配，引用 Client + Agent
+  Program.cs                  ★ 按 --role 起 WPF 主控台或 AgentEntry；Client/Agent 互不引用
+
 tools\UnitTests               ★ 纯策略单测（无第三方依赖，退出码=失败数）
+tools\ArchTests               ★ 架构护栏（分层依赖 + 大文件行数棘轮，退出码=失败数）
 tools\TestSuite               端到端自动化（需真实被控端在线）
 tools\SmokeTest               冒烟
 docs\perf\run-bench.ps1       视频链路基准（改视频必跑）
@@ -73,6 +83,9 @@ docs\perf\run-bench.ps1       视频链路基准（改视频必跑）
 
 # 纯策略单测（必须全绿）
 dotnet run --project tools\UnitTests -c Release
+
+# 架构护栏（必须全绿：Shared 零依赖 / Agent 不依赖 Client / 上帝类只许降不许涨）
+dotnet run --project tools\ArchTests -c Release
 
 # 视频链路基准（-TrueColor 真彩 4:4:4；-MaxRender 渲染上限）
 .\docs\perf\run-bench.ps1 -TrueColor $true -Seconds 40 -Tag 我的改动 -MaxRender 2560
@@ -93,9 +106,16 @@ LanRemote.exe 127.0.0.1 8765 DEMO-2026
 | 项 | 状态 | 证据 / 落点 |
 | --- | --- | --- |
 | 构建 | ✅ 0 错误 | 仅 2 个已知警告：`Agent/AgentSession.cs:72-73` 未使用字段 `_stallSeconds`/`_stallHeals` |
-| 单元测试 | ✅ 全绿（四组：帧率档位 / 尺寸策略 / 角色解析 / 身份档案） | `tools/UnitTests` |
+| 单元测试 | ✅ 全绿（含 `CapabilityPolicyTests`、`AuthRateLimiterTests`、`SecurityHardeningTests`） | `tools/UnitTests`；`tools/ArchTests` 全绿 |
+| 被控端能力闸门 | ✅ 已落地（默认全开 = 历史行为；`--no-input/--view-only/--no-file-transfer/--no-display-mode/--no-self-update/--no-audio` 可单独收窄） | `Shared/Roles/CapabilityPolicy.cs`、`AgentOptions.ToCapabilityPolicy()` |
+| 角色宿主拆壳（P0-3） | ✅ 已落地：新增 `LanRemote.Host` 薄壳（产物仍为 `LanRemote.exe`），Client 改类库且不再引用 Agent，装配只留 Host | `src/LanRemote.Host/`、`LanRemote.sln`、`build.ps1`；ArchTests 分层规则 |
+| 先鉴权后抢占 + 错码限流 | ✅ 代码落地 + 单测绿；真机 MENGYAN 抢占回归待跑（未鉴权连接不再顶掉在线会话） | `AgentServer.OnSessionAuthenticated`、`Shared/Roles/AuthRateLimiter.cs` |
+| T2 网络加固 | ✅ 三项全部落地：仅私网来源（`SourceAddressPolicy`，`--allow-public-source` 排障例外）+ 错码限流 + `client.json` 连接码 DPAPI 加密（旧明文兼容读取、再保存自动加密）；单测覆盖 | `Agent/AgentServer.cs`、`Shared/Roles/SourceAddressPolicy.cs`、`Client/Net/ProtectedToken.cs`、`DeviceStore.cs` |
+| P1 拆 AgentSession | 进行：已按能力拆出 Diagnostics/Input/Clipboard/Cleanup partial（3969→3549 行），主流程与管线仍待继续拆 | `Agent/AgentSession*.cs`；棘轮 ≤3549 |
+| P2 拆 MainWindow | 进行：已拆出 8 个 partial 模块（Hotkeys/Appearance/Devices/Diagnostics/Input/KeyboardHook/DisplayOutput/SystemControl，6071→3409 行），构造函数与渲染/文件/画质仍在主文件 | `Client/MainWindow*.cs`；棘轮 ≤3409 |
+| 测试硬规则守卫 | ✅ 脚本化：`run-bench.ps1` 在 LAN 上默认拒绝起被控端（需显式 `-AllowLocalAgent`）；`TestSuite`/`SmokeTest` 在 LAN 上拒绝回环目标（需 `--allow-local`）；GUI 测试窗口启动期即校正到副屏（X≥3500） | `docs/perf/run-bench.ps1`、`run-real.ps1`、`tools/TestSuite`、`tools/SmokeTest` |
 | 视频预算 §4 | 5/6 达标，**收包速率未达标**（D1） | `SPEC §4`；`docs/perf/result-*.txt` |
-| 单 exe 双角色 | ✅ 已合并：同一 `LanRemote.exe` 按 `--role` 起主控台/被控服务，实测两种角色都能连（`SPEC.md §5`） | `Client/Program.cs`、`Agent/AgentEntry.cs`、`Agent/Shim.cs:9` |
+| 单 exe 双角色 | ✅ 已合并：同一 `LanRemote.exe` 按 `--role` 起主控台/被控服务，实测两种角色都能连（`SPEC.md §5`） | `Host/Program.cs`、`Agent/AgentEntry.cs`、`Agent/Shim.cs:9` |
 | D1 收包 26~52/s | 进行（计数器口径修复中，定性未闭合） | `Agent/AgentSession.cs` 发送循环；`Client/ClientSession.cs` |
 | D2 帧率爬坡 | 进行（与 D1 同源） | `Agent/AgentSession.cs`；`MainWindow.AdaptiveTick` |
 | D3 自适应断崖 | ✅ 已完成（连续档 45/50/40） | `Shared/Video/QualityLadder.cs` + 纯策略单测 |
@@ -107,10 +127,10 @@ LanRemote.exe 127.0.0.1 8765 DEMO-2026
 | D9 统计三项恒 0 | 进行（计数器口径修复中） | `AgentSession.cs:1155-1157` |
 | D10 UAC 安全桌面 | 未测 / 范围待定（D0 未拍板）：画面可见，点击/注入不可用 | `Input/InputInjector.cs`；`Desktop/SecureInputAgent.cs` |
 | D11 游戏内注入 | 未测 / 范围待定（D0 未拍板）：VHF 未加载，卡点 Secure Boot / 测试签名 / ACE | `tools/VirtualHid/*`；`Input/Hid/*` |
-| D12 控制台抢占 | 未实测 | `Agent/ConsoleSupport.cs`；`Client/Program.cs`；`Agent/AgentEntry.cs` |
+| D12 控制台抢占 | 未实测 | `Agent/ConsoleSupport.cs`；`Host/Program.cs`；`Agent/AgentEntry.cs` |
 | D13 自更新推包 | 进行：走 shim 可用，未改推单 exe | `Client/ControlCenter.cs:349`；`Agent/SelfUpdater.cs`、`ClientPackage.cs` |
 | T1 常规 5 项 | 未做（待办） | 见分批计划 §1.2 |
-| T2 网络加固 | 未做（待办） | `Agent/AgentServer.cs`；`Client/Net/DeviceStore.cs` |
+| T2 网络加固 | ✅ 已完成（私网来源校验 / 错码限流 / 连接码 DPAPI；旧明文兼容迁移） | `SourceAddressPolicy.cs`、`AuthRateLimiter.cs`、`ProtectedToken.cs`、`AgentServer.cs` |
 | T3 真虚拟显示器路线 | 另一 Agent 处理中 / D0 决策待定；现成 VDD 试用目录为历史部署路径 `E:\Agent\vdd`（非源码位置） | `SystemTools/VirtualScreen.cs` |
 | 自更新 | 仍推 `LanRemote.Agent.exe`（走兼容外壳，可用）；改推单 exe 见 `SPEC.md §5.5`（D13） | — |
 

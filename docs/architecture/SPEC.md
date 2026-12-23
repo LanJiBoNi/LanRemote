@@ -215,7 +215,7 @@ LanRemote.Agent.exe  ← 兼容外壳（Shim.cs），Main 只有一行：return 
 | D12 | 单 exe 合并后 `ConsoleSupport` 是否抢远程键盘，未实测 | 未实测 | 工程 / 控制台 | `Agent/ConsoleSupport.cs`；`Client/Program.cs`；`Agent/AgentEntry.cs` | 实测"远程点得动"；服务 worker 跳过接控制台路径（`CREATE_NO_WINDOW`） |
 | D13 | 自更新仍推 `LanRemote.Agent.exe`（兼容外壳） | 进行（走 shim 可用，未改推单 exe） | 自更新 / 打包 | `Client/ControlCenter.cs:349`（`remoteName`）；`Agent/SelfUpdater.cs`、`Agent/ClientPackage.cs`；`Agent/Shim.cs:9` | 自更新改推 `LanRemote.exe`；备份/覆盖/重启/回连三段 + 看门狗还原 `.bak` |
 | T1 | 常规 5 项：开机自启收尾、远程开机 WoL、防休眠开关、文件拖拽浮窗、剪贴板图片/文件识别 | 未做（待办） | 交付形态 | 服务安装 `Agent/Service/ServiceInstaller.cs`；其余尚无独立落点 | 逐项落地并纳入 TestSuite 或手工验收 |
-| T2 | 网络加固：仅私网来源、连接码错误限流、Token 明文改 DPAPI | 未做（待办） | 传输安全 | `Agent/AgentServer.cs`；`Client/Net/DeviceStore.cs`（`client.json`） | 私网校验 / 限流 / DPAPI 三项落地 |
+| T2 | 网络加固：仅私网来源、连接码错误限流、Token 明文改 DPAPI | 已完成（代码 + 单测；真机 MENGYAN 回归待跑） | 传输安全 | `Shared/Roles/SourceAddressPolicy.cs`；`Shared/Roles/AuthRateLimiter.cs`；`Agent/AgentServer.cs`；`Client/Net/ProtectedToken.cs`、`DeviceStore.cs`；`AgentOptions.cs`（`--allow-public-source` 排障例外） | 私网校验 / 限流 / DPAPI 三项均已落地：默认仅私网/本机/组网来源；5 次错码后指数锁定；`client.json` 连接码 `dpapi:` 密文（旧明文兼容、再保存自动加密） |
 | T3 | 真虚拟显示器路线：自研 IddCx vs 现成 VDD，未定稿（属虚拟屏路线） | 另一 Agent 处理中 / D0 决策待定 | 虚拟屏路线 | `Agent/SystemTools/VirtualScreen.cs`；现成 VDD 试用目录为历史部署路径 `E:\Agent\vdd`（非源码位置） | 书面结论：做 / 不做 / 用哪条；结论以另一 Agent 批次与 D0 决策为准 |
 
 > 边界提示：D4/D5/D6/D7 及息屏/隐私屏/虚拟显示器驱动相关结论，归另一 Agent 单独负责；本批只登记编号、归属与现状入口，不替其下"已修/未修"结论。
